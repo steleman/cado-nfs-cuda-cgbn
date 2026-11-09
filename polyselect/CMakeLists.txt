@@ -38,6 +38,17 @@ add_library(polyselect_middle
     polyselect_stats.c
 )
 target_link_libraries(polyselect_middle PUBLIC polyselect_common ${pthread_libs})
+if(HAVE_CUDA)
+    # GPU collision test (polyselect_collisions.cpp)
+    add_library(polyselect_gpu_kernels STATIC polyselect_gpu_kernels.cu)
+    set_target_properties(polyselect_gpu_kernels PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CUDA_RUNTIME_LIBRARY Shared)
+    target_compile_options(polyselect_gpu_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(polyselect_gpu_kernels PUBLIC CUDA::cudart)
+    target_link_libraries(polyselect_middle PUBLIC polyselect_gpu_kernels)
+endif()
 mark_targets_as_openmp(polyselect_middle)
 cado_apply_pch(polyselect_middle)
 
