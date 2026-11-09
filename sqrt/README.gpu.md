@@ -1,4 +1,4 @@
-# The square root on NVIDIA GPUs (branch `cado-nfs-gpu`)
+# Postprocessing on NVIDIA GPUs (branch `cado-nfs-gpu`): characters and square root
 
 For each dependency, `sqrt` multiplies about a million (a - b alpha) in
 product trees (rational and algebraic sides) and lifts the algebraic
@@ -63,3 +63,26 @@ What is left per dependency (GPU): reading the dependency file twice
 (about 1.7 s, gzip, single-threaded parsing), the bottom of the product
 trees (many small products, CPU threads), the rational `mpz_sqrt` (0.7
 s, GMP's own multiplications) and the reductions modulo p^k.
+
+## Characters (`linalg/characters_gpu.cu`)
+
+The character matrix: for 2.44M pairs (c120), 50 Legendre symbols of
+b r - a mod p each (59% of the old run time in `modul_jacobi`) and the
+sign characters. The pairs are read first, then the GPU computes every
+64-bit word: the Legendre symbols with 64-bit arithmetic and a binary
+Jacobi algorithm, the sign of F(a, b) exactly with CGBN (256 to 2048
+bits by coefficient size). `CADO_CHARACTERS_GPU=0`: CPU;
+`CADO_CHARACTERS_GPU_CHECK=1` compares every row with `eval_64chars`
+(c120: 0 words differ; kernel file identical). CPU time 16.4 -> 2.9 s,
+wall 2.3 -> 2.1 s: reading the relations is the rest.
+
+## Full c120 (cado-nfs.py -t 32)
+
+| step | before | now |
+| --- | ---: | ---: |
+| characters | 2.9 s | 1.9 s |
+| square root (3 dependencies needed before; 4 at once now) | 27.9 s | 13.1 s |
+
+Fixed on the way: bwc.pl's GPU block size 128 on tiny matrices (the c40
+QS test hung in prep), and `full_p30`'s expected checksum (another, valid,
+log base since the polyselect_ropt sieve fix).
