@@ -1034,9 +1034,32 @@ class Cado_NFS_toplevel(object):
             # of having set tasks.threads or tasks.sieve.threads,
             # we want to set our default.
             t = min(pa.get_or_set_default("tasks.threads", 0), 2)
+        las_set_by_user = pa.is_set_explicitly("tasks.sieve.las.threads")
         for p in P:
             if not pa.is_set_explicitly(p):
                 pa.set_simple(p, t)
+
+        # The GPU siever (sieve/las-sieve-gpu.cpp): las does best as one
+        # process per GPU, with several subjobs of 4 threads (separate
+        # processes take turns on the GPU, subjobs of one process run
+        # side by side). So each sieving workunit gets the GPU's share of
+        # the threads, and the server hands out at most one sieving
+        # workunit per GPU at a time (CADO_SIEVE_WU_LIMIT, wudb.py); the
+        # other tasks keep their clients. CADO_LAS_GPU_SIEVE=0, or setting
+        # tasks.sieve.las.threads, turns this off.
+        ngpu = self.number_of_gpus_for_las()
+        if ngpu and not las_set_by_user \
+                and not self.args.client_threads \
+                and self.using_default_parameter_file:
+            tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
+            per_gpu = max(4, tt // ngpu)
+            p = "tasks.sieve.las.threads"
+            pa.set_simple(p, "Machine,%d,4" % max(1, per_gpu // 4))
+            os.environ["CADO_SIEVE_WU_LIMIT"] = str(ngpu)
+            self.las_gpu_layout = True
+            self.logger.info("%d GPU(s) for las: %s=%s, at most %d sieving"
+                             " workunit(s) at a time"
+                             % (ngpu, p, pa.get_or_set_default(p), ngpu))
 
         # last thing. For sqrt, more than 8 threads is slightly overkill.
         # So unless explicitly stated otherwise, we set it to 1. It might
@@ -1066,6 +1089,25 @@ class Cado_NFS_toplevel(object):
         for p in ["tasks.linalg.bwc.threads", "tasks.sqrt.threads"]:
             self.logger.info("%s = %s [via %s]"
                              % (p, pa.get_or_set_default(p), pa.locate(p)))
+
+    def number_of_gpus_for_las(self):
+        """ The number of GPUs that las can sieve on: what
+        linalg/bwc/cuda_devices (built with CUDA) says, unless
+        CADO_LAS_GPU_SIEVE=0. """
+        if os.environ.get("CADO_LAS_GPU_SIEVE", "1") == "0":
+            return 0
+        lib = getattr(self, "pathdict", {}).get("lib")
+        if not lib:
+            return 0
+        exe = os.path.join(lib, "linalg", "bwc", "cuda_devices")
+        if not os.access(exe, os.X_OK):
+            return 0
+        try:
+            out = subprocess.run([exe], capture_output=True, text=True,
+                                 timeout=60).stdout.strip()
+            return int(out or 0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 0
 
     def set_slaves_parameters(self):
         ''' sets slaves.nrclients and slaves.scriptpath to default values
@@ -1131,7 +1173,13 @@ class Cado_NFS_toplevel(object):
             ts = self.parameters.get_or_set_default(
                     "tasks.sieve.las.threads")
             if t:
-                if isinstance(ts, int) \
+                if getattr(self, "las_gpu_layout", False):
+                    # las uses the whole GPU's share by itself, and the
+                    # server runs one sieving workunit per GPU at a
+                    # time: the clients are for the other tasks
+                    nrclients = int((t + tp - 1)//tp)
+                    self.parameters.set_if_unset("slaves.nrclients", nrclients)
+                elif isinstance(ts, int) \
                    or isinstance(ts, str) and re.match(r'^\d+', ts):
                     ct = max(tp, int(ts))
                     nrclients = int((t + ct - 1)//ct)

@@ -22,6 +22,7 @@
 #     warn about files in upload/ which are not listed in DB
 
 
+import os
 import sys
 
 import collections
@@ -381,9 +382,25 @@ class WuAccess(object):
             Returns workunit object, or None if no available
             workunit exists """
 
+        # With the GPU siever, cado-nfs.py runs one sieving workunit per
+        # GPU at a time (each las uses the whole machine's share of
+        # threads), see toplevel.py.
+        limit = int(os.environ.get("CADO_SIEVE_WU_LIMIT", "0") or 0)
+
         def transaction(cursor):
-            r = self.mapper.table.where(cursor, limit=1,
-                                        eq={"status": WuStatus.AVAILABLE})
+            if limit > 0:
+                r = self.mapper.table.where(cursor,
+                                            eq={"status": WuStatus.AVAILABLE})
+                if len(r) and any("_sieving_" in x["wuid"] for x in r):
+                    a = self.mapper.table.where(
+                        cursor, eq={"status": WuStatus.ASSIGNED})
+                    nsieve = sum(1 for x in a if "_sieving_" in x["wuid"])
+                    if nsieve >= limit:
+                        r = [x for x in r if "_sieving_" not in x["wuid"]]
+                r = r[:1]
+            else:
+                r = self.mapper.table.where(cursor, limit=1,
+                                            eq={"status": WuStatus.AVAILABLE})
 
             # This alternative "priority" stuff is the root cause for the
             # server taking time to hand out WUs when the count of

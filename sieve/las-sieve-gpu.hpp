@@ -23,8 +23,8 @@ struct gpu_sieve_region {
     std::vector<bucket_update_t<1, primehint_t>> primes[2];
 };
 
-/* Whether this special-q is sieved on the GPU: CADO_LAS_GPU_SIEVE=1, a
- * GPU, two sides with factor bases, no sublattices, logI <= 16. */
+/* Whether this special-q is sieved on the GPU: a GPU, two sides with
+ * factor bases, no sublattices, logI <= 16, and not CADO_LAS_GPU_SIEVE=0. */
 bool las_sieve_gpu_enabled(nfs_work const & ws, qlattice_basis const & Q);
 
 /* After small_sieve_init on both sides: sieves on the GPU and gives the

@@ -8,6 +8,9 @@
  * sieve entries that small_sieve_init made (wss.ssd) -- and sieves the
  * whole region on the GPU.
  *
+ * It is used for every special-q it applies to (two sides with factor
+ * bases, no sublattices, logI <= 16), unless CADO_LAS_GPU_SIEVE=0.
+ *
  * With CADO_LAS_GPU_SIEVE_CHECK=1, las still sieves on the CPU, and
  * process_bucket_region compares its sieve arrays, after SminusS, with
  * the GPU's at every position where gcd(i,j) = 1 (the only ones that can
@@ -148,11 +151,12 @@ size_t stats_survivors = 0;
 
 namespace {
 
+/* on by default (where it applies); CADO_LAS_GPU_SIEVE=0 for the CPU */
 bool real_mode()
 {
     static int const e = []() {
         const char * s = getenv("CADO_LAS_GPU_SIEVE");
-        return s ? atoi(s) : 0;
+        return s ? atoi(s) : 1;
     }();
     return e != 0;
 }

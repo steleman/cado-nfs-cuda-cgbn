@@ -45,6 +45,12 @@
 #include "las-auxiliary-data.hpp"
 #include "las-bkmult.hpp"
 #include "las-choose-sieve-area.hpp"
+#ifdef HAVE_CUDA
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include "ecm/facul-gpu-kernels.h"
+#endif
 #include "las-cofac-gpu.hpp"
 #include "las-fill-gpu.hpp"
 #include "las-sieve-gpu.hpp"
@@ -1199,6 +1205,36 @@ static void transfer_local_cofac_candidates_to_global(las_info & las, nfs_work &
 }
 
 
+#ifdef HAVE_CUDA
+/* With several GPUs and several las processes (cado-nfs.py runs one
+ * sieving workunit per GPU at a time), each process takes a GPU that no
+ * other las holds, through a lock file; CADO_LAS_GPU_DEVICE or an MPI /
+ * SLURM local rank take precedence. The lock is held until exit. */
+static void choose_gpu_device()
+{
+    if (getenv("CADO_LAS_GPU_DEVICE") || getenv("OMPI_COMM_WORLD_LOCAL_RANK")
+            || getenv("MPI_LOCALRANKID") || getenv("SLURM_LOCALID"))
+        return;
+    int const n = fgpu_device_count();
+    if (n <= 1) return;
+    char buf[32];
+    for (int d = 0; d < n; d++) {
+        char path[128];
+        snprintf(path, sizeof(path), "/tmp/cado-las-gpu-%d-%d.lock", (int) getuid(), d);
+        int const fd = open(path, O_CREAT | O_RDWR, 0600);
+        if (fd < 0) continue;
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            snprintf(buf, sizeof(buf), "%d", d);
+            setenv("CADO_LAS_GPU_DEVICE", buf, 1);
+            return;     /* fd stays open: the lock lasts as long as we do */
+        }
+        close(fd);
+    }
+    snprintf(buf, sizeof(buf), "%d", (int) (getpid() % n));
+    setenv("CADO_LAS_GPU_DEVICE", buf, 1);
+}
+#endif
+
 static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)/*{{{*/
 {
     where_am_I w MAYBE_UNUSED;
@@ -1530,6 +1566,10 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
 
     cxx_param_list pl;
     cado_sighandlers_install();
+
+#ifdef HAVE_CUDA
+    choose_gpu_device();
+#endif
 
     configure(pl);
 

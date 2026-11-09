@@ -1,0 +1,100 @@
+# las on NVIDIA GPUs (branch `cado-nfs-gpu`)
+
+In a CUDA build (see `linalg/bwc/README.gpu.md` for the build), las does
+its sieving and its cofactorization on the GPU. Every piece gives the
+same relations as the CPU code; each was checked against it.
+
+## What runs where
+
+| Step | GPU code | Used when | Switch |
+| --- | --- | --- | --- |
+| Sieving: lognorms, bucket and small sieve, survivors, resieving | `las-sieve-gpu*.cpp/.cu` | two sides with factor bases, no sublattices, I <= 2^16, resieving on (all default parameter files) | `CADO_LAS_GPU_SIEVE=0` |
+| Top-level bucket fill only | `las-fill-gpu*.cpp/.cu` | when the siever does not apply but the top level is 1 | `CADO_LAS_GPU_FILL=0` |
+| Cofactorization (P-1, P+1, ECM chains) | `ecm/facul-gpu*`, `las-cofac-gpu.cpp` | cofactors below 2^126 | `CADO_LAS_GPU_COFAC=0` |
+
+What stays on the CPU: the small sieve set-up per special-q
+(`small_sieve_init`), and per survivor the trial division with the primes
+the GPU found, the norm checks and the relation output
+(`cofactoring_sync`, unchanged).
+
+### The siever
+
+For a special-q, the GPU sieves the whole region, both sides, in slabs of
+2^25 positions:
+
+- lognorms: `lognorm_smart` row by row, the same double operations
+  (built with `-fmad=false`: the CPU code has no FMA);
+- bucket-sieved primes (all levels): the root transform, the
+  Franke-Kleinjung reduction and walk of `las-plattice.hpp`, adding logp
+  to 16-bit sums; the walks carry over from one slab to the next;
+- small primes: the entries that `small_sieve_init` made, in shared
+  memory tiles;
+- `S = max(lognorm - (sum mod 256), 0)`, survivors as `search_survivors`
+  (both sides at most the bound, gcd(i,j) = 1, only (1,0) on row 0);
+- resieving: the bucket-sieved lattices are walked again over a bitmap of
+  the survivors (a 16 KB summary of it in shared memory), and the small
+  entries that `resieve_small_bucket_region` records are tested.
+
+Each bucket region with survivors then goes through
+`process_bucket_region_run::run_gpu`: the survivors, and the purged
+updates and resieved primes as `purge_buckets` and `resieve` would have
+made them, then `cofactoring_sync`.
+
+### Cofactorization
+
+`facul_gpu` runs the method chains of the strategy (the default strategy
+or a strategy file) on the GPU, one thread per (candidate, side), with
+64- or 128-bit Montgomery arithmetic: stage 1 interprets CADO's own PRAC
+bytecode (ECM, P+1) or uses the P-1 exponent, stage 2 runs `stage2.cpp`'s
+plan, found factors go through `facul_doit_onefm`'s tests and BPSW. The
+curves are computed over Q on the host. Candidates of all threads are
+batched (`CADO_LAS_GPU_BATCH`, 65536, or after `CADO_LAS_GPU_WAIT`, 1 s).
+
+## Process layout
+
+las is fastest as one process per GPU with several subjobs:
+`-t Machine,8,4` is 8 subjobs of 4 threads, each with its own special-q.
+Subjobs of one process share the GPU; separate processes take turns on
+it (16 x `las -t 2` on the c120: 4.9 s, one `-t Machine,8,4`: 2.5 s).
+NVIDIA MPS should let separate processes share it too (not tested here).
+
+`cado-nfs.py` does this by itself when `linalg/bwc/cuda_devices` finds a
+GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,4`
+with J x 4 = the threads per GPU, and the server hands out at most one
+sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
+`scripts/cadofactor/wudb.py`); polynomial selection and the other tasks
+keep their clients. With several GPUs, each las takes a GPU that no other
+las holds (lock files `/tmp/cado-las-gpu-<uid>-<dev>.lock`);
+`CADO_LAS_GPU_DEVICE` or an MPI/SLURM local rank override that.
+Setting `tasks.sieve.las.threads` yourself turns the layout off.
+
+## Checks
+
+- `CADO_LAS_GPU_SIEVE_CHECK=1`: las sieves on the CPU, and
+  `process_bucket_region` compares every region's sieve array with the
+  GPU's at the positions with gcd(i,j) = 1 (`CADO_LAS_GPU_SIEVE_NORMS=1`:
+  the lognorms alone). c120 polynomial: 0 mismatches at I = 12, 13, 14
+  (1.1 billion positions).
+- `sieve/ecm/facul_gpu_test` compares the GPU cofactorization with
+  `facul_all` on a `las -dump-cofactors` file (identical on 1,268,053
+  three-large-prime candidates).
+- Relations identical to the CPU in every run below.
+
+## Results (one RTX PRO 4500 Blackwell, i9 32 threads)
+
+c120 polynomial and parameters (I = 12, two large primes), special-q
+1000000-1008000:
+
+| | wall |
+| --- | ---: |
+| CPU, `-t 32` | 8.32 s |
+| GPU siever, `-t 32` | 3.65 s |
+| GPU siever, `-t Machine,4,8` | 1.68 s |
+| GPU siever, `-t Machine,8,4` | 1.39 s |
+
+The GPU needs about 2.2 ms per special-q (both sides); with 8 subjobs it
+is the limit, at about 7 CPU threads busy. Larger areas: I = 14, 1.77 s
+-> 0.63 s; I = 15, 23.5 s -> 1.22 s (8 special-q).
+
+Three large primes (mfb 81/84, lambda 3), one thread: 222 s -> 19 s with
+the GPU cofactorization alone (the cofactorization was 92% of it).
