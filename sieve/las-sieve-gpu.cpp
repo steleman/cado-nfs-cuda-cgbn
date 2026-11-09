@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -70,6 +71,7 @@ lsg_ctx * context()
  * GPU as they are, powers of 2 are transformed on the host per q */
 struct side_table {
     std::vector<lsg_lat> lats;
+    std::vector<slice_index_t> slice_index;     /* local -> global */
     struct pow2 { fb_entry_general const * e; uint16_t hint, slice; uint8_t logp; };
     std::vector<pow2> pow2s;
 };
@@ -91,6 +93,7 @@ std::shared_ptr<side_table> get_table(nfs_work const & ws, int side)
         P.foreach_slice([&](auto const & s) {
             using E = std::decay_t<decltype(s)>::entry_t;
             uint8_t const logp = s.get_logp();
+            T->slice_index.push_back(s.get_index());
             slice_offset_t i_entry = 0;
             for (auto const & e : s) {
                 if constexpr (E::is_general_type) {
@@ -136,20 +139,53 @@ std::atomic<unsigned long> n_compared(0), n_mismatch(0), n_regions(0);
 std::mutex stats_lock;
 double stats_wall = 0;
 unsigned long stats_calls = 0;
+size_t stats_survivors = 0;
 
 } /* namespace */
 
-bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
+namespace {
+
+bool real_mode()
 {
-    if (!check_mode()) return false;
+    static int const e = []() {
+        const char * s = getenv("CADO_LAS_GPU_SIEVE");
+        return s ? atoi(s) : 0;
+    }();
+    return e != 0;
+}
+
+bool applicable(nfs_work const & ws, qlattice_basis const & Q)
+{
     int const nsides = ws.sides.size();
     if (nsides != 2 || Q.sublat.m > 1 || ws.conf.logI > 16) return false;
+    if (ws.conf.logI > LOG_BUCKET_REGION) return false;
+    if (!ws.conf.needs_resieving()) return false;
     for (int side = 0; side < nsides; side++)
         if (ws.sides[side].no_fb()) return false;
-    lsg_ctx * ctx = context();
-    if (!ctx) return false;
+    return true;
+}
 
+/* the inputs of lsg_sieve for this special-q */
+struct gpu_inputs {
     lsg_qinfo qi {};
+    lsg_side sd[2] {};
+    std::vector<double> Gend[2], Geq[2];
+    std::vector<lsg_lat> lats[2];
+    std::vector<lsg_small> small[2];
+    std::shared_ptr<side_table> T[2];
+    uint8_t bound[2] = { 0, 0 };
+};
+
+bool build_inputs(nfs_work & ws, qlattice_basis const & Q, gpu_inputs & in)
+{
+    int const nsides = 2;
+    lsg_qinfo & qi(in.qi);
+    lsg_side * sd = in.sd;
+    auto & Gend = in.Gend;
+    auto & Geq = in.Geq;
+    auto & lats = in.lats;
+    auto & small = in.small;
+
     qi.a0 = Q.a0; qi.b0 = Q.b0; qi.a1 = Q.a1; qi.b1 = Q.b1;
     if (Q.doing.is_prime()) {
         qi.qfac[qi.nqfac++] = mpz_get_ui(Q.doing.p);
@@ -162,10 +198,6 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
     qi.logI = ws.conf.logI;
     qi.J = ws.J;
 
-    lsg_side sd[2];
-    std::vector<double> Gend[2], Geq[2];
-    std::vector<lsg_lat> lats[2];
-    std::vector<lsg_small> small[2];
     for (int side = 0; side < nsides; side++) {
         nfs_work::side_data & wss(ws.sides[side]);
         lognorm_smart const & L = wss.lognorms;
@@ -197,6 +229,7 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
         sd[side].G_equations = Geq[side].data();
 
         auto T = get_table(ws, side);
+        in.T[side] = T;
         lats[side] = T->lats;
         for (auto const & pw : T->pow2s) {
             fb_entry_general const & e = *pw.e;
@@ -221,6 +254,11 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
 
         auto const * ssd = dynamic_cast<las_small_sieve_data const *>(wss.ssd.get());
         if (!ssd) return false;
+        {
+            /* search_survivors' bound */
+            unsigned int const b = wss.lognorms.bound + wss.ssd->constant_logp;
+            in.bound[side] = (unsigned char) (b < 254 ? b : 254);
+        }
         size_t const nres = ssd->get_resieve_end_offset();
         size_t k = 0;
         for (auto const & s : ssd->get_ssps()) {
@@ -241,6 +279,10 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
                 x.q = s.get_q();
                 x.g = s.get_g();
                 x.r = s.get_U();
+                /* as resieve_small_bucket_region: projective entries
+                 * that sieve whole lines, not powers */
+                x.resieve = !s.is_pow() && !s.is_pow2() && x.q == 1
+                    && x.g >= wss.fbK.td_thresh;
             } else {
                 x.kind = 0;
                 x.q = s.raw_p();
@@ -259,6 +301,80 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
         sd[side].small = small[side].data();
         sd[side].nsmall = small[side].size();
     }
+    return true;
+}
+
+} /* namespace */
+
+bool las_sieve_gpu_enabled(nfs_work const & ws, qlattice_basis const & Q)
+{
+    return real_mode() && !check_mode() && applicable(ws, Q) && context();
+}
+
+bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
+        std::vector<gpu_sieve_region> & regions)
+{
+    lsg_ctx * ctx = context();
+    if (!ctx) return false;
+    gpu_inputs in;
+    if (!build_inputs(ws, Q, in)) return false;
+    lsg_out out {};
+    double const t0 = wct_seconds();
+    lsg_sieve(ctx, &in.qi, in.sd, 2, nullptr, in.bound, &out);
+
+    /* by region; a region is 2^LOG_BUCKET_REGION consecutive positions */
+    int const logB = LOG_BUCKET_REGION;
+    uint32_t const mask = (1u << logB) - 1;
+    std::map<unsigned int, size_t> idx;
+    regions.clear();
+    std::vector<lsg_survivor> sv(out.surv, out.surv + out.nsurv);
+    std::sort(sv.begin(), sv.end(), [](lsg_survivor const & a, lsg_survivor const & b) {
+            return a.x < b.x; });
+    for (auto const & v : sv) {
+        unsigned int const N = v.x >> logB;
+        auto it = idx.find(N);
+        if (it == idx.end()) {
+            it = idx.emplace(N, regions.size()).first;
+            regions.emplace_back();
+            regions.back().N = N;
+        }
+        gpu_sieve_region & R = regions[it->second];
+        R.x.push_back(v.x & mask);
+        R.S[0].push_back(v.S[0]);
+        R.S[1].push_back(v.S[1]);
+    }
+    for (size_t k = 0; k < out.nlarge; k++) {
+        lsg_hit_large const & h = out.large[k];
+        auto it = idx.find(h.x >> logB);
+        if (it == idx.end()) continue;
+        bucket_update_t<1, longhint_t> u(h.x & mask, 0, h.hint,
+                in.T[h.side]->slice_index[h.slice]);
+        regions[it->second].purged[h.side].push_back(u);
+    }
+    for (size_t k = 0; k < out.nsmall; k++) {
+        lsg_hit_small const & h = out.small[k];
+        auto it = idx.find(h.x >> logB);
+        if (it == idx.end()) continue;
+        bucket_update_t<1, primehint_t> u;
+        u.p = h.p;
+        u.x = h.x & mask;
+        regions[it->second].primes[h.side].push_back(u);
+    }
+    std::lock_guard<std::mutex> const dummy(stats_lock);
+    stats_wall += wct_seconds() - t0;
+    stats_calls++;
+    stats_survivors += out.nsurv;
+    return true;
+}
+
+bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
+{
+    if (!check_mode() || !applicable(ws, Q)) return false;
+    lsg_ctx * ctx = context();
+    if (!ctx) return false;
+    gpu_inputs in;
+    if (!build_inputs(ws, Q, in)) return false;
+    int const nsides = 2;
 
     auto C = std::make_shared<check_data>();
     size_t const area = (size_t) ws.J << ws.conf.logI;
@@ -268,10 +384,10 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
         S[side] = C->S[side].data();
     }
     C->logI = ws.conf.logI;
-    C->small[0] = small[0];
-    C->small[1] = small[1];
+    C->small[0] = in.small[0];
+    C->small[1] = in.small[1];
     double const t0 = wct_seconds();
-    lsg_sieve(ctx, &qi, sd, nsides, S);
+    lsg_sieve(ctx, &in.qi, in.sd, nsides, S, in.bound, nullptr);
     {
         std::lock_guard<std::mutex> const dummy(stats_lock);
         stats_wall += wct_seconds() - t0;
@@ -343,6 +459,12 @@ void las_sieve_gpu_check_region(nfs_work const & ws, int side, unsigned int N,
 
 void las_sieve_gpu_report()
 {
+    if (real_mode() && stats_calls) {
+        verbose_fmt_print(0, 1, "# GPU siever: {} special-q, {:.2f} s"
+                " (GPU and copies), {} survivors\n", stats_calls, stats_wall,
+                stats_survivors);
+        return;
+    }
     if (!check_mode()) return;
     verbose_fmt_print(0, 1, "# GPU sieve check: {} side-regions, {} coprime"
             " positions compared, {} mismatches; GPU {} calls, {:.2f} s\n",
@@ -352,6 +474,9 @@ void las_sieve_gpu_report()
 
 #else
 
+bool las_sieve_gpu_enabled(nfs_work const &, qlattice_basis const &) { return false; }
+bool las_sieve_gpu_sieve(nfs_work &, qlattice_basis const &,
+        std::vector<gpu_sieve_region> &) { return false; }
 bool las_sieve_gpu_run(nfs_work &, qlattice_basis const &) { return false; }
 void las_sieve_gpu_check_region(nfs_work const &, int, unsigned int,
         unsigned char const *) {}

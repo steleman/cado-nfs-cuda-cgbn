@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -309,6 +310,96 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n, int logI,
 }
 /* }}} */
 
+/* {{{ survivors and resieving */
+__device__ __forceinline__ bool coprime_ij(uint64_t x, int logI)
+{
+    long const i = (long) (x & ((1u << logI) - 1)) - (1L << (logI - 1));
+    unsigned long const j = x >> logI;
+    if (j == 0) return i == 1;
+    unsigned long a = i < 0 ? -i : i, b = j;
+    if (a == 0) return b == 1;
+    /* binary gcd */
+    int const k = __ffsll((long long) (a | b)) - 1;
+    if (k) return false;
+    a >>= __ffsll((long long) a) - 1;
+    do {
+        b >>= __ffsll((long long) b) - 1;
+        if (a > b) { unsigned long const t = a; a = b; b = t; }
+        b -= a;
+    } while (b);
+    return a == 1;
+}
+
+__global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
+        uint64_t area, int logI, uint8_t b0, uint8_t b1,
+        lsg_survivor * surv, uint32_t * nsurv, uint32_t cap, uint32_t * bitmap)
+{
+    uint64_t const x = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (x >= area) return;
+    uint8_t const s0 = S0[x], s1 = S1[x];
+    if (s0 > b0 || s1 > b1) return;
+    if (!coprime_ij(x, logI)) return;
+    uint32_t const k = atomicAdd(nsurv, 1u);
+    if (k < cap) {
+        lsg_survivor v;
+        v.x = (uint32_t) x; v.S[0] = s0; v.S[1] = s1; v.pad = 0;
+        surv[k] = v;
+    }
+    atomicOr(&bitmap[x >> 5], 1u << (x & 31));
+}
+
+__global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
+        const uint32_t * bitmap, uint32_t side, lsg_hit_large * hits,
+        uint32_t * nhits, uint32_t cap)
+{
+    uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n) return;
+    lsg_lat const E = lats[t];
+    lfg_state st;
+    if (!setup_walk(E, Q, st)) return;
+    uint32_t const maskI = (1u << Q.logI) - 1;
+    uint64_t const end = (uint64_t) Q.J << Q.logI;
+    for (; st.x < end; step(st, maskI)) {
+        if (!((bitmap[st.x >> 5] >> (st.x & 31)) & 1)) continue;
+        uint32_t const k = atomicAdd(nhits, 1u);
+        if (k < cap) {
+            lsg_hit_large h;
+            h.x = (uint32_t) st.x; h.slice = E.L.slice; h.hint = E.L.hint; h.side = side;
+            hits[k] = h;
+        }
+    }
+}
+
+__global__ void lsg_resieve_small(const lsg_survivor * surv, uint32_t nsurv,
+        const lsg_small * E, uint32_t n, int logI, uint32_t side,
+        lsg_hit_small * hits, uint32_t * nhits, uint32_t cap)
+{
+    uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= nsurv) return;
+    uint32_t const x = surv[t].x;
+    uint32_t const ir = x & ((1u << logI) - 1);   /* i + I/2 */
+    uint32_t const j = x >> logI;
+    uint32_t const hI = 1u << (logI - 1);
+    for (uint32_t e = 0; e < n; e++) {
+        lsg_small const s = E[e];
+        if (!s.resieve) continue;
+        bool hit;
+        if (s.kind == 0) {
+            hit = ir % s.q == (uint32_t) (((uint64_t) s.r * j + hI) % s.q);
+        } else {
+            hit = (j % s.g == 0) && ir % s.q == (uint32_t) (((uint64_t) s.r * (j / s.g) + hI) % s.q);
+        }
+        if (!hit) continue;
+        uint32_t const k = atomicAdd(nhits, 1u);
+        if (k < cap) {
+            lsg_hit_small h;
+            h.x = x; h.p = s.kind == 0 ? s.q : s.g; h.side = side;
+            hits[k] = h;
+        }
+    }
+}
+/* }}} */
+
 /* {{{ host */
 struct lsg_ctx {
     int device = 0;
@@ -316,8 +407,17 @@ struct lsg_ctx {
     uint8_t * d_norms = nullptr; size_t cap_norms = 0;
     uint32_t * d_SS = nullptr; size_t cap_SS = 0;
     uint8_t * d_S[2] = { nullptr, nullptr }; size_t cap_S[2] = { 0, 0 };
-    lsg_lat * d_lats = nullptr; size_t cap_lats = 0;
-    lsg_small * d_small = nullptr; size_t cap_small = 0;
+    lsg_lat * d_lats[2] = { nullptr, nullptr }; size_t cap_lats[2] = { 0, 0 };
+    lsg_small * d_small[2] = { nullptr, nullptr }; size_t cap_small[2] = { 0, 0 };
+    uint32_t * d_bitmap = nullptr; size_t cap_bitmap = 0;
+    uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
+    uint32_t * h_counts = nullptr;
+    lsg_survivor * d_surv = nullptr; size_t cap_surv = 0;
+    lsg_hit_large * d_hl = nullptr; size_t cap_hl = 0;
+    lsg_hit_small * d_hs = nullptr; size_t cap_hs = 0;
+    lsg_survivor * h_surv = nullptr; size_t cap_h_surv = 0;
+    lsg_hit_large * h_hl = nullptr; size_t cap_h_hl = 0;
+    lsg_hit_small * h_hs = nullptr; size_t cap_h_hs = 0;
     double * d_G = nullptr; size_t cap_G = 0;
     double seconds = 0;
     unsigned long calls = 0;
@@ -329,6 +429,13 @@ template<typename T> static void grow(T *& p, size_t & cap, size_t n)
     cudaFree(p);
     cap = n + n / 8 + 16;
     CK(cudaMalloc(&p, cap * sizeof(T)));
+}
+template<typename T> static void grow_host(T *& p, size_t & cap, size_t n)
+{
+    if (n <= cap) return;
+    cudaFreeHost(p);
+    cap = n + n / 8 + 16;
+    CK(cudaMallocHost(&p, cap * sizeof(T)));
 }
 
 struct lsg_ctx * lsg_ctx_create(void)
@@ -342,6 +449,8 @@ struct lsg_ctx * lsg_ctx_create(void)
     c->device = (e ? atoi(e) : 0) % ndev;
     CK(cudaSetDevice(c->device));
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
+    CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
+    CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
     size_t const sh = (size_t(1) << TILE_LOG) * 2;
     CK(cudaFuncSetAttribute(lsg_small_tiles,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh));
@@ -353,13 +462,18 @@ void lsg_ctx_free(struct lsg_ctx * c)
     if (!c) return;
     cudaSetDevice(c->device);
     cudaFree(c->d_norms); cudaFree(c->d_SS); cudaFree(c->d_S[0]); cudaFree(c->d_S[1]);
-    cudaFree(c->d_lats); cudaFree(c->d_small); cudaFree(c->d_G);
+    for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
+    cudaFree(c->d_G); cudaFree(c->d_bitmap); cudaFree(c->d_counts);
+    cudaFree(c->d_surv); cudaFree(c->d_hl); cudaFree(c->d_hs);
+    cudaFreeHost(c->h_counts); cudaFreeHost(c->h_surv); cudaFreeHost(c->h_hl);
+    cudaFreeHost(c->h_hs);
     cudaStreamDestroy(c->stream);
     delete c;
 }
 
 void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
-        const struct lsg_side * sides, int nsides, uint8_t ** S)
+        const struct lsg_side * sides, int nsides, uint8_t ** S,
+        const uint8_t * bound, struct lsg_out * out)
 {
     CK(cudaSetDevice(c->device));
     cudaEvent_t e0, e1;
@@ -395,22 +509,22 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         CK(cudaGetLastError());
         /* large primes */
         CK(cudaMemsetAsync(c->d_SS, 0, area / 2 * sizeof(uint32_t), c->stream));
-        grow(c->d_lats, c->cap_lats, sd.nlats);
+        grow(c->d_lats[side], c->cap_lats[side], sd.nlats);
         if (sd.nlats) {
-            CK(cudaMemcpyAsync(c->d_lats, sd.lats, sd.nlats * sizeof(lsg_lat),
+            CK(cudaMemcpyAsync(c->d_lats[side], sd.lats, sd.nlats * sizeof(lsg_lat),
                         cudaMemcpyHostToDevice, c->stream));
             lsg_large<<<(unsigned) ((sd.nlats + 127) / 128), 128, 0, c->stream>>>(
-                    c->d_lats, (uint32_t) sd.nlats, Q, c->d_SS);
+                    c->d_lats[side], (uint32_t) sd.nlats, Q, c->d_SS);
             CK(cudaGetLastError());
         }
         /* small primes and the final values */
-        grow(c->d_small, c->cap_small, sd.nsmall + 1);
+        grow(c->d_small[side], c->cap_small[side], sd.nsmall + 1);
         if (sd.nsmall)
-            CK(cudaMemcpyAsync(c->d_small, sd.small, sd.nsmall * sizeof(lsg_small),
+            CK(cudaMemcpyAsync(c->d_small[side], sd.small, sd.nsmall * sizeof(lsg_small),
                         cudaMemcpyHostToDevice, c->stream));
         unsigned const ntiles = (unsigned) (area >> TILE_LOG);
         lsg_small_tiles<<<ntiles, 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
-                c->d_small, (uint32_t) sd.nsmall, Qi->logI, c->d_SS, c->d_norms,
+                c->d_small[side], (uint32_t) sd.nsmall, Qi->logI, c->d_SS, c->d_norms,
                 c->d_S[side]);
         CK(cudaGetLastError());
         if (S && S[side])
@@ -419,6 +533,67 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         c->stream));
         /* the inputs are host memory that the caller may reuse */
         CK(cudaStreamSynchronize(c->stream));
+    }
+
+    if (out && nsides == 2) {
+        /* survivors, then resieving, retried with more room if needed */
+        size_t const nwords = (area + 31) / 32;
+        grow(c->d_bitmap, c->cap_bitmap, nwords);
+        CK(cudaMemsetAsync(c->d_bitmap, 0, nwords * sizeof(uint32_t), c->stream));
+        size_t cap = std::max<size_t>(c->cap_surv, 65536);
+        for (;;) {
+            grow(c->d_surv, c->cap_surv, cap);
+            CK(cudaMemsetAsync(c->d_counts, 0, 4 * sizeof(uint32_t), c->stream));
+            lsg_survivors<<<(unsigned) ((area + 255) / 256), 256, 0, c->stream>>>(
+                    c->d_S[0], c->d_S[1], area, Qi->logI, bound[0], bound[1],
+                    c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap);
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(c->h_counts, c->d_counts, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, c->stream));
+            CK(cudaStreamSynchronize(c->stream));
+            if (c->h_counts[0] <= c->cap_surv) break;
+            cap = c->h_counts[0];
+        }
+        uint32_t const nsurv = c->h_counts[0];
+        size_t capl = std::max<size_t>(c->cap_hl, 16 * (size_t) nsurv + 1024);
+        size_t caps = std::max<size_t>(c->cap_hs, 16 * (size_t) nsurv + 1024);
+        for (;;) {
+            grow(c->d_hl, c->cap_hl, capl);
+            grow(c->d_hs, c->cap_hs, caps);
+            CK(cudaMemsetAsync(c->d_counts + 1, 0, 2 * sizeof(uint32_t), c->stream));
+            for (int side = 0; side < 2; side++) {
+                lsg_side const & sd = sides[side];
+                if (sd.nlats)
+                    lsg_resieve_large<<<(unsigned) ((sd.nlats + 127) / 128), 128, 0, c->stream>>>(
+                            c->d_lats[side], (uint32_t) sd.nlats, Q, c->d_bitmap, side,
+                            c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
+                if (nsurv && sd.nsmall)
+                    lsg_resieve_small<<<(nsurv + 127) / 128, 128, 0, c->stream>>>(
+                            c->d_surv, nsurv, c->d_small[side], (uint32_t) sd.nsmall,
+                            Qi->logI, side, c->d_hs, c->d_counts + 2, (uint32_t) c->cap_hs);
+            }
+            CK(cudaGetLastError());
+            CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, c->stream));
+            CK(cudaStreamSynchronize(c->stream));
+            if (c->h_counts[1] <= c->cap_hl && c->h_counts[2] <= c->cap_hs) break;
+            capl = std::max<size_t>(capl, c->h_counts[1]);
+            caps = std::max<size_t>(caps, c->h_counts[2]);
+        }
+        uint32_t const nl = c->h_counts[1], ns = c->h_counts[2];
+        grow_host(c->h_surv, c->cap_h_surv, nsurv + 1);
+        grow_host(c->h_hl, c->cap_h_hl, nl + 1);
+        grow_host(c->h_hs, c->cap_h_hs, ns + 1);
+        if (nsurv) CK(cudaMemcpyAsync(c->h_surv, c->d_surv, nsurv * sizeof(lsg_survivor),
+                    cudaMemcpyDeviceToHost, c->stream));
+        if (nl) CK(cudaMemcpyAsync(c->h_hl, c->d_hl, nl * sizeof(lsg_hit_large),
+                    cudaMemcpyDeviceToHost, c->stream));
+        if (ns) CK(cudaMemcpyAsync(c->h_hs, c->d_hs, ns * sizeof(lsg_hit_small),
+                    cudaMemcpyDeviceToHost, c->stream));
+        CK(cudaStreamSynchronize(c->stream));
+        out->surv = c->h_surv; out->nsurv = nsurv;
+        out->large = c->h_hl; out->nlarge = nl;
+        out->small = c->h_hs; out->nsmall = ns;
     }
     CK(cudaEventRecord(e1, c->stream));
     CK(cudaStreamSynchronize(c->stream));

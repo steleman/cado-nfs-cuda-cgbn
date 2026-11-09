@@ -836,6 +836,43 @@ static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofa
 
     where_am_I::begin_special_q(ws, Q);
 
+#ifndef SIQS_SIEVE
+    /* the GPU siever (las-sieve-gpu.hpp): the small sieve data, then the
+     * whole region on the GPU, then the survivors as usual */
+    if (las_sieve_gpu_enabled(ws, Q)) {
+        {
+            SIBLING_TIMER(timer_special_q, "prepare small sieve");
+            for (int side = 0; side < nsides; side++) {
+                nfs_work::side_data & wss(ws.sides[side]);
+                wss.ssd->small_sieve_init(
+                        wss.fbs->small_sieve_entries.resieved,
+                        wss.fbs->small_sieve_entries.rest,
+                        ws.conf.logI,
+                        side,
+                        wss.fbK,
+                        Q,
+                        wss.lognorms.scale);
+            }
+        }
+        auto regions = std::make_shared<std::vector<gpu_sieve_region>>();
+        bool ok;
+        {
+            SIBLING_TIMER(timer_special_q, "GPU siever");
+            ok = las_sieve_gpu_sieve(ws, Q, *regions);
+        }
+        if (ok) {
+            CHILD_TIMER(timer_special_q, "process_bucket_region outer container");
+            TIMER_CATEGORY(timer_special_q, sieving_mixed());
+            process_gpu_regions(ws, wc_p, aux_p, Q, pool, w, regions);
+            if (sync_at_special_q)
+                pool.drain_all_queues();
+            else
+                pool.drain_queue(thread_pool::QUEUE_GENERIC);
+            return;
+        }
+    }
+#endif
+
     /* TODO: is there a way to share this in sublat mode ? */
 
     /* This lives as long as the thread of the subjob, so that the

@@ -40,6 +40,7 @@
 #include "las-detached-cofac.hpp"
 #include "las-cofac-gpu.hpp"
 #include "las-sieve-gpu.hpp"
+#include "bucket-push-update.hpp"       // IWYU pragma: keep
 #include "las-divide-primes.hpp"
 #include "las-dumpfile.hpp"
 #include "las-globals.hpp"
@@ -230,6 +231,8 @@ struct process_bucket_region_run {/*{{{*/
     void cofactoring_sync (survivors_t & survivors2);
     void filter_survivors_by_region(survivors_t & survivors);
     void operator()();
+    /* the region was sieved on the GPU (las-sieve-gpu.hpp) */
+    void run_gpu(gpu_sieve_region const & G);
 };
 /*}}}*/
 
@@ -1035,6 +1038,63 @@ void process_bucket_region_run::operator()() {/*{{{*/
 #endif
 
     cofactoring_sync(survivors);
+}/*}}}*/
+
+void process_bucket_region_run::run_gpu(gpu_sieve_region const & G)/*{{{*/
+{
+    int const nsides = (int) sides.size();
+
+    /* what search_survivors counts */
+    rep.survivors.before_sieve += 1U << LOG_BUCKET_REGION;
+
+    /* only the survivors' positions are read from here on */
+    for (int side = 0; side < nsides; side++)
+        for (size_t k = 0; k < G.x.size(); k++)
+            S[side][G.x[k]] = G.S[side][k];
+
+    survivors_t survivors(G.x.begin(), G.x.end());
+
+    if (!wc_p->accept_estimate.empty() && nsides == 2 && S[0] && S[1])
+        filter_survivors_by_region(survivors);
+
+    /* purge_buckets and resieve, from what the GPU found */
+    for (int side = 0; !survivors.empty() && do_resieve && side < nsides; side++) {
+        MARK_TIMER_FOR_SIDE(timer, side);
+        sides[side].purged.allocate_memory(ws.local_memory,
+                G.purged[side].size() + 1);
+        for (auto const & u : G.purged[side])
+            sides[side].purged.push_update(u);
+        sides[side].purged.sort();
+        sides[side].primes.allocate_memory(ws.local_memory,
+                G.primes[side].size() + 1);
+        for (auto const & u : G.primes[side])
+            sides[side].primes.push_update(u);
+        sides[side].primes.sort();
+    }
+
+    cofactoring_sync(survivors);
+}/*}}}*/
+
+void process_gpu_regions(
+        nfs_work & ws,
+        std::shared_ptr<nfs_work_cofac> wc_p,
+        std::shared_ptr<nfs_aux> aux_p,
+        ALGO::special_q_data const & Q,
+        thread_pool & pool,
+        where_am_I & w,
+        std::shared_ptr<std::vector<gpu_sieve_region>> regions)/*{{{*/
+{
+    for (size_t k = 0; k < regions->size(); k++) {
+        pool.add_task(thread_pool::QUEUE_GENERIC, 0.0,
+                [&ws, wc_p, aux_p, &Q, w, regions, k](worker_thread * worker) {
+                    timetree_t & timer(aux_p->get_timer(worker));
+                    ENTER_THREAD_TIMER(timer);
+                    gpu_sieve_region const & G = (*regions)[k];
+                    process_bucket_region_run R(ws, wc_p, aux_p, Q, w,
+                            0, 0, G.N, timer, worker);
+                    R.run_gpu(G);
+                });
+    }
 }/*}}}*/
 
 void process_many_bucket_regions(

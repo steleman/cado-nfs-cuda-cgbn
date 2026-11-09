@@ -72,15 +72,43 @@ struct lsg_qinfo {
     uint32_t J;
 };
 
+/* survivors and what resieving finds on them */
+struct lsg_survivor {
+    uint32_t x;         /* position, row major */
+    uint8_t S[2];       /* the sieve values */
+    uint16_t pad;
+};
+struct lsg_hit_large {  /* a bucket-sieved entry that hits a survivor */
+    uint32_t x;
+    uint16_t slice;     /* as in lsg_lat */
+    uint16_t hint;
+    uint32_t side;
+};
+struct lsg_hit_small {  /* a resieved small sieve entry that hits */
+    uint32_t x;
+    uint32_t p;         /* the prime recorded (as resieve_small_bucket_region) */
+    uint32_t side;
+};
+struct lsg_out {
+    const struct lsg_survivor * surv; size_t nsurv;
+    const struct lsg_hit_large * large; size_t nlarge;
+    const struct lsg_hit_small * small; size_t nsmall;
+};
+
 struct lsg_ctx;
 
 struct lsg_ctx * lsg_ctx_create(void);
 void lsg_ctx_free(struct lsg_ctx *);
 
 /* Sieves both sides; the final sieve arrays (I*J bytes each, row major,
- * i from -I/2) are copied to S[side] if S[side] != NULL. */
+ * i from -I/2) are copied to S[side] if S != NULL and S[side] != NULL.
+ * If out != NULL, also finds the survivors (S[side] <= bound[side] on
+ * both sides, gcd(i,j) = 1, only (1,0) on row 0) and resieves them;
+ * the arrays belong to the context and stay valid until its next call.
+ * The small sieve entries with resieve != 0 are resieved. */
 void lsg_sieve(struct lsg_ctx *, const struct lsg_qinfo *,
-        const struct lsg_side * sides, int nsides, uint8_t ** S);
+        const struct lsg_side * sides, int nsides, uint8_t ** S,
+        const uint8_t * bound, struct lsg_out * out);
 
 void lsg_ctx_stats(const struct lsg_ctx *, double * seconds, unsigned long * calls);
 
