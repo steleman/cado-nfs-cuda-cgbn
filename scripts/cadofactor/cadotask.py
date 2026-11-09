@@ -6227,21 +6227,27 @@ class SqrtTask(Task):
             purged = self.merged_args[0].pop("purged", None)
             index = self.merged_args[0].pop("index", None)
             kernel = self.merged_args[0].pop("kernel", None)
+            # threads = 0 means "choose" (auto_threads, below): the
+            # step that writes the dependency files runs with 1
+            ab_args = dict(self.merged_args[0])
+            if ab_args.get("threads", 1) == 0:
+                ab_args["threads"] = 1
             p = cadoprograms.Sqrt(ab=True,
                                   prefix=prefix, purged=purged,
                                   index=index, kernel=kernel,
                                   stdout=str(stdoutpath),
                                   stderr=str(stderrpath),
-                                  **self.merged_args[0])
+                                  **ab_args)
             message = self.submit_command(p, None, log_errors=True)
             if message.get_exitcode(0) != 0:
                 raise Exception("Program failed")
 
-            t = self.progparams[0].get("threads", 1)
+            dep_args = dict(self.merged_args[0])
+            t = dep_args.get("threads", 1)
             if t == 0:
                 t = self.auto_threads(stderrpath)
-                self.progparams[0]["threads"] = t
                 self.logger.info("Processing %d dependencies at a time", t)
+            dep_args["threads"] = t
             while not self.is_done():
                 dep = self.state.get("next_dep", 0)
                 # if t == 1:
@@ -6257,7 +6263,7 @@ class SqrtTask(Task):
                     args["side0"] = args["side1"] = True
                 else:
                     args["qs"] = True
-                p = cadoprograms.Sqrt(**args, **self.merged_args[0])
+                p = cadoprograms.Sqrt(**args, **dep_args)
                 message = self.submit_command(p, f"dep{dep}", log_errors=True)
                 if message.get_exitcode(0) != 0:
                     raise Exception("Program failed")
