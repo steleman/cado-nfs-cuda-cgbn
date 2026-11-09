@@ -1059,6 +1059,18 @@ class Cado_NFS_toplevel(object):
             pa.set_simple(p, "Machine,%d,4" % max(1, per_gpu // 4))
             os.environ["CADO_SIEVE_WU_LIMIT"] = str(ngpu)
             self.las_gpu_layout = True
+            # each las pays about 0.3 s to start (CUDA context, factor
+            # base): with one workunit per GPU at a time, larger ones
+            # (5 times the parameter file's q-range) waste less of it.
+            # c120: 313 workunits of 1.5 s sieving + 0.3 s start.
+            # A q-range given on the command line is kept.
+            p = "tasks.sieve.qrange"
+            given = any(o.split("=")[0].strip().endswith("qrange")
+                        for o in (self.args.options or []))
+            q = int(pa.get_or_set_default(p, 0) or 0)
+            if q and not given:
+                pa.set_simple(p, 5 * q)
+                self.logger.info("%s=%d for the GPU siever", p, 5 * q)
             self.logger.info("%d GPU(s) for las: %s=%s, at most %d sieving"
                              " workunit(s) at a time"
                              % (ngpu, p, pa.get_or_set_default(p), ngpu))
