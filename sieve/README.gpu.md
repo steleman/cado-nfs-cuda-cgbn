@@ -189,3 +189,25 @@ CPU instead of ~1700% for the same wall time. `CADO_LAS_GPU_SPIN=1`
 spins.
 
 Full c120 (`cado-nfs.py -t 32`): 401 s -> 385 s, sieving 3:40 -> 3:29.
+
+### Measured limits, and two more designs dropped (Nov 2026)
+
+GPU metrics (nsys, 16 subjobs, I=14): SMs active 94%, warp slots 79%
+full, instruction issue 23%, DRAM ~51% of its bandwidth. The GPU is full
+of warps waiting on memory. lsg_large fills the memory request queue
+(Nsight Compute: lg_throttle and long-scoreboard stalls). Each special-q
+at I=14 makes ~59M large-prime hits per side; each costs a global atomic
+and a step of the resieve walk. Alone, lsg_large handles ~39G hits/s.
+
+- Norms per 2^26 positions (both sides, one launch) instead of per slab:
+  relations identical; I=12 2% faster, I=14/15 6% slower. A per-row
+  FP32 compute_y changed nothing, and without the stores the kernel
+  takes 121 instead of 172 us: its cost is the sequential row algorithm
+  (kept so that the bytes are the CPU's).
+- Bucket primes below 2^MID sieved in the shared-memory tiles (one
+  modular reduction per prime and row) and resieved along the rows:
+  GPU sieve check 0 mismatches and relations identical, but slower at
+  every bound, because the work is primes x rows instead of hits (I=14,
+  one subjob, GPU time per run: base 0.82 s; MID=15 1.03 s, 16 1.14 s,
+  17 1.36 s, 18 1.79 s). The FK walk visits only the hits and is the
+  cheaper way.

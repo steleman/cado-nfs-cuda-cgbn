@@ -83,3 +83,17 @@ Checks: V, A, S and C files byte-identical between the host loop and the GPU
 loop, and between 1x1 and 2x2 / 3x1 / 1x3 MPI grids (both transports, 4
 ranks on one GPU); full runs factor the c120. Multi-GPU speed is untested
 (single-GPU host).
+
+## lingen on the GPU: measured, not done (Nov 2026)
+
+On the c120 (m = n = 128, 10000 iterations), lingen_b64 takes 12.3 s
+wall (106 s CPU): 6.8 s in the basecase (128 sequential calls on length
+79, which a GPU cannot run in parallel) and 5.4 s in the recursive
+products, plain gf2x_mul per entry (all below the ternary/cantor FFT
+thresholds of 6400). The GPU has no carry-less multiply; its 1-bit
+tensor-core MMA (mma.sync m16n8k256 b1 and.popc, correct on sm_120)
+peaks at ~122 T GF(2) multiply-adds/s on the RTX PRO 4500, against
+~92 T achieved by gf2x with PCLMUL on 32 threads (~340 T peak). A GPU
+lingen would at best match the CPU here, so it was not written.
+recursive:64 instead of 128 gave the same F files in 10.8 s instead of
+11.8 s with 35% more CPU; not changed.
