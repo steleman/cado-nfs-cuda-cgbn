@@ -54,11 +54,17 @@ struct lsg_norm {
     double cexp2[257];
 };
 
+/* the bucket-sieved entries of a factor base, on the GPU */
+struct lsg_table;
+struct lsg_table * lsg_table_create(const struct lsg_lat * lats, size_t n);
+void lsg_table_free(struct lsg_table *);
+
 struct lsg_side {
     struct lsg_norm norm;
     const double * G_endpoints;     /* host, nseg + 1 */
     const double * G_equations;     /* host, 2 * nseg */
-    const struct lsg_lat * lats;    /* host, nlats */
+    const struct lsg_table * table; /* the factor base's entries */
+    const struct lsg_lat * lats;    /* host, nlats: more, for this q */
     size_t nlats;
     const struct lsg_small * small; /* host, nsmall */
     size_t nsmall;

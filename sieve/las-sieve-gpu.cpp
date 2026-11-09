@@ -71,6 +71,8 @@ lsg_ctx * context()
  * GPU as they are, powers of 2 are transformed on the host per q */
 struct side_table {
     std::vector<lsg_lat> lats;
+    lsg_table * dev = nullptr;      /* lats, on the GPU */
+    ~side_table() { lsg_table_free(dev); }
     std::vector<slice_index_t> slice_index;     /* local -> global */
     struct pow2 { fb_entry_general const * e; uint16_t hint, slice; uint8_t logp; };
     std::vector<pow2> pow2s;
@@ -122,6 +124,7 @@ std::shared_ptr<side_table> get_table(nfs_work const & ws, int side)
             ls++;
         });
     }
+    T->dev = lsg_table_create(T->lats.data(), T->lats.size());
     tables[key] = T;
     return T;
 }
@@ -230,7 +233,8 @@ bool build_inputs(nfs_work & ws, qlattice_basis const & Q, gpu_inputs & in)
 
         auto T = get_table(ws, side);
         in.T[side] = T;
-        lats[side] = T->lats;
+        sd[side].table = T->dev;
+        lats[side].clear();     /* the table is on the GPU; only the powers of 2 here */
         for (auto const & pw : T->pow2s) {
             fb_entry_general const & e = *pw.e;
             if (!Q.is_coprime_to(e.p)) continue;
@@ -298,6 +302,10 @@ bool build_inputs(nfs_work & ws, qlattice_basis const & Q, gpu_inputs & in)
                             side, s.raw_p(), s.raw_r(), s.raw_offset(), s.logp,
                             s.is_proj(), s.is_pow2(), s.is_pattern_sieved(), s.is_pow());
         }
+        /* by q: the kernel gives warps to the small ones (the order does
+         * not matter otherwise) */
+        std::stable_sort(small[side].begin(), small[side].end(),
+                [](lsg_small const & a, lsg_small const & b) { return a.q < b.q; });
         sd[side].small = small[side].data();
         sd[side].nsmall = small[side].size();
     }
