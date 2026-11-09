@@ -13,6 +13,20 @@ add_library(polyselect_common
     )
 target_link_libraries (polyselect_common PUBLIC utils)
 cado_apply_pch(polyselect_common)
+if(HAVE_CUDA)
+    # GPU size optimization (size_optimization.cpp): the double
+    # arithmetic must be the CPU's, hence no contraction into FMA
+    add_library(sopt_gpu_kernels STATIC sopt_gpu_kernels.cu)
+    set_target_properties(sopt_gpu_kernels PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CUDA_RUNTIME_LIBRARY Shared)
+    target_compile_options(sopt_gpu_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false -lineinfo>)
+    target_link_libraries(sopt_gpu_kernels PUBLIC CUDA::cudart)
+    # not used by polyselect yet (see README.gpu.md): only by its test
+    add_executable(sopt_gpu_test EXCLUDE_FROM_ALL sopt_gpu_test.cpp)
+    target_link_libraries(sopt_gpu_test PRIVATE polyselect_common sopt_gpu_kernels)
+endif()
 
 # It _seems_ that several polyselect-like libraries share the same
 # general working principle, and that these objects can be treated as a

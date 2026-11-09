@@ -132,3 +132,36 @@ compares, and recounts every root count with the CPU's
 The c120's 48 polynomials (24 workunits, `-t 2`, 8 at a time): 64 s ->
 23 s; 21 workunits identical, 3 better (above). ctest's 60 polyselect
 tests pass, also with the checks on and with the GPU off.
+
+## Size optimization: exact GPU code, not used yet
+
+`sopt_gpu_kernels.cu` computes `L2_skew_lognorm` and runs whole local
+descents (`sopt_local_descent`) on the GPU, one per thread:
+
+- the integers (translations and rotations by +-2^e) are fixed-width two's
+  complement; a value that does not fit hands the descent back to the
+  CPU;
+- the floating-point part is the CPU's, operation for operation, built
+  with `-fmad=false` (the CPU build has no FMA contraction; its explicit
+  `fma` calls are kept): `mpz_get_d_2exp` + `ldexp`, the derivative
+  numerator, the root bound, the roots by false position / bisection,
+  `L2_lognorm` up to its `log`;
+- only the `log` differs (CUDA's is within 1 ulp, glibc's within 0.52):
+  each value carries an error bound (2 ulp of its log + 2 ulp of the
+  result), and a comparison closer than the two bounds hands the descent
+  back to the CPU.
+
+`sopt_gpu_test <poly file> [variants]` (`make sopt_gpu_test`) checks it:
+on the c120's 48 pairs and 9600 random rotations/translations of them,
+the skewness and the lognorm (GPU `tt`, CPU log) equal the CPU's bit for
+bit (0 differences), and every descent the GPU finishes gives the CPU's
+polynomials (8514 of 8514; 12% are handed back, near-ties within a few
+ulp at the bottom of the descent).
+
+Why it is not used: on this RTX PRO 4500 (FP64 at 1/64 of FP32) it is
+slower than the CPU. Evaluations of `L2_skew_lognorm`: 32 CPU threads
+20.2 M/s; the GPU 15.5 M/s on 72,000 independent ones, about 10 M/s inside
+descents, and a batch is as slow as its slowest descent (1008 descents:
+2.8 s, one CPU thread 1.9 s), while polyselect has about 2400 descents per
+ad. On GPUs with fast FP64 (H100/B200: 1/2 of FP32) the same code should
+be 30x faster per SM.
