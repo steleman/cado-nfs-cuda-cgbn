@@ -171,7 +171,11 @@ struct las_parallel_desc::helper {
              * indicator of this situation, and we must make sure
              * that we return sane defaults in all cases. It's quite
              * ugly and should be reworked.
+             * (depth was left as hwloc's: on a hybrid processor such as
+             * a 13900K, with cores of 2 PUs and of 1, -t Machine,16,2
+             * then failed in BUG() looking for 16 cpusets of 2 PUs.)
              */
+            depth = 0;
             return;
         }
 
