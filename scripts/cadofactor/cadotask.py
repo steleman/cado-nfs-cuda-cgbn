@@ -2806,8 +2806,10 @@ class Polysel2Task(ClientServerTask,
         self.progparams[0].setdefault("Bg", float(2**self.params["lpb0"]))
         if "batch" not in self.params:
             t = self.progparams[0].get("threads", 1)
-            # batch = 5 rounded up to a multiple of t
-            self.params["batch"] = (4 // t + 1) * t
+            # one polynomial per thread of a client: with batches of
+            # 5 rounded up to a multiple of t (the old default), the 48
+            # polynomials of a c120 went to 8 of its 16 clients
+            self.params["batch"] = t
         self.poly_to_submit = None
 
     def run(self):
