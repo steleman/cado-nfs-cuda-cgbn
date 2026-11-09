@@ -76,8 +76,20 @@ add_executable (polyselect_ropt
     ropt_str.cpp
     ropt_tree.c
     ropt_sublattice_priority_queue.cpp
+    ropt_gpu.cpp
 )
 target_link_libraries (polyselect_ropt PRIVATE polyselect_common ${pthread_libs})
+if(HAVE_CUDA)
+    # GPU root sieve (ropt_gpu.cpp)
+    add_library(ropt_gpu_kernels STATIC ropt_gpu_kernels.cu)
+    set_target_properties(ropt_gpu_kernels PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CUDA_RUNTIME_LIBRARY Shared)
+    target_compile_options(ropt_gpu_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(ropt_gpu_kernels PUBLIC CUDA::cudart)
+    target_link_libraries(polyselect_ropt PRIVATE ropt_gpu_kernels)
+endif()
 mark_targets_as_openmp(polyselect_ropt)
 cado_apply_pch(polyselect_ropt)
 

@@ -1,4 +1,4 @@
-# polyselect on NVIDIA GPUs (branch `cado-nfs-gpu`)
+# polyselect and polyselect_ropt on NVIDIA GPUs (branch `cado-nfs-gpu`)
 
 In a CUDA build (see `linalg/bwc/README.gpu.md`), `polyselect` (size
 optimization, stage 1) runs the collision search of Kleinjung's
@@ -75,3 +75,60 @@ which polynomials are kept; it stays on the CPU.
 polynomial per client thread per workunit (`tasks.polyselect.batch`
 defaults to the client's threads; it was 5 rounded up to a multiple of
 them, so a c120's 48 polynomials went to 8 of 16 clients).
+
+## Root optimization (`polyselect_ropt`)
+
+Almost all of ropt's time is in `ropt_stage2`, called a few hundred
+times per polynomial by the tuning (`ropt_tune_stage2_*`): a root sieve
+over an int16 array, then for the best few entries a translation
+(`sopt_local_descent`) and `MurphyE`, whose `get_alpha` counts the roots
+of f modulo every prime up to 2000.
+
+On the GPU (`ropt_gpu.cpp`, `ropt_gpu_kernels.cu`):
+
+- the sieve: `rootsieve_run_line` records its lines instead of sieving
+  them, and the GPU applies them (one warp per line, int32 atomics); the
+  CPU gets the int16 array back. The subtractions commute modulo 2^16,
+  so the array is the CPU's. Arrays of 2^14 to 2^26 entries.
+- the root counts of `get_alpha`: the candidates of a sieve array are
+  made first, then the GPU counts the roots of each modulo each prime
+  (one block per (polynomial, prime), f(x) for every x), then MurphyE runs
+  as before, in the same order. `get_alpha` takes the counts through a
+  per-thread hook (`set_alpha_rootcount_source`) where it would count
+  them itself (p^2 not dividing the discriminant); the rest of the
+  computation, and the order of the floating-point sum, are unchanged.
+
+`CADO_ROPT_GPU=0` turns both off, `CADO_ROPT_GPU_ALPHA=0` the root counts
+only; `CADO_ROPT_GPU_CHECK=1` sieves every array on the CPU too and
+compares, and recounts every root count with the CPU's
+`mpz_poly_roots_ulong`; `CADO_ROPT_GPU_VERBOSE=1` prints counts at exit.
+
+### Bugs fixed in the CPU sieve on the way
+
+- An array shorter than the L1 block size (`totnbb` = length / block,
+  rounded down, was 0) was not sieved at all: its candidates were the
+  first entries. In 3 of the c120's 24 workunits this changed the
+  result, each time for the better (best MurphyE 2.549 -> 2.580,
+  2.730 -> 2.944, 3.280 -> 3.343, x 1e-6); the other 21 are identical.
+- In an array of several rows (the `--adv ... --s2 -bmax` mode), the
+  last block of every row but the first was never sieved for simple
+  roots (`j_idx %= len_j` on a position in the whole array). With 9 rows,
+  blocks of 1000 instead of one per row changed 16 of 31 candidates;
+  now the block size changes nothing.
+- The tuning array size was half of the L1 size reported by cpuid, so
+  the same input gave different tunings on different machines, and on a
+  13900K even from one run to the next (P- and E-cores report 64 KB or
+  32 KB). It is now fixed at 16384 (the value for a 32 KB L1).
+
+### Results (one polynomial of the c120, one P-core of the 13900K)
+
+| | time |
+| --- | ---: |
+| before (`-O2`; cpuid said 32 KB) | 7.9 s |
+| CPU path now (no mpz work per block, no division per entry) | 6.9 s |
+| GPU sieve | 4.2 s |
+| GPU sieve and root counts | 2.6 s |
+
+The c120's 48 polynomials (24 workunits, `-t 2`, 8 at a time): 64 s ->
+23 s; 21 workunits identical, 3 better (above). ctest's 60 polyselect
+tests pass, also with the checks on and with the GPU off.
