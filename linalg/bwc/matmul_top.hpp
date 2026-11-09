@@ -136,4 +136,14 @@ extern void mmt_vec_unapply_P(matmul_top_data & mmt, mmt_vec & y);
 extern void mmt_apply_identity(mmt_vec & w, mmt_vec const & v);
 extern void indices_twist(matmul_top_data & mmt, std::vector<uint32_t> & xs, int d);
 
+/* The GPU context when the whole product in direction d runs on one GPU
+ * of this process, so that krylov and mksol can keep their vectors
+ * there: one job, one thread, no interleaving, one matrix, mm_impl=cuda.
+ * On such a 1x1 grid, reduce + broadcast after a product is a plain
+ * copy of the output into the input vector. nullptr otherwise, or when
+ * CADO_BWC_CUDA_RESIDENT=0. *gather receives the backend's product
+ * flag for direction d. */
+struct bwc_cuda_mat;
+extern bwc_cuda_mat * matmul_top_cuda_resident(matmul_top_data & mmt, int d, int * gather);
+
 #endif	/* MATMUL_TOP_HPP_ */

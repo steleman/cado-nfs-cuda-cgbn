@@ -41,6 +41,9 @@
 #include "timing.h"
 #include "utils_cxx.hpp"
 #include "verbose.hpp"
+#ifdef HAVE_CUDA
+#include "matmul-cuda-kernels.h"
+#endif
 
 ///////////////////////////////////////////////////////////////////
 /* Start with stuff that does not depend on abase at all -- this
@@ -174,6 +177,27 @@ void matmul_top_mul(matmul_top_data & mmt, mmt_vec * v, struct timing_data * tt)
     ASSERT_ALWAYS(v[0].consistency == 2);
 }
 /*}}}*/
+
+bwc_cuda_mat * matmul_top_cuda_resident(matmul_top_data & mmt, int d, int * gather)
+{
+#ifdef HAVE_CUDA
+    if (mmt.pi.m.totalsize != 1 || mmt.pi.interleaved)
+        return nullptr;
+    if (mmt.matrices.size() != 1)
+        return nullptr;
+    const char * e = getenv("CADO_BWC_CUDA_RESIDENT");
+    if (e && *e == '0')
+        return nullptr;
+    auto * acc = dynamic_cast<matmul_cuda_access *>(mmt.matrices[0].mm.get());
+    if (!acc)
+        return nullptr;
+    *gather = acc->cuda_gather(d);
+    return acc->cuda_mat();
+#else
+    (void) mmt; (void) d; (void) gather;
+    return nullptr;
+#endif
+}
 
 #if 0/*{{{*/
 /* no longer used -- was only used by prep.

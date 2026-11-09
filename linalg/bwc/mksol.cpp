@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <gmp.h>
 #include "fmt/base.h"
@@ -31,6 +32,9 @@
 #include "bwc_filenames.hpp"
 #include "utils_cxx.hpp"
 #include "cado_main.hpp"
+#ifdef HAVE_CUDA
+#include "matmul-cuda-kernels.h"
+#endif
 
 static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * arg MAYBE_UNUSED)
 {
@@ -243,6 +247,38 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
     }
     /* }}} */
 
+#ifdef HAVE_CUDA
+    /* One GPU does the whole product: keep y, the vi and the F
+     * coefficients of a window on it. */
+    int gpu_gather = 0;
+    bwc_cuda_mat * G = matmul_top_cuda_resident(mmt, ymy[0].d, &gpu_gather);
+    size_t const gpu_ybytes = As->vec_elt_stride(ymy[0].i1 - ymy[0].i0);
+    size_t const gpu_eblock = mmt_my_own_size_in_items(ymy[0]);
+    size_t const gpu_vibytes = Av->vec_elt_stride(gpu_eblock);
+    size_t const gpu_fbytes = one_fcoeff * bw->interval;
+    void * gpu_y[2] = { nullptr, nullptr };
+    std::vector<void *> gpu_vi(Av_multiplex, nullptr);
+    std::vector<void *> gpu_f(Av_multiplex, nullptr);
+    if (G) {
+        ASSERT_ALWAYS(ymy[1].i1 - ymy[1].i0 == ymy[0].i1 - ymy[0].i0);
+        ASSERT_ALWAYS(Av->simd_groupsize() % 64 == 0);
+        ASSERT_ALWAYS(As->simd_groupsize() % 64 == 0);
+        gpu_y[0] = bwc_cuda_alloc(G, gpu_ybytes);
+        gpu_y[1] = bwc_cuda_alloc(G, gpu_ybytes);
+        for(auto & p : gpu_vi) p = bwc_cuda_alloc(G, gpu_vibytes);
+        for(auto & p : gpu_f) p = bwc_cuda_alloc(G, gpu_fbytes);
+        if (tcan_print)
+            fmt::print("mksol: vectors kept on GPU {}\n", bwc_cuda_mat_device(G));
+    }
+    auto clean_gpu = call_dtor([&]() {
+        if (!G) return;
+        bwc_cuda_free(G, gpu_y[0]);
+        bwc_cuda_free(G, gpu_y[1]);
+        for(auto p : gpu_vi) bwc_cuda_free(G, p);
+        for(auto p : gpu_f) bwc_cuda_free(G, p);
+    });
+#endif
+
     unsigned int bw_end_copy = bw->end; /* avoid race conditions w/ interleaving */
     pi.interleaving_flip();
     pi.interleaving_flip();
@@ -409,6 +445,40 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
 
                 size_t const eblock = mmt_my_own_size_in_items(ymy[0]);
 
+#ifdef HAVE_CUDA
+                if (G) {
+                    size_t const yoff = As->vec_elt_stride(mmt_my_own_offset_in_items(ymy[0]));
+                    unsigned int const K = Av->simd_groupsize() / 64;
+                    unsigned int const L = As->simd_groupsize() / 64;
+                    for(unsigned int i = 0 ; i < Av_multiplex ; i++) {
+                        bwc_cuda_upload(G, gpu_vi[i], mmt_my_own_subvec(vi[i]), gpu_vibytes);
+                        bwc_cuda_upload(G, gpu_f[i], fcoeffs[i * As_multiplex], gpu_fbytes);
+                    }
+                    bwc_cuda_upload(G, gpu_y[0], ymy[0].v, gpu_ybytes);
+                    for(unsigned int k = 0 ; k < s1 - s0 ; k++) {
+                        for(unsigned int i = 0 ; i < Av_multiplex ; i++) {
+                            bwc_cuda_addmul_tiny(G,
+                                    (char *) gpu_y[0] + yoff,
+                                    gpu_vi[i],
+                                    (char *) gpu_f[i] + As->vec_elt_stride(
+                                        (s1 - s0 - 1 - k) * Av->simd_groupsize()),
+                                    eblock, K, L);
+                        }
+                        /* see below */
+                        if (i_window < n_windows-1 || k < s1 - s0 - 1) {
+                            bwc_cuda_mul_dev(G, gpu_y[1], gpu_y[0], gpu_gather);
+                            std::swap(gpu_y[0], gpu_y[1]);
+                            bwc_cuda_sync(G);
+                            /* the four timers matmul_top_mul would switch */
+                            for(int t = 0 ; t < 4 ; t++)
+                                timing_next_timer(timing);
+                            timing_check(pi, timing, s + sx - s1 + k + 1, tcan_print);
+                        }
+                    }
+                    bwc_cuda_download(G, ymy[0].v, gpu_y[0], gpu_ybytes);
+                    ymy[0].consistency = 2;
+                } else
+#endif
                 for(unsigned int k = 0 ; k < s1 - s0 ; k++) {
 
                     pi.m.serialize_threads(__FILE__, __LINE__);

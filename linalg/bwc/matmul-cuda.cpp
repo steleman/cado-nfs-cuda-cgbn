@@ -37,7 +37,7 @@
 #define MM_DIR0_PREFERS_TRANSP_MULT   1
 
 template<typename Arith>
-struct matmul_cuda : public matmul_interface {
+struct matmul_cuda : public matmul_interface, public matmul_cuda_access {
     Arith * xab;
     std::vector<uint32_t> q;
     bwc_cuda_mat * M = nullptr;
@@ -47,6 +47,9 @@ struct matmul_cuda : public matmul_interface {
     void save_cache_private() override;
     void mul(void *, const void *, int) override;
     void report(double) override;
+
+    bwc_cuda_mat * cuda_mat() override { if (!M) upload(); return M; }
+    int cuda_gather(int d) const override { return d == !store_transposed; }
 
     matmul_cuda(matmul_public &&, arith_concrete_base *, cxx_param_list &, int);
     ~matmul_cuda() override;

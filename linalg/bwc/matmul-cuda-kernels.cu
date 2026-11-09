@@ -1,11 +1,20 @@
 /* GPU sparse matrix times vector over GF(2) for bwc (see
  * matmul-cuda-kernels.h).
  *
- * Gather: one warp per major index (row). The lanes read the row's
- * indices with coalesced loads, XOR the source elements they name, and
- * the warp combines the 32 partial sums with shuffles. The source vector
- * (8 bytes per index for b64) is small enough to stay in L2, so the cost
- * is mostly the index stream.
+ * Work is cut into items of at most CHUNK indices: a row up to CHUNK
+ * long is one item, a longer one several (row lengths are very uneven:
+ * on a c120 block the median is 33, the longest 182,916, and one warp on
+ * that row used to finish long after the rest). The long rows' items
+ * come first so they start early.
+ *
+ * Gather: one warp per item. The lanes read the indices with coalesced
+ * streaming loads, XOR the source elements they name, and the warp
+ * combines the 32 partial sums with shuffles; a row's only item stores
+ * its result, the items of a long row XOR theirs in atomically. The cost
+ * is the index stream (0.40 ms of the 0.95 ms per product on the c120
+ * block) plus the random reads from the source vector, which stays in
+ * L2. A read fetches a 32-byte sector, so wider elements cost little
+ * more: b128 the same as b64, b256 1.3 times.
  *
  * Scatter: same walk, but each lane XORs src[i] into dst[j] atomically.
  * bwc only uses it outside the iterations (the matrix is stored for the
@@ -37,15 +46,28 @@
         }                                                               \
     } while (0)
 
+/* at most this many indices per work item */
+#define CHUNK 4096
+
+struct item {
+    uint64_t begin;         /* offset of the first index in q */
+    uint32_t len;           /* <= CHUNK */
+    uint32_t row;           /* major index; top bit: XOR atomically */
+};
+#define ITEM_ATOMIC 0x80000000u
+
 struct bwc_cuda_mat {
     int dev;
     unsigned int nmajor, nminor, words;
     uint32_t * q;           /* device copy of the matrix_u32 data */
-    uint64_t * start;       /* nmajor + 1 offsets into q: first index */
+    item * items;
+    unsigned int nitems;
+    int has_split;          /* some row has several items */
     uint64_t * vin;         /* device vectors, max(nmajor,nminor) elts */
     uint64_t * vout;
     cudaStream_t stream;
     cudaEvent_t ev[4];
+    int pending;            /* a device product's events not read yet */
     double t_kernel, t_copies;
     unsigned long calls;
 };
@@ -84,72 +106,112 @@ static __device__ __forceinline__ uint64_t warp_xor(uint64_t v)
     return v;
 }
 
+template<int W> struct vload;
+template<> struct vload<1> {
+    static __device__ __forceinline__ void x(uint64_t * a, const uint64_t * p)
+    { a[0] ^= __ldg(p); }
+};
+template<> struct vload<2> {
+    static __device__ __forceinline__ void x(uint64_t * a, const uint64_t * p)
+    {
+        ulonglong2 const v = __ldg((const ulonglong2 *) p);
+        a[0] ^= v.x; a[1] ^= v.y;
+    }
+};
+template<> struct vload<4> {
+    static __device__ __forceinline__ void x(uint64_t * a, const uint64_t * p)
+    {
+        ulonglong2 const v = __ldg((const ulonglong2 *) p);
+        ulonglong2 const u = __ldg((const ulonglong2 *) p + 1);
+        a[0] ^= v.x; a[1] ^= v.y; a[2] ^= u.x; a[3] ^= u.y;
+    }
+};
+
 template<int W>
 static __global__ void __launch_bounds__(256)
 gather_kernel(const uint32_t * __restrict__ q,
-        const uint64_t * __restrict__ start, unsigned int nmajor,
+        const item * __restrict__ items, unsigned int nitems,
         const uint64_t * __restrict__ src, uint64_t * __restrict__ dst)
 {
-    unsigned int const row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     unsigned int const lane = threadIdx.x & 31;
-    if (row >= nmajor) return;
-    uint64_t const b = start[row];
-    uint64_t const e = start[row + 1] - 1;      /* skip the next length */
+    if (w >= nitems) return;
+    item const it = items[w];
+    const uint32_t * qq = q + it.begin;
     uint64_t acc[W];
 #pragma unroll
-    for (int w = 0 ; w < W ; w++) acc[w] = 0;
-    for (uint64_t k = b + lane ; k < e ; k += 32) {
-        uint32_t const j = __ldg(q + k);
-#pragma unroll
-        for (int w = 0 ; w < W ; w++)
-            acc[w] ^= __ldg(src + (size_t) j * W + w);
+    for (int u = 0 ; u < W ; u++) acc[u] = 0;
+    unsigned int k = lane;
+    /* two loads in flight per lane */
+    for ( ; k + 32 < it.len ; k += 64) {
+        uint32_t const j0 = __ldcs(qq + k);
+        uint32_t const j1 = __ldcs(qq + k + 32);
+        vload<W>::x(acc, src + (size_t) j0 * W);
+        vload<W>::x(acc, src + (size_t) j1 * W);
     }
+    if (k < it.len)
+        vload<W>::x(acc, src + (size_t) __ldcs(qq + k) * W);
 #pragma unroll
-    for (int w = 0 ; w < W ; w++) acc[w] = warp_xor(acc[w]);
+    for (int u = 0 ; u < W ; u++) acc[u] = warp_xor(acc[u]);
     if (lane == 0) {
+        size_t const r = (size_t) (it.row & ~ITEM_ATOMIC) * W;
+        if (it.row & ITEM_ATOMIC) {
 #pragma unroll
-        for (int w = 0 ; w < W ; w++)
-            dst[(size_t) row * W + w] = acc[w];
+            for (int u = 0 ; u < W ; u++)
+                atomicXor((unsigned long long *) dst + r + u,
+                        (unsigned long long) acc[u]);
+        } else {
+#pragma unroll
+            for (int u = 0 ; u < W ; u++) dst[r + u] = acc[u];
+        }
     }
 }
 
 /* any width: one word per pass */
 static __global__ void __launch_bounds__(256)
 gather_kernel_any(const uint32_t * __restrict__ q,
-        const uint64_t * __restrict__ start, unsigned int nmajor,
+        const item * __restrict__ items, unsigned int nitems,
         unsigned int words,
         const uint64_t * __restrict__ src, uint64_t * __restrict__ dst)
 {
-    unsigned int const row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     unsigned int const lane = threadIdx.x & 31;
-    if (row >= nmajor) return;
-    uint64_t const b = start[row];
-    uint64_t const e = start[row + 1] - 1;
-    for (unsigned int w = 0 ; w < words ; w++) {
+    if (w >= nitems) return;
+    item const it = items[w];
+    const uint32_t * qq = q + it.begin;
+    size_t const r = (size_t) (it.row & ~ITEM_ATOMIC) * words;
+    for (unsigned int u = 0 ; u < words ; u++) {
         uint64_t acc = 0;
-        for (uint64_t k = b + lane ; k < e ; k += 32)
-            acc ^= src[(size_t) q[k] * words + w];
+        for (unsigned int k = lane ; k < it.len ; k += 32)
+            acc ^= src[(size_t) qq[k] * words + u];
         acc = warp_xor(acc);
-        if (lane == 0) dst[(size_t) row * words + w] = acc;
+        if (lane == 0) {
+            if (it.row & ITEM_ATOMIC)
+                atomicXor((unsigned long long *) dst + r + u,
+                        (unsigned long long) acc);
+            else
+                dst[r + u] = acc;
+        }
     }
 }
 
 static __global__ void __launch_bounds__(256)
 scatter_kernel(const uint32_t * __restrict__ q,
-        const uint64_t * __restrict__ start, unsigned int nmajor,
+        const item * __restrict__ items, unsigned int nitems,
         unsigned int words,
         const uint64_t * __restrict__ src, uint64_t * __restrict__ dst)
 {
-    unsigned int const row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     unsigned int const lane = threadIdx.x & 31;
-    if (row >= nmajor) return;
-    uint64_t const b = start[row];
-    uint64_t const e = start[row + 1] - 1;
-    for (unsigned int w = 0 ; w < words ; w++) {
-        uint64_t const v = src[(size_t) row * words + w];
+    if (w >= nitems) return;
+    item const it = items[w];
+    const uint32_t * qq = q + it.begin;
+    size_t const r = (size_t) (it.row & ~ITEM_ATOMIC) * words;
+    for (unsigned int u = 0 ; u < words ; u++) {
+        uint64_t const v = src[r + u];
         if (!v) continue;
-        for (uint64_t k = b + lane ; k < e ; k += 32)
-            atomicXor((unsigned long long *) dst + (size_t) q[k] * words + w,
+        for (unsigned int k = lane ; k < it.len ; k += 32)
+            atomicXor((unsigned long long *) dst + (size_t) qq[k] * words + u,
                     (unsigned long long) v);
     }
 }
@@ -158,23 +220,39 @@ extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
         size_t qsize, unsigned int nmajor, unsigned int nminor,
         unsigned int words)
 {
-    /* offsets of each major's first index */
-    std::vector<uint64_t> start(nmajor + 1);
+    /* work items, the pieces of split rows first */
+    std::vector<item> items, light;
+    light.reserve(nmajor);
     size_t pos = 0;
     for (unsigned int i = 0 ; i < nmajor ; i++) {
-        if (pos >= qsize) {
+        if (pos >= qsize || pos + 1 + (size_t) q[pos] > qsize) {
             fprintf(stderr, "bwc cuda: matrix data too short\n");
             return nullptr;
         }
-        start[i] = pos + 1;
-        pos += 1 + (size_t) q[pos];
+        size_t const len = q[pos];
+        size_t const b = pos + 1;
+        if (len <= CHUNK) {
+            light.push_back(item { b, (uint32_t) len, i });
+        } else {
+            for (size_t c = 0 ; c < len ; c += CHUNK)
+                items.push_back(item { b + c,
+                        (uint32_t) (len - c < CHUNK ? len - c : CHUNK),
+                        i | ITEM_ATOMIC });
+        }
+        pos = b + len;
     }
     if (pos != qsize) {
         fprintf(stderr, "bwc cuda: matrix data has %zu words, expected %zu\n",
                 qsize, pos);
         return nullptr;
     }
-    start[nmajor] = pos + 1;
+    if (nmajor & ITEM_ATOMIC) {
+        fprintf(stderr, "bwc cuda: too many rows (%u)\n", nmajor);
+        return nullptr;
+    }
+    int const has_split = !items.empty();
+    items.insert(items.end(), light.begin(), light.end());
+    std::vector<item>().swap(light);
 
     auto * M = new bwc_cuda_mat();
     M->dev = pick_device();
@@ -184,13 +262,15 @@ extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
     CUDA_CHECK(cudaSetDevice(M->dev));
     size_t const vmax = (size_t) (nmajor > nminor ? nmajor : nminor) * words;
     CUDA_CHECK(cudaMalloc(&M->q, (qsize ? qsize : 1) * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&M->start, start.size() * sizeof(uint64_t)));
+    M->nitems = items.size();
+    M->has_split = has_split;
+    CUDA_CHECK(cudaMalloc(&M->items, (items.empty() ? 1 : items.size()) * sizeof(item)));
     CUDA_CHECK(cudaMalloc(&M->vin, (vmax ? vmax : 1) * sizeof(uint64_t)));
     CUDA_CHECK(cudaMalloc(&M->vout, (vmax ? vmax : 1) * sizeof(uint64_t)));
     CUDA_CHECK(cudaMemcpy(M->q, q, qsize * sizeof(uint32_t),
                 cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(M->start, start.data(),
-                start.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(M->items, items.data(),
+                items.size() * sizeof(item), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaStreamCreateWithFlags(&M->stream, cudaStreamNonBlocking));
     for (auto & e : M->ev) CUDA_CHECK(cudaEventCreate(&e));
     return M;
@@ -204,48 +284,59 @@ extern "C" void bwc_cuda_mat_free(struct bwc_cuda_mat * M)
     for (auto & e : M->ev) cudaEventDestroy(e);
     cudaStreamDestroy(M->stream);
     cudaFree(M->q);
-    cudaFree(M->start);
+    cudaFree(M->items);
     cudaFree(M->vin);
     cudaFree(M->vout);
     delete M;
+}
+
+/* the product on the device buffers, queued on M's stream */
+static void launch_mul(struct bwc_cuda_mat * M, uint64_t * dst,
+        const uint64_t * src, int gather)
+{
+    size_t const W = M->words;
+    size_t const nout = (gather ? M->nmajor : M->nminor) * W * sizeof(uint64_t);
+    unsigned int const threads = 256;
+    unsigned int const blocks = (unsigned int)
+        (((size_t) M->nitems * 32 + threads - 1) / threads);
+    cudaStream_t const s = M->stream;
+    /* split rows and the scatter accumulate; rows without entries are
+     * items too, so the plain gather writes every element */
+    if (!gather || M->has_split || !M->nitems)
+        CUDA_CHECK(cudaMemsetAsync(dst, 0, nout, s));
+    if (!blocks) return;
+    if (gather) {
+        switch (W) {
+        case 1: gather_kernel<1><<<blocks, threads, 0, s>>>(M->q,
+                        M->items, M->nitems, src, dst); break;
+        case 2: gather_kernel<2><<<blocks, threads, 0, s>>>(M->q,
+                        M->items, M->nitems, src, dst); break;
+        case 4: gather_kernel<4><<<blocks, threads, 0, s>>>(M->q,
+                        M->items, M->nitems, src, dst); break;
+        default: gather_kernel_any<<<blocks, threads, 0, s>>>(M->q,
+                        M->items, M->nitems, M->words, src, dst);
+        }
+    } else {
+        scatter_kernel<<<blocks, threads, 0, s>>>(M->q, M->items,
+                M->nitems, M->words, src, dst);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 extern "C" void bwc_cuda_mat_mul(struct bwc_cuda_mat * M, void * dst,
         const void * src, int gather)
 {
     CUDA_CHECK(cudaSetDevice(M->dev));
+    bwc_cuda_sync(M);
     size_t const W = M->words;
     size_t const nin = (gather ? M->nminor : M->nmajor) * W * sizeof(uint64_t);
     size_t const nout = (gather ? M->nmajor : M->nminor) * W * sizeof(uint64_t);
-    unsigned int const threads = 256;
-    unsigned int const blocks = (unsigned int)
-        (((size_t) M->nmajor * 32 + threads - 1) / threads);
     cudaStream_t const s = M->stream;
 
     CUDA_CHECK(cudaEventRecord(M->ev[0], s));
     CUDA_CHECK(cudaMemcpyAsync(M->vin, src, nin, cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaEventRecord(M->ev[1], s));
-    if (blocks) {
-        if (gather) {
-            switch (W) {
-            case 1: gather_kernel<1><<<blocks, threads, 0, s>>>(M->q,
-                            M->start, M->nmajor, M->vin, M->vout); break;
-            case 2: gather_kernel<2><<<blocks, threads, 0, s>>>(M->q,
-                            M->start, M->nmajor, M->vin, M->vout); break;
-            case 4: gather_kernel<4><<<blocks, threads, 0, s>>>(M->q,
-                            M->start, M->nmajor, M->vin, M->vout); break;
-            default: gather_kernel_any<<<blocks, threads, 0, s>>>(M->q,
-                            M->start, M->nmajor, M->words, M->vin, M->vout);
-            }
-        } else {
-            CUDA_CHECK(cudaMemsetAsync(M->vout, 0, nout, s));
-            scatter_kernel<<<blocks, threads, 0, s>>>(M->q, M->start,
-                    M->nmajor, M->words, M->vin, M->vout);
-        }
-        CUDA_CHECK(cudaGetLastError());
-    } else {
-        CUDA_CHECK(cudaMemsetAsync(M->vout, 0, nout, s));
-    }
+    launch_mul(M, M->vout, M->vin, gather);
     CUDA_CHECK(cudaEventRecord(M->ev[2], s));
     CUDA_CHECK(cudaMemcpyAsync(dst, M->vout, nout, cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaEventRecord(M->ev[3], s));
@@ -259,6 +350,185 @@ extern "C" void bwc_cuda_mat_mul(struct bwc_cuda_mat * M, void * dst,
     M->t_kernel += b * 1e-3;
     M->calls++;
 }
+
+/* {{{ vectors on the device */
+extern "C" void * bwc_cuda_alloc(struct bwc_cuda_mat * M, size_t bytes)
+{
+    void * p = nullptr;
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    CUDA_CHECK(cudaMalloc(&p, bytes ? bytes : 1));
+    return p;
+}
+
+extern "C" void bwc_cuda_free(struct bwc_cuda_mat * M, void * p)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    bwc_cuda_sync(M);
+    cudaFree(p);
+}
+
+extern "C" void bwc_cuda_upload(struct bwc_cuda_mat * M, void * dev,
+        const void * host, size_t bytes)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    /* pageable source: returns once the data is staged */
+    CUDA_CHECK(cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice,
+                M->stream));
+}
+
+extern "C" void bwc_cuda_download(struct bwc_cuda_mat * M, void * host,
+        const void * dev, size_t bytes)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    CUDA_CHECK(cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost,
+                M->stream));
+    bwc_cuda_sync(M);
+}
+
+extern "C" void bwc_cuda_zero(struct bwc_cuda_mat * M, void * dev,
+        size_t bytes)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    CUDA_CHECK(cudaMemsetAsync(dev, 0, bytes, M->stream));
+}
+
+extern "C" void bwc_cuda_sync(struct bwc_cuda_mat * M)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    CUDA_CHECK(cudaStreamSynchronize(M->stream));
+    if (M->pending) {
+        float b;
+        CUDA_CHECK(cudaEventElapsedTime(&b, M->ev[1], M->ev[2]));
+        M->t_kernel += b * 1e-3;
+        M->calls++;
+        M->pending = 0;
+    }
+}
+
+extern "C" void bwc_cuda_mul_dev(struct bwc_cuda_mat * M, void * dst,
+        const void * src, int gather)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    /* one product timed at a time */
+    if (M->pending) bwc_cuda_sync(M);
+    CUDA_CHECK(cudaEventRecord(M->ev[1], M->stream));
+    launch_mul(M, (uint64_t *) dst, (const uint64_t *) src, gather);
+    CUDA_CHECK(cudaEventRecord(M->ev[2], M->stream));
+    M->pending = 1;
+}
+
+static __global__ void xdot_kernel(uint64_t * __restrict__ dst,
+        const uint32_t * __restrict__ pos, unsigned int m, unsigned int nx,
+        unsigned int words, const uint64_t * __restrict__ v)
+{
+    unsigned int const t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= m * words) return;
+    unsigned int const j = t / words, u = t % words;
+    uint64_t acc = 0;
+    for (unsigned int k = 0 ; k < nx ; k++) {
+        uint32_t const p = pos[j * nx + k];
+        if (p != UINT32_MAX) acc ^= v[(size_t) p * words + u];
+    }
+    dst[t] ^= acc;
+}
+
+extern "C" void bwc_cuda_xdot(struct bwc_cuda_mat * M, void * dst,
+        const uint32_t * pos, unsigned int m, unsigned int nx, const void * v)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    unsigned int const n = m * M->words;
+    if (!n) return;
+    xdot_kernel<<<(n + 255) / 256, 256, 0, M->stream>>>((uint64_t *) dst,
+            pos, m, nx, M->words, (const uint64_t *) v);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+/* addmul_tiny with 4-bit tables in shared memory: table t (16K of them)
+ * holds the 16 combinations of F's rows 4t..4t+3, L words each, so
+ * that is 16K * 16 * L words (32 KB for K = L = 4). */
+template<int K, int L>
+static __global__ void __launch_bounds__(256)
+addmul_tiny_kernel(uint64_t * __restrict__ w, const uint64_t * __restrict__ u,
+        const uint64_t * __restrict__ F, size_t n)
+{
+    extern __shared__ uint64_t tab[];
+    for (unsigned int e = threadIdx.x ; e < 16 * K * 16 * L ; e += blockDim.x) {
+        unsigned int const l = e % L;
+        unsigned int const x = (e / L) % 16;
+        unsigned int const t = e / (16 * L);
+        uint64_t a = 0;
+        for (unsigned int b = 0 ; b < 4 ; b++)
+            if (x >> b & 1) a ^= F[(size_t) (4 * t + b) * L + l];
+        tab[e] = a;
+    }
+    __syncthreads();
+    for (size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x ; j < n ;
+            j += (size_t) gridDim.x * blockDim.x) {
+        uint64_t acc[L];
+#pragma unroll
+        for (int l = 0 ; l < L ; l++) acc[l] = 0;
+#pragma unroll
+        for (int k = 0 ; k < K ; k++) {
+            uint64_t a = u[j * K + k];
+#pragma unroll
+            for (int nib = 0 ; nib < 16 ; nib++, a >>= 4) {
+                const uint64_t * e = tab + ((k * 16 + nib) * 16 + (a & 15)) * L;
+#pragma unroll
+                for (int l = 0 ; l < L ; l++) acc[l] ^= e[l];
+            }
+        }
+#pragma unroll
+        for (int l = 0 ; l < L ; l++) w[j * L + l] ^= acc[l];
+    }
+}
+
+/* any K, L: bit by bit */
+static __global__ void __launch_bounds__(256)
+addmul_tiny_any(uint64_t * __restrict__ w, const uint64_t * __restrict__ u,
+        const uint64_t * __restrict__ F, size_t n, unsigned int K,
+        unsigned int L)
+{
+    for (size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x ; j < n ;
+            j += (size_t) gridDim.x * blockDim.x) {
+        for (unsigned int l = 0 ; l < L ; l++) {
+            uint64_t acc = 0;
+            for (unsigned int k = 0 ; k < K ; k++) {
+                uint64_t const a = u[j * K + k];
+                for (unsigned int b = 0 ; b < 64 ; b++)
+                    if (a >> b & 1) acc ^= F[(size_t) (64 * k + b) * L + l];
+            }
+            w[j * L + l] ^= acc;
+        }
+    }
+}
+
+extern "C" void bwc_cuda_addmul_tiny(struct bwc_cuda_mat * M, void * w,
+        const void * u, const void * F, size_t n, unsigned int K,
+        unsigned int L)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    if (!n) return;
+    int dev_sms = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, M->dev));
+    /* enough blocks to fill the GPU, each building its tables once */
+    size_t const want = (n + 255) / 256;
+    unsigned int const blocks = (unsigned int)
+        (want < (size_t) dev_sms * 8 ? want : (size_t) dev_sms * 8);
+    size_t const shm = (size_t) 16 * K * 16 * L * sizeof(uint64_t);
+    auto * xw = (uint64_t *) w;
+    auto const * xu = (const uint64_t *) u;
+    auto const * xF = (const uint64_t *) F;
+    cudaStream_t const s = M->stream;
+#define AMT(k_, l_) else if (K == k_ && L == l_)                            \
+        addmul_tiny_kernel<k_, l_><<<blocks, 256, shm, s>>>(xw, xu, xF, n)
+    if (0) {}
+    AMT(1,1); AMT(1,2); AMT(2,1); AMT(2,2);
+    AMT(1,4); AMT(4,1); AMT(2,4); AMT(4,2); AMT(4,4);
+    else addmul_tiny_any<<<blocks, 256, 0, s>>>(xw, xu, xF, n, K, L);
+#undef AMT
+    CUDA_CHECK(cudaGetLastError());
+}
+/* }}} */
 
 extern "C" int bwc_cuda_mat_device(const struct bwc_cuda_mat * M)
 {
