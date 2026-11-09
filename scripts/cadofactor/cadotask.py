@@ -4608,6 +4608,12 @@ class Duplicates2Task(Task, FilesCreator, HasStatistics):
         # The slices are independent: dup2 runs on all of them at once
         # (one process each), and the bookkeeping is done afterwards.
         jobs = []
+        # threads computing roots in each dup2 (dup2 -t, default 3 there):
+        # 6 is best on a 32-thread machine for two slices
+        dup2_args = dict(self.merged_args[0])
+        if "threads" not in dup2_args:
+            ncpu = os.cpu_count() or 1
+            dup2_args["threads"] = min(6, max(3, ncpu // (2 * self.nr_slices)))
         for i in range(0, self.nr_slices):
             files = self.send_request(Request.GET_DUP1_FILENAMES, i.__eq__)
             rel_count = self.send_request(Request.GET_DUP1_RELCOUNT, i)
@@ -4634,14 +4640,14 @@ class Duplicates2Task(Task, FilesCreator, HasStatistics):
                                              rel_count=rel_count,
                                              stdout=str(stdoutpath),
                                              stderr=str(stderrpath),
-                                             **self.merged_args[0])
+                                             **dup2_args)
             else:
                 filelistname = self.make_filelist(files, prefix="dup1")
                 p = cadoprograms.Duplicates2(rel_count=rel_count,
                                              filelist=filelistname,
                                              stdout=str(stdoutpath),
                                              stderr=str(stderrpath),
-                                             **self.merged_args[0])
+                                             **dup2_args)
             jobs.append((i, files, p, stdoutpath, stderrpath))
 
         def run_one(p):
