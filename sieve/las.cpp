@@ -46,6 +46,7 @@
 #include "las-bkmult.hpp"
 #include "las-choose-sieve-area.hpp"
 #include "las-cofac-gpu.hpp"
+#include "las-fill-gpu.hpp"
 #include "las-cofactor.hpp"
 #include "las-config.hpp"
 #include "las-divide-primes.hpp"
@@ -1938,6 +1939,7 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
         expected_memory_usage(las.config_pool.base, las, true, base_memory);
     }
     las_cofac_gpu::report();
+    las_fill_gpu_report();
 
     const size_t peakmem = PeakMemusage();
     if (peakmem > 0)

@@ -83,6 +83,7 @@ set(las_multi_a_sources
         bucket.cpp
         las-config.cpp
         las-fill-in-buckets.cpp
+        las-fill-gpu.cpp
         las-downsort.cpp
         las-smallsieve.cpp
         siqs-smallsieve.cpp
@@ -153,6 +154,18 @@ set_property(TARGET las_descent PROPERTY COMPILE_DEFINITIONS DLP_DESCENT SUPPORT
 
 add_subdirectory(ecm)
 add_subdirectory(strategies)
+
+if(HAVE_CUDA)
+    # GPU bucket fill (las-fill-gpu.cpp); every las variant links facul
+    add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu)
+    set_target_properties(las_gpu_kernels PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CUDA_RUNTIME_LIBRARY Shared)
+    target_compile_options(las_gpu_kernels PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
+    target_link_libraries(las_gpu_kernels PUBLIC CUDA::cudart)
+    target_link_libraries(facul PUBLIC las_gpu_kernels)
+endif()
 
 # pulling las_core_b is overkill, here
 add_executable(dupsup dupsup.cpp las-where-am-i-prod.cpp)
