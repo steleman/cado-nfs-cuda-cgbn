@@ -2,6 +2,7 @@
 
 import re
 import os
+import concurrent.futures
 from math import gcd
 import abc
 import random
@@ -4604,6 +4605,9 @@ class Duplicates2Task(Task, FilesCreator, HasStatistics):
         super().run()
 
         input_nrel = 0
+        # The slices are independent: dup2 runs on all of them at once
+        # (one process each), and the bookkeeping is done afterwards.
+        jobs = []
         for i in range(0, self.nr_slices):
             files = self.send_request(Request.GET_DUP1_FILENAMES, i.__eq__)
             rel_count = self.send_request(Request.GET_DUP1_RELCOUNT, i)
@@ -4638,8 +4642,30 @@ class Duplicates2Task(Task, FilesCreator, HasStatistics):
                                              stdout=str(stdoutpath),
                                              stderr=str(stderrpath),
                                              **self.merged_args[0])
-            message = self.submit_command(p, None, log_errors=True)
-            if message.get_exitcode(0) != 0:
+            jobs.append((i, files, p, stdoutpath, stderrpath))
+
+        def run_one(p):
+            return cadocommand.Command(p).wait()
+
+        cputime_used = os.times()[2]
+        realtime_used = time.time()
+        if len(jobs) > 1:
+            with concurrent.futures.ThreadPoolExecutor(len(jobs)) as ex:
+                results = list(ex.map(run_one, [j[2] for j in jobs]))
+        else:
+            results = [run_one(j[2]) for j in jobs]
+        if jobs:
+            self.update_cpu_real_time(cadoprograms.Duplicates2.name,
+                                      os.times()[2] - cputime_used,
+                                      time.time() - realtime_used, True)
+
+        for (i, files, p, stdoutpath, stderrpath), (rc, stdout, stderr) \
+                in zip(jobs, results):
+            if rc != 0:
+                message = Task.ResultInfo(self.make_wuname(None), rc, stdout,
+                                          stderr, p, p.make_command_line(),
+                                          "server")
+                self.log_failed_command_error(message, 0)
                 raise Exception("Program failed")
             with stderrpath.open("r") as stderrfile:
                 nr_rels = self.parse_remaining(stderrfile)
@@ -4873,18 +4899,35 @@ class PurgeTask(Task):
         estimate how many new (unique) relations we need.
         """
 
-        additional = nunique * self.params["add_ratio"]
-        # if the excess is negative, we need at least -excess new relations
-        if excess < 0:
-            additional = max(additional, -excess)
+        add_ratio = self.params["add_ratio"]
+        # With the GPU siever, more relations are cheap and each round of
+        # filtering is not: ask for more at once (toplevel.py sets this).
+        if os.environ.get("CADO_SIEVE_WU_LIMIT"):
+            add_ratio = max(add_ratio, 0.05)
+        additional = nunique * add_ratio
+        target = 0
         required_excess = self.params["required_excess"]
         if required_excess > 0.0:
             # we might need more relations due to required_excess
             nprimes = nunique - excess  # correct whatever the sign of excess
             # we have nprimes ideals, and we want an excess of at least
             # required_excess * nprimes
-            target_excess = int(required_excess * nprimes)
-            additional = max(additional, target_excess - excess)
+            target = int(required_excess * nprimes)
+        # if the excess is short, we need at least that many new relations
+        if excess < target:
+            additional = max(additional, target - excess)
+        # The excess grows much more slowly than the number of relations
+        # near the threshold (by about 1 for 5 new relations on a c120),
+        # so asking for just the shortfall takes many rounds. From the
+        # previous round, extrapolate with the measured slope, plus 10%.
+        prev = self.state.get("excess_history")
+        if prev:
+            pn, pe = (int(x) for x in prev.split(","))
+            if nunique > pn and excess > pe and excess < target:
+                slope = (nunique - pn) / (excess - pe)
+                additional = max(additional,
+                                 int(1.1 * slope * (target - excess)))
+        self.state["excess_history"] = "%d,%d" % (nunique, excess)
         # Always request at least 10k more
         additional = max(additional, 10000)
 
