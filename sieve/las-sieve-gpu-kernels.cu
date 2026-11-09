@@ -40,7 +40,13 @@
 #define LOGNORM_GUARD_BITS 1
 #define TILE_LOG 14     /* positions per small sieve tile (32 KB of
                            shared sums: 3 blocks an SM; 2^15 allowed 1) */
-#define SLAB_LOG 25     /* positions sieved at a time */
+/* positions sieved at a time. The arrays of a slab (norms, sums and S of
+ * both sides, 16 bytes a position) of the dozen subjobs sharing a GPU
+ * compete for its L2 cache (64 MB on an RTX PRO 4500): 2^22 positions,
+ * 64 MB per subjob, against 2^25 before. 16 subjobs: 4% faster at I=12
+ * (one slab -> 2), 2.1x at I=14, 2.0x at I=15; 2^21 and 2^23 slower. */
+#define SLAB_LOG 22
+static_assert(SLAB_LOG > 16 && SLAB_LOG >= TILE_LOG, "slabs of whole rows, whole tiles");
 
 /* {{{ lognorms: las-norms.cpp, line by line */
 __device__ __forceinline__ uint8_t compute_y(double G, double offset, double modscale)
@@ -511,6 +517,12 @@ struct lsg_ctx {
     int device = 0;
     int nsm = 1;
     cudaStream_t stream;
+    /* waits on the stream sleep on this event instead of spinning in
+     * cudaStreamSynchronize: with a dozen subjobs per GPU, the spinning
+     * threads took 3/4 of las's CPU time, much of it from hyperthreads
+     * whose siblings were cofactoring. CADO_LAS_GPU_SPIN=1: spin. */
+    cudaEvent_t ev_wait;
+    bool spin = false;
     uint8_t * d_norms[2] = { nullptr, nullptr }; size_t cap_norms[2] = { 0, 0 };
     uint32_t * d_SS[2] = { nullptr, nullptr }; size_t cap_SS[2] = { 0, 0 };
     double * d_Gs[2] = { nullptr, nullptr }; size_t cap_Gs[2] = { 0, 0 };
@@ -585,6 +597,13 @@ void lsg_table_free(struct lsg_table * t)
     delete t;
 }
 
+/* everything queued on c->stream so far is done */
+static void lsg_wait(lsg_ctx * c)
+{
+    CK(cudaEventRecord(c->ev_wait, c->stream));
+    CK(cudaEventSynchronize(c->ev_wait));
+}
+
 struct lsg_ctx * lsg_ctx_create(void)
 {
     int ndev = 0;
@@ -596,6 +615,12 @@ struct lsg_ctx * lsg_ctx_create(void)
     c->device = (e ? atoi(e) : 0) % ndev;
     CK(cudaSetDevice(c->device));
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
+    {
+        char const * sp = getenv("CADO_LAS_GPU_SPIN");
+        c->spin = sp && strcmp(sp, "0") != 0;
+    }
+    CK(cudaEventCreateWithFlags(&c->ev_wait, cudaEventDisableTiming
+                | (c->spin ? 0 : cudaEventBlockingSync)));
     CK(cudaDeviceGetAttribute(&c->nsm, cudaDevAttrMultiProcessorCount, c->device));
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
@@ -619,6 +644,7 @@ void lsg_ctx_free(struct lsg_ctx * c)
     cudaFree(c->d_surv); cudaFree(c->d_hl); cudaFree(c->d_hs);
     cudaFreeHost(c->h_counts); cudaFreeHost(c->h_surv); cudaFreeHost(c->h_hl);
     cudaFreeHost(c->h_hs);
+    cudaEventDestroy(c->ev_wait);
     cudaStreamDestroy(c->stream);
     delete c;
 }
@@ -766,7 +792,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 CK(cudaGetLastError());
                 CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
                             cudaMemcpyDeviceToHost, c->stream));
-                CK(cudaStreamSynchronize(c->stream));
+                lsg_wait(c);
                 bool redo = false;
                 if (c->h_counts[0] > c->cap_surv) {
                     size_t cap = c->h_counts[0];
@@ -792,7 +818,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         for (int side = 0; side < nsides; side++)
             std::swap(c->d_st[side][0], c->d_st[side][1]);
     }
-    CK(cudaStreamSynchronize(c->stream));
+    /* the copies below are ordered after the kernels on the stream */
+    CK(cudaEventRecord(e1, c->stream));
 
     if (want_out) {
         uint32_t const nsurv = done[0], nl = done[1], ns = done[2];
@@ -805,14 +832,12 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                     cudaMemcpyDeviceToHost, c->stream));
         if (ns) CK(cudaMemcpyAsync(c->h_hs, c->d_hs, ns * sizeof(lsg_hit_small),
                     cudaMemcpyDeviceToHost, c->stream));
-        CK(cudaStreamSynchronize(c->stream));
         out->surv = c->h_surv; out->nsurv = nsurv;
         out->large = c->h_hl; out->nlarge = nl;
         out->small = c->h_hs; out->nsmall = ns;
     }
 
-    CK(cudaEventRecord(e1, c->stream));
-    CK(cudaStreamSynchronize(c->stream));
+    lsg_wait(c);
     float ms = 0;
     CK(cudaEventElapsedTime(&ms, e0, e1));
     cudaEventDestroy(e0);

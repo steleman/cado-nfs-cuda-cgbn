@@ -162,3 +162,30 @@ needed before the next), batch cofactoring, `-sync` and `-exit-early`;
 | Machine,32,1 / 20,2 | | 2.46 s |
 
 Full c120 (`cado-nfs.py -t 32`): 429 s -> 401 s, sieving 4:07 -> 3:40.
+
+### Slabs sized for the L2 cache; sleeping waits (Nov 2026)
+
+With the overlap above and 16 subjobs, the GPU is the limit: each
+special-q's work spent ~11.7 ms on its stream for ~3 ms of kernel time,
+queued behind the other subjobs'. A slab was 2^25 positions, so a
+subjob's arrays (norms, 16-bit sums and S of both sides, 16 bytes a
+position) were 64 MB at I=12 and 512 MB at I=14, against a 64 MB L2
+cache shared by all subjobs. Slabs are now 2^22 positions (64 MB per
+subjob at most); the walk states carry from one slab to the next as
+before. Machine,16,2, relations identical, GPU sieve check 0 mismatches
+at I=12, 14, 15 and 16:
+
+| I | 2^25 | 2^23 | 2^22 | 2^21 |
+| --- | ---: | ---: | ---: | ---: |
+| 12 (30000 q) | 2.42 s | 2.40 s | **2.32 s** | 2.46 s |
+| 14 (8000 q) | 13.09 s | 6.63 s | **6.13 s** | 6.62 s |
+| 15 (2000 q) | 10.61 s | 5.71 s | **5.41 s** | 6.07 s |
+
+The waits on the GPU now sleep (an event with cudaEventBlockingSync)
+instead of spinning in cudaStreamSynchronize, and two of them per
+special-q are gone (the copies of the results are ordered on the stream
+anyway). The spinning was 3/4 of las's CPU time; las now uses ~1150%
+CPU instead of ~1700% for the same wall time. `CADO_LAS_GPU_SPIN=1`
+spins.
+
+Full c120 (`cado-nfs.py -t 32`): 401 s -> 385 s, sieving 3:40 -> 3:29.
