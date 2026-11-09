@@ -63,6 +63,29 @@ endif()
 
 enable_language(ASM)
 
+# Optional NVIDIA GPU support (the bwc "cuda" matmul backend). On by
+# default when nvcc is found; -DENABLE_CUDA=OFF (or ENABLE_CUDA=0 in
+# local.sh) turns it off. CMAKE_CUDA_ARCHITECTURES defaults to the GPUs
+# of the build host.
+option(ENABLE_CUDA "Build the NVIDIA GPU code (bwc mm_impl=cuda)" ON)
+if(ENABLE_CUDA)
+    include(CheckLanguage)
+    check_language(CUDA)
+    if(CMAKE_CUDA_COMPILER)
+        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+            set(CMAKE_CUDA_ARCHITECTURES native)
+        endif()
+        enable_language(CUDA)
+        set(CMAKE_CUDA_STANDARD 20)
+        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+        find_package(CUDAToolkit REQUIRED)
+        set(HAVE_CUDA 1)
+        message(STATUS "CUDA enabled: ${CMAKE_CUDA_COMPILER} (architectures ${CMAKE_CUDA_ARCHITECTURES})")
+    else()
+        message(STATUS "CUDA not found; GPU code disabled")
+    endif()
+endif()
+
 # must be done early, but after project()
 include(config/xcode.cmake)
 
