@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include <algorithm>
 #include <array>
@@ -822,7 +823,10 @@ static void per_special_q_banner(special_q const & doing)
  * downsort, apply-buckets, lognorm computation, small sieve computation,
  * and survivor search and detection, all from here.
  */
-static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofac> const & wc_p, std::shared_ptr<nfs_aux> const & aux_p, ALGO::special_q_data const & Q, thread_pool & pool)/*{{{*/
+/* defer: if not NULL and the GPU siever sieves this special-q, its
+ * cofactoring tasks are queued in a new task group returned there, and
+ * not waited for (see las_subjob) */
+static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofac> const & wc_p, std::shared_ptr<nfs_aux> const & aux_p, ALGO::special_q_data const & Q, thread_pool & pool, std::shared_ptr<task_group> * defer MAYBE_UNUSED)/*{{{*/
 {
     int const nsides = ws.sides.size();
 
@@ -869,6 +873,13 @@ static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofa
         if (ok) {
             CHILD_TIMER(timer_special_q, "process_bucket_region outer container");
             TIMER_CATEGORY(timer_special_q, sieving_mixed());
+            if (defer && !sync_at_special_q) {
+                if (*defer)
+                    (*defer)->wait();
+                *defer = std::make_shared<task_group>();
+                process_gpu_regions(ws, wc_p, aux_p, Q, pool, w, regions, defer->get());
+                return;
+            }
             process_gpu_regions(ws, wc_p, aux_p, Q, pool, w, regions);
             if (sync_at_special_q)
                 pool.drain_all_queues();
@@ -993,7 +1004,8 @@ do_one_special_q(
         las_info & las,
         nfs_work & ws,
         std::shared_ptr<nfs_aux> const & aux_p,
-        thread_pool & pool)/*{{{*/
+        thread_pool & pool,
+        std::shared_ptr<task_group> * defer)/*{{{*/
 {
     nfs_aux & aux(*aux_p);
 
@@ -1073,7 +1085,7 @@ do_one_special_q(
         if (Q.sublat.m > 1)
             verbose_fmt_print(0, 1, "{}\n",
                     cado::special_markers::begin_sublattice { Q.sublat });
-        do_one_special_q_sublat(ws, wc_p, aux_p, Q, pool);
+        do_one_special_q_sublat(ws, wc_p, aux_p, Q, pool, defer);
     }
 
     /* It's better than before, but still. We're going to keep this data
@@ -1261,7 +1273,29 @@ static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)
             const std::lock_guard<std::mutex> lock(las.chronogram_map_mtx);
             pool.collect_traces(las.chronogram_map, las.number_of_threads_per_subjob() * subjob);
         });
-        nfs_work ws(las, ALGO{});
+        /* With the GPU siever, a subjob's main thread waits on the GPU
+         * while its pool threads are idle, and then the pool cofactors
+         * while the GPU is idle. So the cofactoring tasks of a
+         * special-q sieved on the GPU are not waited for: the next
+         * special-q is sieved meanwhile, in the other nfs_work (the
+         * tasks read theirs), and a nfs_work is reused only once its
+         * tasks are done. Not for the descent (which needs each
+         * special-q's result before the next), batch cofactoring, -sync
+         * or -exit-early; CADO_LAS_GPU_OVERLAP=0 turns it off. */
+        bool const overlap = !las.batch && !las.batch_print_survivors.filename
+            && !sync_at_special_q && !exit_after_rel_found
+            && dynamic_cast<special_q_task_collection_simple *>(las.tree.get())
+            && [] { char const * e = getenv("CADO_LAS_GPU_OVERLAP");
+                    return !e || strcmp(e, "0") != 0; }();
+        std::unique_ptr<nfs_work> ws_slots[2];
+        ws_slots[0] = std::make_unique<nfs_work>(las, ALGO{});
+        std::shared_ptr<task_group> pending[2];
+        int slot = 0;
+        /* on every way out, before ws_slots go */
+        auto const wait_pending = call_dtor([&]() {
+            for (auto & p : pending)
+                if (p) { p->wait(); p.reset(); }
+        });
 
         /* {{{ Doc on todo list handling
          * todo_list_base::feed_and_pop() behaves in different
@@ -1305,6 +1339,14 @@ static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)
              */
             auto rel_hash_p = std::make_shared<nfs_aux::rel_hash_t>();
 
+            if (!ws_slots[slot])
+                ws_slots[slot] = std::make_unique<nfs_work>(las, ALGO{});
+            if (pending[slot]) {
+                pending[slot]->wait();
+                pending[slot].reset();
+            }
+            nfs_work & ws(*ws_slots[slot]);
+
             for(;;) {
                 /*
                  * The lifetime of the nfs_aux object *is* thread-safe,
@@ -1339,7 +1381,8 @@ static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)
 
                     prepare_timer_layout_for_multithreaded_tasks(timer_special_q, las.cpoly.nsides());
 
-                    bool const done = do_one_special_q(las, ws, aux_p, pool);
+                    bool const done = do_one_special_q(las, ws, aux_p, pool,
+                            overlap ? &pending[slot] : nullptr);
 
                     if (!done) {
                         /* Then we don't even keep track of the time, it's
@@ -1448,6 +1491,10 @@ static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)
                 }
                 break;
             }
+
+            /* this nfs_work is busy: the next special-q takes the other */
+            if (pending[slot])
+                slot ^= 1;
 
         } // end of loop over special q ideals.
 

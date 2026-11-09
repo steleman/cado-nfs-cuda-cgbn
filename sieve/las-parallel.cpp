@@ -351,6 +351,8 @@ struct las_parallel_desc::helper {
        return std::get<1>(x) * std::get<2>(x);
    }/*}}}*/
    std::string textual_description_for_binding(int n) const {/*{{{*/
+       if (!depth)     /* asymmetric topology: no hierarchy to describe */
+           return std::to_string(n) + " PUs";
        int k, child_size, part_size;
        ASSERT(n <= number_of(-1, 0));
        std::tie(k, child_size, part_size) = flat_to_hierarchical(n);
@@ -452,7 +454,10 @@ struct las_parallel_desc::helper {
                    total_ram() >> 30, jobram);
        }
        /* This means subjobs can't be smaller than this: */
-       computed_min_pu_fit = iceildiv(number_of(-1, 0), how_many);
+       /* number_of() needs depth, which is 0 on an asymmetric topology */
+       int const npu = depth ? number_of(-1, 0)
+           : std::max(1, hwloc_get_nbobjs_by_type(topology, HWLOC_OBJ_PU));
+       computed_min_pu_fit = iceildiv(npu, how_many);
        std::string const s = textual_description_for_binding(computed_min_pu_fit);
        std::ostringstream os;
        os  << "# Given our estimate of "
@@ -672,10 +677,34 @@ struct las_parallel_desc::helper {
        return 0;
 #endif
    }/*}}}*/
+#ifdef HAVE_HWLOC
+   /* with depth == 0 (asymmetric topology, see helper()): the number of
+    * objects of the named kind in the whole machine; for "fit", the
+    * number of jobs of computed_min_pu_fit PUs that fit */
+   int flat_count(std::string const & name) const {/*{{{*/
+       int const npu = std::max(1, hwloc_get_nbobjs_by_type(topology, HWLOC_OBJ_PU));
+       if (strcasecmp(name.c_str(), "fit") == 0) {
+           if (computed_min_pu_fit < 0) throw needs_job_ram();
+           return std::max(1, npu / std::max(1, computed_min_pu_fit));
+       }
+       if (name.find_first_of("*/") != std::string::npos)
+           throw bad_specification("Only binding specifiers allow multipliers");
+       int const argdepth = hwloc_aux_get_depth_from_string(topology, name.c_str());
+       if (argdepth < 0)
+           throw bad_specification(name, " is invalid");
+       return std::max(1, (int) hwloc_get_nbobjs_by_depth(topology, argdepth));
+   }/*}}}*/
+#endif
    int interpret_njobs_specifier() {/*{{{*/
        if (parse_number(jobs_within_cpu_binding_string, nsubjobs_per_cpu_binding_zone))
            return nsubjobs_per_cpu_binding_zone;
 #ifdef HAVE_HWLOC
+       if (!depth) {
+           /* asymmetric topology, no binding: as many jobs as there are
+            * such objects in the machine (number_of() needs depth) */
+           nsubjobs_per_cpu_binding_zone = flat_count(jobs_within_cpu_binding_string);
+           return nsubjobs_per_cpu_binding_zone;
+       }
        int objsize;
        if (strcasecmp(jobs_within_cpu_binding_string.c_str(), "fit") == 0) {
            if (computed_min_pu_fit < 0) throw needs_job_ram();
@@ -720,6 +749,13 @@ struct las_parallel_desc::helper {
        if (parse_number(threads_per_job_string, nthreads_per_subjob))
            return nthreads_per_subjob;
 #ifdef HAVE_HWLOC
+       if (!depth) {
+           /* asymmetric topology, no binding: these objects shared out
+            * among the jobs */
+           nthreads_per_subjob = std::max(1, flat_count(threads_per_job_string)
+                   / std::max(1, nsubjobs_per_cpu_binding_zone));
+           return nthreads_per_subjob;
+       }
        int objsize;
        int const argdepth = hwloc_aux_get_depth_from_string(topology, threads_per_job_string.c_str());
        if (argdepth < 0)

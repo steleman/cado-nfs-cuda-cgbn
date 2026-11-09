@@ -53,17 +53,16 @@ batched (`CADO_LAS_GPU_BATCH`, 65536, or after `CADO_LAS_GPU_WAIT`, 1 s).
 ## Process layout
 
 las is fastest as one process per GPU with several subjobs:
-`-t Machine,16,4` is 16 subjobs of 4 threads, each with its own special-q
-(each subjob alternates between waiting on the GPU and working on the
-CPU, so more subjobs than cores helps: 8% faster than `Machine,8,4` on
-the c120; 24 or 32 subjobs no better).
+`-t Machine,16,2` is 16 subjobs of 2 threads, each with its own
+special-q. A subjob sieves a special-q on the GPU while its threads
+cofactor the previous one (below), and many subjobs keep the GPU busy.
 Subjobs of one process share the GPU; separate processes take turns on
 it (16 x `las -t 2` on the c120: 4.9 s, one `-t Machine,8,4`: 2.5 s).
 NVIDIA MPS should let separate processes share it too (not tested here).
 
 `cado-nfs.py` does this by itself when `linalg/bwc/cuda_devices` finds a
-GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,4`
-with J x 4 = twice the threads per GPU, and the server hands out at most one
+GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,2`
+with J x 2 = the threads per GPU, and the server hands out at most one
 sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
 `scripts/cadofactor/wudb.py`); polynomial selection and the other tasks
 keep their clients. With several GPUs, each las takes a GPU that no other
@@ -139,9 +138,27 @@ the GPU cofactorization alone (the cofactorization was 92% of it).
 - Reusing lsg_large's start states in the resieve (no second
   setup_walk): no change.
 
-What limits las now: each subjob's stream is busy 29% of the time; the
-rest is CPU work between special-q (cofactoring the ~5000 GPU survivors,
-97% of which fail check_leftover_norm, lognorm_smart setup, bucket
-sorting) done by threads that are each about 35% busy. More subjobs
-help (above); the next step would be overlapping a subjob's CPU work on
-one special-q with the GPU's work on the next.
+### CPU/GPU overlap within a subjob
+
+Without it, a subjob's main thread waits on the GPU while its pool
+threads are idle, and then the pool cofactors while the GPU is idle
+(each subjob's stream was busy 29% of the time, its threads about 35%).
+Now the cofactoring tasks of a special-q sieved on the GPU are not
+waited for: the subjob sieves the next special-q meanwhile, in a second
+`nfs_work` (the tasks read theirs: configuration, lognorms, per-thread
+scratch; they keep their own copy of Q), and a `nfs_work` is reused only
+once its tasks are done. Relations are the same (sorted; the order in
+the output changes). Off for the descent (each special-q's result is
+needed before the next), batch cofactoring, `-sync` and `-exit-early`;
+`CADO_LAS_GPU_OVERLAP=0` turns it off.
+
+30000-q c120 range, 4-5 runs each, interleaved:
+
+| Layout | Without | With overlap |
+| --- | ---: | ---: |
+| Machine,8,4 | 3.11 s | 2.71 s |
+| Machine,16,4 | 2.95 s | 2.60 s |
+| Machine,16,2 | 2.98 s | **2.45 s** |
+| Machine,32,1 / 20,2 | | 2.46 s |
+
+Full c120 (`cado-nfs.py -t 32`): 429 s -> 401 s, sieving 4:07 -> 3:40.

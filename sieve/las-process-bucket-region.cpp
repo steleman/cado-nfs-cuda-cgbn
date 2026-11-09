@@ -1084,18 +1084,24 @@ void process_gpu_regions(
         ALGO::special_q_data const & Q,
         thread_pool & pool,
         where_am_I & w,
-        std::shared_ptr<std::vector<gpu_sieve_region>> regions)/*{{{*/
+        std::shared_ptr<std::vector<gpu_sieve_region>> regions,
+        task_group * tg)/*{{{*/
 {
+    /* the caller's Q may be gone before the tasks run (see las_subjob) */
+    auto Qp = std::make_shared<ALGO::special_q_data const>(Q);
     for (size_t k = 0; k < regions->size(); k++) {
-        pool.add_task(thread_pool::QUEUE_GENERIC, 0.0,
-                [&ws, wc_p, aux_p, &Q, w, regions, k](worker_thread * worker) {
+        auto f = [&ws, wc_p, aux_p, Qp, w, regions, k](worker_thread * worker) {
                     timetree_t & timer(aux_p->get_timer(worker));
                     ENTER_THREAD_TIMER(timer);
                     gpu_sieve_region const & G = (*regions)[k];
-                    process_bucket_region_run R(ws, wc_p, aux_p, Q, w,
+                    process_bucket_region_run R(ws, wc_p, aux_p, *Qp, w,
                             0, 0, G.N, timer, worker);
                     R.run_gpu(G);
-                });
+                };
+        if (tg)
+            pool.add_task(*tg, thread_pool::QUEUE_GENERIC, 0.0, std::move(f));
+        else
+            pool.add_task(thread_pool::QUEUE_GENERIC, 0.0, std::move(f));
     }
 }/*}}}*/
 

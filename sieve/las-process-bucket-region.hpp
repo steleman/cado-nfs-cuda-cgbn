@@ -31,7 +31,8 @@ void process_many_bucket_regions(
         where_am_I & w);
 
 /* the regions that the GPU siever found survivors in (las-sieve-gpu.hpp):
- * one task each, queued on the pool */
+ * one task each, queued on the pool, in the group tg if not NULL. The
+ * tasks keep their own copy of Q; ws must live until they are done. */
 void process_gpu_regions(
         nfs_work & ws,
         std::shared_ptr<nfs_work_cofac> wc_p,
@@ -39,6 +40,7 @@ void process_gpu_regions(
         ALGO::special_q_data const & Q,
         thread_pool & pool,
         where_am_I & w,
-        std::shared_ptr<std::vector<gpu_sieve_region>> regions);
+        std::shared_ptr<std::vector<gpu_sieve_region>> regions,
+        task_group * tg = nullptr);
 
 #endif	/* CADO_LAS_PROCESS_BUCKET_REGION_HPP */
