@@ -417,6 +417,50 @@ extern "C" void bwc_cuda_mul_dev(struct bwc_cuda_mat * M, void * dst,
     M->pending = 1;
 }
 
+extern "C" void bwc_cuda_copy(struct bwc_cuda_mat * M, void * dst,
+        const void * src, size_t bytes)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    if (bytes)
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice,
+                    M->stream));
+}
+
+static __global__ void xor_slots_kernel(uint64_t * __restrict__ dst,
+        const uint64_t * __restrict__ slots, unsigned int nslots,
+        size_t nwords)
+{
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x ;
+            i < nwords ; i += (size_t) gridDim.x * blockDim.x) {
+        uint64_t a = 0;
+        for (unsigned int k = 0 ; k < nslots ; k++)
+            a ^= slots[(size_t) k * nwords + i];
+        dst[i] = a;
+    }
+}
+
+extern "C" void bwc_cuda_xor_slots(struct bwc_cuda_mat * M, void * dst,
+        const void * slots, unsigned int nslots, size_t nwords)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    if (!nwords) return;
+    size_t const want = (nwords + 255) / 256;
+    unsigned int const blocks = (unsigned int) (want < 4096 ? want : 4096);
+    xor_slots_kernel<<<blocks, 256, 0, M->stream>>>((uint64_t *) dst,
+            (const uint64_t *) slots, nslots, nwords);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+extern "C" void bwc_cuda_set_device(struct bwc_cuda_mat * M)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+}
+
+extern "C" void * bwc_cuda_stream(struct bwc_cuda_mat * M)
+{
+    return (void *) M->stream;
+}
+
 static __global__ void xdot_kernel(uint64_t * __restrict__ dst,
         const uint32_t * __restrict__ pos, unsigned int m, unsigned int nx,
         unsigned int words, const uint64_t * __restrict__ v)

@@ -325,17 +325,16 @@ static void * sec_prog(parallelizing_info & pi, cxx_param_list & pl, void * arg 
     /* One GPU does the whole product: keep my and dvec on it between
      * check stops. Products here are in the backend's slow (scatter)
      * direction. */
-    int gpu_gather = 0;
-    bwc_cuda_mat * G = matmul_top_cuda_resident(mmt, my.d, &gpu_gather);
-    size_t const gpu_vbytes = A->vec_elt_stride(my.i1 - my.i0);
+    mmt_cuda gpu(mmt, my, myy[1]);
+    bwc_cuda_mat * G = gpu ? gpu.mat() : nullptr;
+    size_t const gpu_vbytes = gpu.vbytes;
     void * gpu_my[2] = { nullptr, nullptr };
     void * gpu_d = nullptr;
     if (G) {
-        ASSERT_ALWAYS(myy[1].i1 - myy[1].i0 == my.i1 - my.i0);
-        ASSERT_ALWAYS(dvec.i1 - dvec.i0 == my.i1 - my.i0);
+        ASSERT_ALWAYS(dvec.i1 - dvec.i0 == gpu.vitems);
         ASSERT_ALWAYS(A->simd_groupsize() % 64 == 0);
-        gpu_my[0] = bwc_cuda_alloc(G, gpu_vbytes);
-        gpu_my[1] = bwc_cuda_alloc(G, gpu_vbytes);
+        gpu_my[0] = bwc_cuda_alloc(G, gpu.tmpbytes);
+        gpu_my[1] = bwc_cuda_alloc(G, gpu.tmpbytes);
         gpu_d = bwc_cuda_alloc(G, gpu_vbytes);
     }
     auto clean_gpu = call_dtor([&]() {
@@ -384,18 +383,15 @@ static void * sec_prog(parallelizing_info & pi, cxx_param_list & pl, void * arg 
             size_t const rbytes = A->vec_elt_stride(nchecks * (next - k0));
             void * gpu_r = bwc_cuda_alloc(G, rbytes);
             unsigned int const K = A->simd_groupsize() / 64;
-            size_t const myoff = A->vec_elt_stride(mmt_my_own_offset_in_items(my));
-            size_t const doff = A->vec_elt_stride(mmt_my_own_offset_in_items(dvec));
             bwc_cuda_upload(G, gpu_r, Rdata_stream, rbytes);
             bwc_cuda_upload(G, gpu_my[0], my.v, gpu_vbytes);
             bwc_cuda_upload(G, gpu_d, dvec.v, gpu_vbytes);
             for( ; k < next ; k++) {
-                bwc_cuda_addmul_tiny(G, (char *) gpu_d + doff,
-                        (char *) gpu_my[0] + myoff,
+                /* on the whole slice, as in mksol */
+                bwc_cuda_addmul_tiny(G, gpu_d, gpu_my[0],
                         (char *) gpu_r + A->vec_elt_stride((k-k0) * nchecks),
-                        mmt_my_own_size_in_items(my), K, K);
-                bwc_cuda_mul_dev(G, gpu_my[1], gpu_my[0], gpu_gather);
-                std::swap(gpu_my[0], gpu_my[1]);
+                        gpu.vitems, K, K);
+                gpu.mul(gpu_my[0], gpu_my[1]);
                 if (tcan_print && (k - k0) % 64 == 63) {
                     bwc_cuda_sync(G);
                     putchar('.');

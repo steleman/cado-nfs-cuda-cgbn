@@ -321,6 +321,15 @@ if(ENABLE_SHARED)
     install(TARGETS matmul_common DESTINATION ${LIBSUFFIX}/linalg/bwc)
 endif()
 
+if(HAVE_CUDA)
+    # matmul_top's mmt_cuda calls the kernels' C interface
+    target_link_libraries(bwc_base PUBLIC bwc_cuda_kernels)
+endif()
+if(HAVE_NCCL)
+    target_include_directories(bwc_base PUBLIC ${NCCL_INCLUDE_DIR})
+    target_link_libraries(bwc_base PUBLIC ${NCCL_LIBRARY} CUDA::cudart)
+endif()
+
 # matmul-heatmap.cpp sits in matmul_common because both sides need it:
 # the implementation that collects the blocks, and matmul_top, which
 # collates the blocks of the whole mpi/thread grid.

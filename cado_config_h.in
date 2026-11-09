@@ -57,6 +57,7 @@
 
 /* NVIDIA GPU code (bwc mm_impl=cuda) */
 #cmakedefine HAVE_CUDA
+#cmakedefine HAVE_NCCL
 
 #cmakedefine HAVE_EXECINFO
 

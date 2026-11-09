@@ -285,16 +285,16 @@ static void * krylov_prog(parallelizing_info & pi, cxx_param_list & pl, void * a
 #ifdef HAVE_CUDA
     /* One GPU does the whole product: keep the vector, the A block and
      * the x positions on it for a whole interval. */
-    int gpu_gather = 0;
-    bwc_cuda_mat * G = matmul_top_cuda_resident(mmt, ymy[0].d, &gpu_gather);
-    size_t const gpu_vbytes = A->vec_elt_stride(ymy[0].i1 - ymy[0].i0);
+    mmt_cuda gpu(mmt, ymy[0], ymy[1]);
+    bwc_cuda_mat * G = gpu ? gpu.mat() : nullptr;
+    size_t const gpu_vbytes = gpu.vbytes;
     size_t const gpu_xybytes = A->vec_elt_stride(bw->m * bw->interval);
     void * gpu_v[2] = { nullptr, nullptr };
     void * gpu_xy = nullptr;
     uint32_t * gpu_pos = nullptr;
     if (G) {
-        ASSERT_ALWAYS(ymy[1].i1 - ymy[1].i0 == ymy[0].i1 - ymy[0].i0);
-        /* the entries x_dotprod reads, relative to v.v */
+        /* the entries x_dotprod reads, relative to v.v (our own piece
+         * only; the A blocks of the jobs are added up at interval end) */
         unsigned int const vi0 = ymy[0].i0 + mmt_my_own_offset_in_items(ymy[0]);
         unsigned int const vi1 = vi0 + mmt_my_own_size_in_items(ymy[0]);
         std::vector<uint32_t> pos(bw->m * nx);
@@ -302,13 +302,14 @@ static void * krylov_prog(parallelizing_info & pi, cxx_param_list & pl, void * a
             uint32_t const i = gxvecs[k];
             pos[k] = (i < vi0 || i >= vi1) ? UINT32_MAX : i - ymy[0].i0;
         }
-        gpu_v[0] = bwc_cuda_alloc(G, gpu_vbytes);
-        gpu_v[1] = bwc_cuda_alloc(G, gpu_vbytes);
+        gpu_v[0] = bwc_cuda_alloc(G, gpu.tmpbytes);
+        gpu_v[1] = bwc_cuda_alloc(G, gpu.tmpbytes);
         gpu_xy = bwc_cuda_alloc(G, gpu_xybytes);
         gpu_pos = (uint32_t *) bwc_cuda_alloc(G, pos.size() * sizeof(uint32_t));
         bwc_cuda_upload(G, gpu_pos, pos.data(), pos.size() * sizeof(uint32_t));
         if (tcan_print)
-            fmt::print("krylov: vectors kept on GPU {}\n", bwc_cuda_mat_device(G));
+            fmt::print("krylov: vectors kept on GPU {} (communication: {})\n",
+                    bwc_cuda_mat_device(G), gpu.comm_name());
     }
     auto clean_gpu = call_dtor([&]() {
         if (!G) return;
@@ -343,8 +344,7 @@ static void * krylov_prog(parallelizing_info & pi, cxx_param_list & pl, void * a
                 bwc_cuda_xdot(G,
                         (char *) gpu_xy + A->vec_elt_stride(i * bw->m),
                         gpu_pos, bw->m, nx, gpu_v[0]);
-                bwc_cuda_mul_dev(G, gpu_v[1], gpu_v[0], gpu_gather);
-                std::swap(gpu_v[0], gpu_v[1]);
+                gpu.mul(gpu_v[0], gpu_v[1]);
                 bwc_cuda_sync(G);
                 /* the four timers matmul_top_mul would switch */
                 for(int t = 0 ; t < 4 ; t++)

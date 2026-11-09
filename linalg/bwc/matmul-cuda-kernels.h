@@ -49,6 +49,19 @@ void bwc_cuda_download(struct bwc_cuda_mat * M, void * host, const void * dev,
         size_t bytes);
 void bwc_cuda_zero(struct bwc_cuda_mat * M, void * dev, size_t bytes);
 void bwc_cuda_sync(struct bwc_cuda_mat * M);
+/* makes M's device the calling thread's current one (for NCCL setup) */
+void bwc_cuda_set_device(struct bwc_cuda_mat * M);
+
+/* device to device copy, queued */
+void bwc_cuda_copy(struct bwc_cuda_mat * M, void * dst, const void * src,
+        size_t bytes);
+
+/* dst[i] = XOR over s < nslots of slots[s * nwords + i], i < nwords */
+void bwc_cuda_xor_slots(struct bwc_cuda_mat * M, void * dst,
+        const void * slots, unsigned int nslots, size_t nwords);
+
+/* the matrix's stream (a cudaStream_t), for NCCL calls */
+void * bwc_cuda_stream(struct bwc_cuda_mat * M);
 
 /* bwc_cuda_mat_mul on device vectors */
 void bwc_cuda_mul_dev(struct bwc_cuda_mat * M, void * dst, const void * src,

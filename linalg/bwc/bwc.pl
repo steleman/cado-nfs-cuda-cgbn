@@ -185,10 +185,12 @@ for my $k (keys %$param_defaults) {
 # {{{ GPU defaults (CUDA builds, GF(2))
 # gpu=auto (default): if the cuda matmul backend was built and there is a
 # GPU, and mm_impl is not set to something else, then
-#   - mm_impl=cuda, and thr= one thread per GPU of the node (one in
-#     total with mpi=), each thread's matrix block on its own GPU; with
-#     one GPU per process krylov, mksol and secure keep their vectors on
-#     the GPU;
+#   - mm_impl=cuda; one GPU per matrix block: with several GPUs, an MPI
+#     build runs one job per GPU (mpi=<ngpu>, thr=1) and keeps the
+#     vectors on the GPUs, exchanging them with NCCL; without MPI it
+#     runs one thread per GPU (thr=<ngpu>) with the vectors on the host.
+#     With one GPU, or mpi= given, thr=1. krylov, mksol and secure keep
+#     their vectors on the GPU whenever each job has one thread;
 #   - lingen, which stays on the CPU, gets the threads instead
 #     (lingen_thr= the thr= that was asked for, unless set);
 #   - the default block size m=n=64 becomes m=n=simd=gpu_block (128):
@@ -217,7 +219,15 @@ for my $k (keys %$param_defaults) {
         $param->{'mm_impl'} = 'cuda';
         my $jobs = 1;
         $jobs *= $_ for (split /x/, $param->{'mpi'});
-        $param->{'thr'} = $jobs > 1 ? 1 : $ngpu;
+        if ($jobs == 1 && $ngpu > 1 && $mpiexec ne '') {
+            # MPI build: one job per GPU, so that the vectors stay on
+            # the GPUs (exchanges through NCCL)
+            $param->{'mpi'} = $ngpu;
+            $param->{'thr'} = 1;
+        } else {
+            # one thread per GPU (vectors on the host) without MPI
+            $param->{'thr'} = $jobs > 1 ? 1 : $ngpu;
+        }
         if ($param->{'lingen_thr'} eq '1x1') {
             $param->{'lingen_thr'} = $asked;
         }
@@ -227,7 +237,7 @@ for my $k (keys %$param_defaults) {
         {
             $param->{'m'} = $param->{'n'} = $param->{'simd'} = $gpu_block;
         }
-        print STDERR "## GPU: $ngpu device(s); mm_impl=cuda thr=$param->{'thr'}"
+        print STDERR "## GPU: $ngpu device(s); mm_impl=cuda mpi=$param->{'mpi'} thr=$param->{'thr'}"
             . " lingen_thr=$param->{'lingen_thr'}"
             . (defined($param->{'m'}) ? " m=$param->{'m'} n=$param->{'n'}" : "")
             . (defined($param->{'simd'}) ? " simd=$param->{'simd'}" : "")
