@@ -39,6 +39,7 @@
 #include "las-special-q-task-collection.hpp"
 #include "las-detached-cofac.hpp"
 #include "las-cofac-gpu.hpp"
+#include "las-sieve-gpu.hpp"
 #include "las-divide-primes.hpp"
 #include "las-dumpfile.hpp"
 #include "las-globals.hpp"
@@ -969,6 +970,10 @@ void process_bucket_region_run::operator()() {/*{{{*/
 
         /* Compute norms in S[side] */
         init_norms(side);
+        if (getenv("CADO_LAS_GPU_SIEVE_NORMS"))
+            las_sieve_gpu_check_region(ws, side,
+                    first_region0_index + already_done + bucket_relative_index,
+                    S[side]);
 
         /* Accumulate sieve contributions in SS */
         apply_buckets(side);
@@ -977,6 +982,11 @@ void process_bucket_region_run::operator()() {/*{{{*/
         /* compute S[side][x] = max(S[side][x] - SS[x], 0),
          * and clear SS.  */
         SminusS(side);
+
+        if (!getenv("CADO_LAS_GPU_SIEVE_NORMS"))
+            las_sieve_gpu_check_region(ws, side,
+                    first_region0_index + already_done + bucket_relative_index,
+                    S[side]);
 
         ws.sides[side].dumpfile.write(S[side], BUCKET_REGION);
 

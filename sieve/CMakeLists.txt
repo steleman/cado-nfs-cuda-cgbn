@@ -84,6 +84,7 @@ set(las_multi_a_sources
         las-config.cpp
         las-fill-in-buckets.cpp
         las-fill-gpu.cpp
+        las-sieve-gpu.cpp
         las-downsort.cpp
         las-smallsieve.cpp
         siqs-smallsieve.cpp
@@ -157,7 +158,11 @@ add_subdirectory(strategies)
 
 if(HAVE_CUDA)
     # GPU bucket fill (las-fill-gpu.cpp); every las variant links facul
-    add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu)
+    add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu
+        las-sieve-gpu-kernels.cu)
+    # the lognorms must use the CPU's double operations (no FMA there)
+    set_source_files_properties(las-sieve-gpu-kernels.cu PROPERTIES
+        COMPILE_OPTIONS "-fmad=false")
     set_target_properties(las_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)

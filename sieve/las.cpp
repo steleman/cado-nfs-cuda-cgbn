@@ -47,6 +47,7 @@
 #include "las-choose-sieve-area.hpp"
 #include "las-cofac-gpu.hpp"
 #include "las-fill-gpu.hpp"
+#include "las-sieve-gpu.hpp"
 #include "las-cofactor.hpp"
 #include "las-config.hpp"
 #include "las-divide-primes.hpp"
@@ -908,6 +909,10 @@ static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofa
             auto & sss_tg(sss_tgs[side]);
             sss_tg.wait();
         }
+
+#ifndef SIQS_SIEVE
+        las_sieve_gpu_run(ws, Q);
+#endif
 
 
         pool.drain_queue(thread_pool::QUEUE_GENERIC);
@@ -1940,6 +1945,7 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
     }
     las_cofac_gpu::report();
     las_fill_gpu_report();
+    las_sieve_gpu_report();
 
     const size_t peakmem = PeakMemusage();
     if (peakmem > 0)
