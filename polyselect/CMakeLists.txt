@@ -8,6 +8,7 @@ add_library(polyselect_common
     murphyE.cpp
     area.cpp
     size_optimization.cpp
+    sopt_gpu.cpp
     polyselect_alpha.cpp
     polyselect_norms.cpp
     )
@@ -23,9 +24,9 @@ if(HAVE_CUDA)
     target_compile_options(sopt_gpu_kernels PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-fmad=false -lineinfo>)
     target_link_libraries(sopt_gpu_kernels PUBLIC CUDA::cudart)
-    # not used by polyselect yet (see README.gpu.md): only by its test
+    target_link_libraries(polyselect_common PUBLIC sopt_gpu_kernels)
     add_executable(sopt_gpu_test EXCLUDE_FROM_ALL sopt_gpu_test.cpp)
-    target_link_libraries(sopt_gpu_test PRIVATE polyselect_common sopt_gpu_kernels)
+    target_link_libraries(sopt_gpu_test PRIVATE polyselect_common)
 endif()
 
 # It _seems_ that several polyselect-like libraries share the same

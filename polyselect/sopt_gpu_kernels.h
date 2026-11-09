@@ -36,7 +36,13 @@ enum {
     SSG_OVERFLOW = 2,   /* an integer does not fit */
     SSG_NONFINITE = 3,  /* inf or nan (the CPU throws there) */
     SSG_NOROOT = 4,     /* the skewness equation had no positive root */
+    SSG_RESUME = 5,     /* a close comparison in the main loop: the state
+                           at the beginning of that iteration is returned,
+                           for sopt_local_descent_continue */
 };
+
+/* the state returned with SSG_RESUME: iter, kt_exp, k_exp[0..7] */
+#define SSG_STATE_INTS 10
 
 /* Test of the floating-point part: for n polynomials of degree deg
  * (coefficients as above, n * (deg+1) * nl limbs), the skewness that
@@ -49,10 +55,17 @@ void ssg_l2_test(struct ssg_ctx *, int n, int deg, int nl,
 
 /* Local descents (sopt_local_descent with use_translation = 1): n pairs
  * (f of degree deg, g of degree 1), deg_rotation, max_iter. On SSG_OK,
- * f and g are replaced by the result (f_opt, g_opt); otherwise they are
- * left alone and the CPU must do that descent. */
+ * f and g are replaced by the result (f_opt, g_opt); on SSG_RESUME, by
+ * the state at the beginning of the iteration where the GPU stopped,
+ * with state[SSG_STATE_INTS * i ...] = iter, kt_exp, k_exp[]; otherwise
+ * they are left alone and the CPU must do that descent. */
 void ssg_descent(struct ssg_ctx *, int n, int deg, int nl, uint64_t * f,
-        uint64_t * g, int deg_rotation, unsigned int max_iter, int * status);
+        uint64_t * g, int deg_rotation, unsigned int max_iter, int * status,
+        int * state);
+
+/* the device's FP32 / FP64 throughput ratio (2 on H100/B200, 64 on
+ * consumer and workstation parts) */
+int ssg_fp64_ratio(const struct ssg_ctx *);
 
 void ssg_ctx_stats(const struct ssg_ctx *, double * seconds,
         unsigned long * descents, unsigned long * returned);

@@ -133,10 +133,10 @@ The c120's 48 polynomials (24 workunits, `-t 2`, 8 at a time): 64 s ->
 23 s; 21 workunits identical, 3 better (above). ctest's 60 polyselect
 tests pass, also with the checks on and with the GPU off.
 
-## Size optimization: exact GPU code, not used yet
+## Size optimization (local descents)
 
-`sopt_gpu_kernels.cu` computes `L2_skew_lognorm` and runs whole local
-descents (`sopt_local_descent`) on the GPU, one per thread:
+`sopt_gpu_kernels.cu` runs whole local descents (`sopt_local_descent`)
+on the GPU, one per thread:
 
 - the integers (translations and rotations by +-2^e) are fixed-width two's
   complement; a value that does not fit hands the descent back to the
@@ -148,20 +148,36 @@ descents (`sopt_local_descent`) on the GPU, one per thread:
   `L2_lognorm` up to its `log`;
 - only the `log` differs (CUDA's is within 1 ulp, glibc's within 0.52):
   each value carries an error bound (2 ulp of its log + 2 ulp of the
-  result), and a comparison closer than the two bounds hands the descent
-  back to the CPU.
+  result), and a comparison closer than the two bounds stops the GPU: in
+  the main loop it returns the state at the beginning of that iteration
+  and the CPU continues from there (`sopt_local_descent_continue`), in
+  the initial phase the CPU redoes the descent.
 
-`sopt_gpu_test <poly file> [variants]` (`make sopt_gpu_test`) checks it:
-on the c120's 48 pairs and 9600 random rotations/translations of them,
-the skewness and the lognorm (GPU `tt`, CPU log) equal the CPU's bit for
-bit (0 differences), and every descent the GPU finishes gives the CPU's
-polynomials (8514 of 8514; 12% are handed back, near-ties within a few
-ulp at the bottom of the descent).
+`size_optimization_batch` does `size_optimization` for many pairs at once
+(the translations and `best_norm2` for each, all the descents together,
+then the comparisons, each in the original order), and polyselect hands
+it all the waiting matches when the GPU path is on.
 
-Why it is not used: on this RTX PRO 4500 (FP64 at 1/64 of FP32) it is
-slower than the CPU. Evaluations of `L2_skew_lognorm`: 32 CPU threads
-20.2 M/s; the GPU 15.5 M/s on 72,000 independent ones, about 10 M/s inside
-descents, and a batch is as slow as its slowest descent (1008 descents:
-2.8 s, one CPU thread 1.9 s), while polyselect has about 2400 descents per
-ad. On GPUs with fast FP64 (H100/B200: 1/2 of FP32) the same code should
-be 30x faster per SM.
+When it is used: by default only on GPUs with fast double precision
+(FP32/FP64 throughput ratio <= 4: H100, B200 and the like).
+`CADO_POLYSELECT_GPU_SOPT=0` always uses the CPU, `=1` always the GPU;
+`CADO_POLYSELECT_GPU=0` turns all of polyselect's GPU code off;
+`CADO_POLYSELECT_GPU_VERBOSE=1` prints counts at exit.
+
+Checks: `sopt_gpu_test <poly file> [variants]` (`make sopt_gpu_test`): on
+the c120's 48 pairs and 9600 random rotations/translations of them, the
+skewness and the lognorm (GPU `tt`, CPU log) equal the CPU's bit for bit,
+and all 9648 descents through `sopt_gpu_descents` give
+`sopt_local_descent`'s polynomials and return values (1134 finished by
+the CPU from a checkpoint, 0 redone). polyselect's output with
+`CADO_POLYSELECT_GPU_SOPT=1` is the CPU's (the c120 work unit at `-t 1`;
+the 22 work units of the c120 at `-t 2`); ctest's 60 polyselect tests
+pass with it unset, 0 and 1.
+
+On this RTX PRO 4500 (FP64 at 1/64 of FP32), the default is the CPU, and
+rightly: one process alone gains (the c120 work unit at `-t 1`: 21.1 s ->
+8.1 s, 15105 descents in 1.7 s of GPU time), but as cado-nfs.py runs it,
+16 clients sharing the GPU, the 22 work units took 57.9 s with the GPU
+against 39.7 s without. For comparison, evaluations of `L2_skew_lognorm`:
+32 CPU threads 20.2 M/s, this GPU 15.5 M/s at best. On GPUs with fast
+FP64 the same code should be about 30x faster per SM (not measured here).

@@ -28,6 +28,7 @@
 #include "polyselect_norms.hpp"
 #include "size_optimization.hpp"
 #include "sopt_gpu_kernels.h"
+#include "sopt_gpu.hpp"
 
 static double now()
 {
@@ -52,21 +53,6 @@ static bool to_limbs(uint64_t * w, mpz_srcptr z, int nl)
         }
     }
     return true;
-}
-
-static void from_limbs(mpz_ptr z, const uint64_t * w, int nl)
-{
-    const bool neg = (int64_t) w[nl - 1] < 0;
-    std::vector<uint64_t> a(w, w + nl);
-    if (neg) {
-        unsigned c = 1;
-        for (int i = 0; i < nl; i++) {
-            a[i] = ~a[i] + c;
-            c = c && a[i] == 0;
-        }
-    }
-    mpz_import(z, nl, -1, sizeof(uint64_t), 0, 0, a.data());
-    if (neg) mpz_neg(z, z);
 }
 
 int main(int argc, char ** argv)
@@ -182,45 +168,34 @@ int main(int argc, char ** argv)
                 tg, tg / n * 1e9, tc, tc / n * 1e9);
     }
 
-    /* 2. local descents, as size_optimization_aux calls them */
+    /* 2. local descents, as size_optimization_aux calls them, through
+     * sopt_gpu_descents (GPU, then the CPU finishes or redoes what it gives
+     * back): same polynomials and return values as sopt_local_descent */
     {
         const int degrot = d - 2;
-        std::vector<uint64_t> fl((size_t) n * (d + 1) * nl), gl((size_t) n * 2 * nl);
-        for (int j = 0; j < n; j++) {
-            for (int i = 0; i <= d; i++)
-                to_limbs(&fl[((size_t) j * (d + 1) + i) * nl], mpz_poly_coeff_const(VF[j], i), nl);
-            for (int i = 0; i < 2; i++)
-                to_limbs(&gl[((size_t) j * 2 + i) * nl], mpz_poly_coeff_const(VG[j], i), nl);
-        }
-        std::vector<int> st(n);
+        setenv("CADO_POLYSELECT_GPU_SOPT", "1", 1);
+        std::vector<cxx_mpz_poly> GF = VF, GG = VG;
+        std::vector<double> GL;
         double t0 = now();
-        ssg_descent(ctx, n, d, nl, fl.data(), gl.data(), degrot, SOPT_DEFAULT_MAX_STEPS, st.data());
+        if (!sopt_gpu_descents(GF, GG, degrot, SOPT_DEFAULT_MAX_STEPS, GL)) {
+            fprintf(stderr, "sopt_gpu_descents did not use the GPU\n");
+            return 1;
+        }
         const double tg = now() - t0;
-        int nst[5] = {0, 0, 0, 0, 0}, bad = 0;
-        t0 = now();
         const int ncpu = getenv("SOPT_TEST_NOCPU") ? std::min(n, 2000) : n;
+        int bad = 0;
+        t0 = now();
         for (int j = 0; j < ncpu; j++) {
             cxx_mpz_poly fo, go;
-            sopt_local_descent(fo, go, VF[j], VG[j], 1, degrot, SOPT_DEFAULT_MAX_STEPS, 0);
-            nst[st[j]]++;
-            if (st[j] != SSG_OK) continue;
-            cxx_mpz_poly fg, gg;
-            for (int i = 0; i <= d; i++) {
-                cxx_mpz z;
-                from_limbs(z, &fl[((size_t) j * (d + 1) + i) * nl], nl);
-                mpz_poly_setcoeff(fg, i, z);
-            }
-            for (int i = 0; i < 2; i++) {
-                cxx_mpz z;
-                from_limbs(z, &gl[((size_t) j * 2 + i) * nl], nl);
-                mpz_poly_setcoeff(gg, i, z);
-            }
-            if (mpz_poly_cmp(fg, fo) || mpz_poly_cmp(gg, go)) bad++;
+            const double l = sopt_local_descent(fo, go, VF[j], VG[j], 1, degrot, SOPT_DEFAULT_MAX_STEPS, 0);
+            if (mpz_poly_cmp(GF[j], fo) || mpz_poly_cmp(GG[j], go) || GL[j] != l)
+                bad++;
         }
         const double tc = now() - t0;
-        printf("descent: %d; GPU ok %d, close %d, overflow %d, nonfinite %d, noroot %d; differing results %d\n",
-                n, nst[0], nst[1], nst[2], nst[3], nst[4], bad);
-        printf("descent: GPU %.3f s, CPU %.3f s (one thread, %d descents)\n", tg, tc, ncpu);
+        printf("descent: %d through sopt_gpu_descents, %d compared with sopt_local_descent: %d differ\n",
+                n, ncpu, bad);
+        printf("descent: GPU (+ CPU for the ones given back) %.3f s, CPU %.3f s (one thread, %d descents)\n",
+                tg, tc, ncpu);
         if (bad) return 1;
     }
     ssg_ctx_free(ctx);

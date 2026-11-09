@@ -469,7 +469,7 @@ template<int NL> __device__ bool bn_rotation(bn<NL> * fr, bn<NL> const * f, int 
 
 template<int NL>
 __global__ void descent_kernel(int n, int d, uint64_t * fio, uint64_t * gio,
-        int deg_rotation, unsigned int max_iter, int * status)
+        int deg_rotation, unsigned int max_iter, int * status, int * state)
 {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
@@ -523,7 +523,39 @@ __global__ void descent_kernel(int n, int d, uint64_t * fio, uint64_t * gio,
     g_opt[1] = g_raw[1];
 
     unsigned int iter = 0;
+    /* in the main loop, a close comparison returns the state at the
+       beginning of the iteration (the CPU continues from there) */
+    bn<NL> f_save[MAXD + 1], g_save[2];
+    unsigned int iter_save = 0;
+    int ekt_save = 0;
+    bool in_loop = false;
     while (iter < max_iter) {
+        for (int i = 0; i <= d; i++) f_save[i] = f_opt[i];
+        g_save[0] = g_opt[0];
+        g_save[1] = g_opt[1];
+        iter_save = iter;
+        ekt_save = ekt;
+        int ek_save[MAXROT + 1];
+        for (int i = 0; i <= deg_rotation; i++) ek_save[i] = ek[i];
+        in_loop = true;
+        (void) in_loop;
+#undef FAIL
+#define FAIL(s) do {                                                    \
+            if ((s) == SSG_CLOSE) {                                     \
+                for (int i_ = 0; i_ <= d; i_++)                         \
+                    for (int l_ = 0; l_ < NL; l_++)                     \
+                        fio[((size_t) t * (d + 1) + i_) * NL + l_] = f_save[i_].w[l_]; \
+                for (int i_ = 0; i_ < 2; i_++)                          \
+                    for (int l_ = 0; l_ < NL; l_++)                     \
+                        gio[((size_t) t * 2 + i_) * NL + l_] = g_save[i_].w[l_]; \
+                int * st_ = state + (size_t) t * SSG_STATE_INTS;        \
+                st_[0] = (int) iter_save;                               \
+                st_[1] = ekt_save;                                      \
+                for (int i_ = 0; i_ <= deg_rotation; i_++) st_[2 + i_] = ek_save[i_]; \
+                status[t] = SSG_RESUME;                                 \
+            } else                                                      \
+                status[t] = (s);                                        \
+            return; } while (0)
         iter++;
         int changedt = 0;
         int changed[MAXROT + 1];
@@ -596,6 +628,8 @@ __global__ void descent_kernel(int n, int d, uint64_t * fio, uint64_t * gio,
                 ek[i]--;
         }
     }
+#undef FAIL
+#define FAIL(s) do { status[t] = (s); return; } while (0)
 
     for (int i = 0; i <= d; i++)
         for (int l = 0; l < NL; l++)
@@ -693,30 +727,43 @@ void ssg_l2_test(struct ssg_ctx * c, int n, int deg, int nl,
 }
 
 void ssg_descent(struct ssg_ctx * c, int n, int deg, int nl, uint64_t * f,
-        uint64_t * g, int deg_rotation, unsigned int max_iter, int * status)
+        uint64_t * g, int deg_rotation, unsigned int max_iter, int * status,
+        int * state)
 {
     if (n == 0) return;
     const double t0 = now();
     CK(cudaSetDevice(c->device));
     const size_t fb = (size_t) n * (deg + 1) * nl * sizeof(uint64_t);
     const size_t gb = (size_t) n * 2 * nl * sizeof(uint64_t);
-    char * p = (char *) scratch(c, fb + gb + n * sizeof(int) + 64);
+    char * p = (char *) scratch(c, fb + gb + (size_t) n * (1 + SSG_STATE_INTS) * sizeof(int) + 64);
     uint64_t * d_f = (uint64_t *) p;
     uint64_t * d_g = (uint64_t *) (p + fb);
     int * d_st = (int *) (p + fb + gb);
+    int * d_state = d_st + n;
     CK(cudaMemcpyAsync(d_f, f, fb, cudaMemcpyHostToDevice, c->stream));
     CK(cudaMemcpyAsync(d_g, g, gb, cudaMemcpyHostToDevice, c->stream));
     const int T = 64;
     DISPATCH_NL(nl, (descent_kernel<NL><<<(n + T - 1) / T, T, 0, c->stream>>>(
-                    n, deg, d_f, d_g, deg_rotation, max_iter, d_st)));
+                    n, deg, d_f, d_g, deg_rotation, max_iter, d_st, d_state)));
     CK(cudaGetLastError());
     CK(cudaMemcpyAsync(f, d_f, fb, cudaMemcpyDeviceToHost, c->stream));
     CK(cudaMemcpyAsync(g, d_g, gb, cudaMemcpyDeviceToHost, c->stream));
     CK(cudaMemcpyAsync(status, d_st, n * sizeof(int), cudaMemcpyDeviceToHost, c->stream));
+    CK(cudaMemcpyAsync(state, d_state, (size_t) n * SSG_STATE_INTS * sizeof(int),
+                cudaMemcpyDeviceToHost, c->stream));
     CK(cudaStreamSynchronize(c->stream));
     c->descents += n;
     for (int i = 0; i < n; i++) c->returned += status[i] != SSG_OK;
     c->seconds += now() - t0;
+}
+
+int ssg_fp64_ratio(const struct ssg_ctx * c)
+{
+    int r = 0;
+    if (cudaDeviceGetAttribute(&r, cudaDevAttrSingleToDoublePrecisionPerfRatio,
+                c->device) != cudaSuccess)
+        return 0;
+    return r;
 }
 
 void ssg_ctx_stats(const struct ssg_ctx * c, double * seconds,
