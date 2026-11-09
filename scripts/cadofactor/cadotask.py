@@ -6238,6 +6238,10 @@ class SqrtTask(Task):
                 raise Exception("Program failed")
 
             t = self.progparams[0].get("threads", 1)
+            if t == 0:
+                t = self.auto_threads(stderrpath)
+                self.progparams[0]["threads"] = t
+                self.logger.info("Processing %d dependencies at a time", t)
             while not self.is_done():
                 dep = self.state.get("next_dep", 0)
                 # if t == 1:
@@ -6277,6 +6281,37 @@ class SqrtTask(Task):
             if not isprime:
                 return False
         return True
+
+    def auto_threads(self, ab_stderr):
+        """ How many dependencies to process at a time (sqrt -t): a
+        dependency succeeds with probability 1/2 or more, so a few at
+        once cut the expected time (c120: 1 at a time 14 s on average,
+        4 at a time 11 s, and 11 s instead of 21 s when two fail), as
+        far as memory allows: about 1.1 KB per (a,b) pair at c120 (1.3
+        GB for 1.2M pairs), scaled with the size of N; half of the
+        available memory is used. At most 4. """
+        pairs = 0
+        try:
+            with open(str(ab_stderr), "r") as f:
+                for line in f:
+                    m = re.search(r": (\d+) \(a,b\) pairs", line)
+                    if m:
+                        pairs = max(pairs, int(m.group(1)))
+        except OSError:
+            pass
+        avail = 0
+        try:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        avail = int(line.split()[1]) * 1024
+        except OSError:
+            pass
+        if pairs == 0 or avail == 0:
+            return 1
+        nbits = int(self.params["N"]).bit_length()
+        need = pairs * 1100 * max(1.0, nbits / 400)
+        return max(1, min(4, int(avail / 2 // need), os.cpu_count() or 1))
 
     def add_factor(self, factor):
         assert factor > 0

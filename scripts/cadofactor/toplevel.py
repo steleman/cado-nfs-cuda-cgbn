@@ -804,7 +804,9 @@ class Cado_NFS_toplevel(object):
         Additionally, the parameters tasks.sqrt.threads and
         tasks.linalg.bwc.threads are set to defaults that are computed as
         follows.
-            tasks.sqrt.threads is capped to a value of 1
+            tasks.sqrt.threads is set to 0: the square root task chooses
+            how many dependencies to process at once (at most 4, as memory
+            allows)
             tasks.linalg.bwc.threads, if --server-threads is unspecified
             or set to 'all', is set to the number of *physical* cores on
             the system.
@@ -945,8 +947,8 @@ class Cado_NFS_toplevel(object):
         >>> t.parameters.get_or_set_default("tasks.polyselect.threads",0)
         2
 
-        Number of threads of the sqrt step should be capped to
-        1 by default
+        Number of threads of the sqrt step is 0 by default (the
+        square root task then chooses, see SqrtTask.auto_threads)
         >>> t = Cado_NFS_toplevel(args=['12345', '-p', os.path.os.devnull])
         >>> t.filter_out_N_paramfile_workdir()
         >>> t.parameters = cadoparams.Parameters()
@@ -954,7 +956,7 @@ class Cado_NFS_toplevel(object):
         >>> t.parameters.readparams(t.args.options)
         >>> t.set_threads_and_client_threads()
         >>> t.parameters.get_or_set_default("tasks.sqrt.threads",0)
-        1
+        0
 
         >>> t.parameters.locate("tasks.sqrt.threads")
         'tasks.sqrt.threads'
@@ -972,7 +974,7 @@ class Cado_NFS_toplevel(object):
         >>> t.parameters.readparams(t.args.options)
         >>> t.set_threads_and_client_threads()
         >>> t.parameters.get_or_set_default("tasks.sqrt.threads",0)
-        1
+        0
 
         >>> t.parameters.locate("tasks.sqrt.threads")
         'tasks.sqrt.threads'
@@ -1069,10 +1071,13 @@ class Cado_NFS_toplevel(object):
         # about 16Gb per thread).
         p = "tasks.sqrt.threads"
         if not pa.is_set_explicitly(p):
-            self.logger.info(f"Setting {p}=1 in order to avoid RAM issues."
-                             f" You might want to set {p}=<something else>"
-                             " according to what your computer can do.")
-            pa.set_simple(p, 1)
+            # 0: the square root task chooses, from the size of the
+            # dependencies and the available memory (at most 4 at once)
+            self.logger.info(f"Setting {p}=0 (several dependencies at once"
+                             " as memory allows). You might want to set"
+                             f" {p}=<something else> according to what"
+                             " your computer can do.")
+            pa.set_simple(p, 0)
 
         for p in ["tasks.threads",
                   "tasks.polyselect.threads",
@@ -1419,7 +1424,7 @@ class Cado_NFS_toplevel(object):
         tasks.polyselect.threads = 2
         tasks.sieve.las.threads = 2
         tasks.sieve.siqs.threads = 2
-        tasks.sqrt.threads = 1
+        tasks.sqrt.threads = 0
 
         >>> del os.environ["NCPUS_FAKE"]
         '''
