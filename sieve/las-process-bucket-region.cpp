@@ -38,6 +38,7 @@
 #include "las-coordinates.hpp"
 #include "las-special-q-task-collection.hpp"
 #include "las-detached-cofac.hpp"
+#include "las-cofac-gpu.hpp"
 #include "las-divide-primes.hpp"
 #include "las-dumpfile.hpp"
 #include "las-globals.hpp"
@@ -897,7 +898,11 @@ void process_bucket_region_run::cofactoring_sync (survivors_t & survivors)/*{{{*
          * _each_ (a,b) pair that is to be cofactored...
          */
 
-        if (!dlp_descent && !exit_after_rel_found) {
+        if (!dlp_descent && !exit_after_rel_found && las_cofac_gpu::get()) {
+            /* batched on the GPU (las-cofac-gpu.hpp) */
+            las_cofac_gpu::get()->submit(worker->get_pool(), wc_p, aux_p,
+                    std::move(cur));
+        } else if (!dlp_descent && !exit_after_rel_found) {
             /* We must make sure that we join the async threads at some
              * point, otherwise we'll leak memory. It seems more appropriate
              * to batch-join only, so this is done at the las_subjob level */

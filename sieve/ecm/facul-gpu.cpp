@@ -506,8 +506,16 @@ void facul_gpu::factor_all(std::vector<std::vector<cxx_mpz> const *> const & N,
             if (mpz_get_d(n[s]) < strat.BB[s]) {
                 o.primes[s].emplace_back(n[s]);
                 continue;
+            } else if (strat.BB[s] == 0) {
+                /* not perfectly sieved (this is what las uses: see
+                 * facul_make_strategies): facul_all's test, on the host */
+                auto const Bd = double(strat.B[s]);
+                if (mpz_get_d(n[s]) < Bd * Bd && mpz_probab_prime_p(n[s], 1)) {
+                    o.primes[s].emplace_back(n[s]);
+                    continue;
+                }
             }
-            if (strat.BB[s] == 0 || mpz_sgn(n[s]) < 0 || !fits(n[s])) {
+            if (mpz_sgn(n[s]) < 0 || !fits(n[s])) {
                 o.cpu = true;
                 break;
             }

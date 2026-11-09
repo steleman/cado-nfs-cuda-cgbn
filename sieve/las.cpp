@@ -45,6 +45,7 @@
 #include "las-auxiliary-data.hpp"
 #include "las-bkmult.hpp"
 #include "las-choose-sieve-area.hpp"
+#include "las-cofac-gpu.hpp"
 #include "las-cofactor.hpp"
 #include "las-config.hpp"
 #include "las-divide-primes.hpp"
@@ -1171,6 +1172,9 @@ static void las_subjob(las_info & las, int subjob, report_and_timer & global_rt)
         /* add scoping to control dtor call */
         thread_pool pool(las.number_of_threads_per_subjob(), cumulated_wait_time, thread_pool::NQUEUES, sync_thread_pool);
         auto dummy = call_dtor([&](){
+            /* the GPU batch must hand back this pool's candidates first */
+            if (las_cofac_gpu * G = las_cofac_gpu::get())
+                G->flush(pool);
             /* we can't collect traces of running threads, of course!! */
             pool.drain_all_queues();
             /* subjobs run concurrently and all merge into the same
@@ -1933,6 +1937,8 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
     if (main_output->verbose >= 1 && las.config_pool.default_config_ptr) {
         expected_memory_usage(las.config_pool.base, las, true, base_memory);
     }
+    las_cofac_gpu::report();
+
     const size_t peakmem = PeakMemusage();
     if (peakmem > 0)
         verbose_fmt_print (2, 1, "# PeakMemusage (MB) = {}\n",

@@ -45,7 +45,7 @@ static void usage()
 {
     fprintf(stderr, "usage: facul_gpu_test -lim0 L -lim1 L -lpb0 l -lpb1 l"
             " -mfb0 m -mfb1 m [-ncurves0 n] [-ncurves1 n] [-t threads]"
-            " [-batch n] [-nocpu] file\n");
+            " [-batch n] [-nocpu] [-notperfect] file\n");
     exit(1);
 }
 
@@ -57,6 +57,7 @@ int main(int argc, char ** argv)
     int threads = 1;
     size_t batch = 1 << 20;
     bool nocpu = false;
+    bool perfect = true;
     const char * file = nullptr;
     for (int i = 1; i < argc; i++) {
         std::string const a = argv[i];
@@ -72,12 +73,14 @@ int main(int argc, char ** argv)
         else if (a == "-t") threads = atoi(next());
         else if (a == "-batch") batch = strtoul(next(), nullptr, 10);
         else if (a == "-nocpu") nocpu = true;
+        /* as las builds its strategies (BB = 0, see facul_make_strategies) */
+        else if (a == "-notperfect") perfect = false;
         else if (a[0] == '-') usage();
         else file = argv[i];
     }
     if (!file || !lim[0] || !lim[1]) usage();
 
-    facul_strategies const strat(lim, lpb, mfb, ncurves, true, 0);
+    facul_strategies const strat(lim, lpb, mfb, ncurves, perfect, 0);
 
     std::vector<std::vector<cxx_mpz>> N;
     {

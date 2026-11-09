@@ -88,6 +88,7 @@ set(las_multi_a_sources
         siqs-smallsieve.cpp
         las-cofac-standalone.cpp
         las-detached-cofac.cpp
+        las-cofac-gpu.cpp
         las-process-bucket-region.cpp
         las-output.cpp
         las-multiobj-globals.cpp

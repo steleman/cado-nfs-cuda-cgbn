@@ -1071,14 +1071,11 @@ struct fgpu_ctx * fgpu_create(int device)
     auto * c = new fgpu_ctx;
     c->device = device;
     CK(cudaSetDevice(device));
+    /* the batch thread waits for the GPU: let it sleep (fails harmlessly
+     * if the context exists already) */
+    if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess)
+        cudaGetLastError();
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
-    /* the stage 2 tables live in local memory; make sure the stack is
-     * large enough for them */
-    size_t stack = 0;
-    CK(cudaDeviceGetLimit(&stack, cudaLimitStackSize));
-    size_t const want = sizeof(MPt<2>) * FGPU_UMAX + 8192;
-    if (stack < want)
-        CK(cudaDeviceSetLimit(cudaLimitStackSize, want));
     return c;
 }
 

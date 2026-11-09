@@ -7,6 +7,7 @@
 #include <sstream>
 
 #include "las-detached-cofac.hpp"
+#include "ecm/facul-gpu.hpp"
 #include "las-auxiliary-data.hpp"
 #include "las-cofactor.hpp"
 #include "las-cofac-standalone.hpp"
@@ -30,7 +31,8 @@
 static relation detached_cofac_inner(worker_thread * worker,
         nfs_work_cofac & wc,
         nfs_aux & aux,
-        cofac_standalone && cur)
+        cofac_standalone && cur,
+        facul_gpu_outcome const * gpu)
 {
     /* Import some contextual stuff. */
     int const id = worker->rank();
@@ -52,7 +54,16 @@ static relation detached_cofac_inner(worker_thread * worker,
     SIBLING_TIMER(timer, "cofactoring"); // aka factor_leftover_norms
     TIMER_CATEGORY(timer, cofactoring_mixed());
 
-    int const pass = cur.factor_leftover_norms(wc);
+    int pass;
+    if (gpu && !gpu->cpu) {
+        /* done on the GPU, with the same outcome as the CPU code */
+        pass = gpu->status;
+        if (pass > 0)
+            for (size_t side = 0; side < gpu->primes.size(); side++)
+                cur.lps[side] = gpu->primes[side];
+    } else {
+        pass = cur.factor_leftover_norms(wc);
+    }
     rep.survivors.cofactored += (pass != 0);
 
     if (cur.trace_on_spot() && pass == 0) {
@@ -155,7 +166,8 @@ static relation detached_cofac_inner(worker_thread * worker,
 relation detached_cofac(worker_thread * worker,
         nfs_work_cofac & wc,
         nfs_aux & aux,
-        cofac_standalone && cur) /* {{{ */
+        cofac_standalone && cur,
+        facul_gpu_outcome const * gpu) /* {{{ */
 {
     /* We must exit by cleaning the param structure we've been given. But
      * everything we do with the objects whose life is dependent on our
@@ -176,10 +188,10 @@ relation detached_cofac(worker_thread * worker,
     relation res;
     if (dlp_descent) {
         CHILD_TIMER(timer, __func__);
-        res = detached_cofac_inner(worker, wc, aux, std::move(cur));
+        res = detached_cofac_inner(worker, wc, aux, std::move(cur), gpu);
     } else {
         ENTER_THREAD_TIMER(timer);
-        res = detached_cofac_inner(worker, wc, aux, std::move(cur));
+        res = detached_cofac_inner(worker, wc, aux, std::move(cur), gpu);
     }
 
     return res;
