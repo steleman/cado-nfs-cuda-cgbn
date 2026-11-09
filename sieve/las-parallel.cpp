@@ -568,8 +568,10 @@ struct las_parallel_desc::helper {
        if (nobind)
            return 0;
        if (!depth) {
-           if (strcasecmp(specifier.c_str(), "machine") != 0)
-               throw bad_specification("hwloc detected asymmetric topology, the only accepted memory binding specifier is \"machine\"");
+           /* asymmetric topology: no binding is set at all (see
+            * helper()), so whatever binding was asked for is moot.
+            * Rejecting it made -t auto fail on hybrid processors (and
+            * descent.py, which uses it, retry forever). */
            return 0;
        }
        int binding_size = 0;
