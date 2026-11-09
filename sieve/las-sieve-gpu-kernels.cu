@@ -443,14 +443,17 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap)
 {
+    /* a few blocks an SM, each over many lattices: copying the 16 KB
+     * summary into every block of 128 lattices was the main cost (most
+     * lattices have only a few points) */
     __shared__ uint32_t sum_sh[SUMMARY_WORDS];
     for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
     __syncthreads();
-    uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= n) return;
+    uint32_t const maskI = (1u << Q.logI) - 1;
+    for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
+            t += gridDim.x * blockDim.x) {
     lsg_lat const E = lats[t];
     lfg_state st = load_state(E, Q, st_in, t);
-    uint32_t const maskI = (1u << Q.logI) - 1;
     for (; st.x < hi; step(st, maskI)) {
         uint64_t const y = st.x - lo;
         uint64_t const g = y >> glog;
@@ -463,16 +466,21 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             hits[k] = h;
         }
     }
+    }
 }
 
 /* a warp per survivor, its lanes over the small sieve entries (one
  * thread per survivor left most of the GPU idle: 8% occupancy) */
-__global__ void lsg_resieve_small(const lsg_survivor * surv, uint32_t nsurv,
+/* the survivors are surv[0 .. min(*count, cap_surv) - first): their
+ * number is read on the device, so that the host need not wait for it */
+__global__ void lsg_resieve_small(const lsg_survivor * surv,
+        const uint32_t * count, uint32_t first, uint32_t cap_surv,
         const lsg_small * E, uint32_t n, int logI, uint32_t side,
         lsg_hit_small * hits, uint32_t * nhits, uint32_t cap)
 {
     uint32_t const t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     uint32_t const lane = threadIdx.x & 31;
+    uint32_t const nsurv = min(*count, cap_surv) - first;
     if (t >= nsurv) return;
     uint32_t const x = surv[t].x;
     uint32_t const ir = x & ((1u << logI) - 1);   /* i + I/2 */
@@ -501,6 +509,7 @@ __global__ void lsg_resieve_small(const lsg_survivor * surv, uint32_t nsurv,
 /* {{{ host */
 struct lsg_ctx {
     int device = 0;
+    int nsm = 1;
     cudaStream_t stream;
     uint8_t * d_norms[2] = { nullptr, nullptr }; size_t cap_norms[2] = { 0, 0 };
     uint32_t * d_SS[2] = { nullptr, nullptr }; size_t cap_SS[2] = { 0, 0 };
@@ -587,6 +596,7 @@ struct lsg_ctx * lsg_ctx_create(void)
     c->device = (e ? atoi(e) : 0) % ndev;
     CK(cudaSetDevice(c->device));
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
+    CK(cudaDeviceGetAttribute(&c->nsm, cudaDevAttrMultiProcessorCount, c->device));
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
     CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
@@ -727,40 +737,42 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         c->d_S[0], c->d_S[1], lo, npos, logI, bound[0], bound[1],
                         c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
                         c->d_summary, glog);
-                CK(cudaMemcpyAsync(c->h_counts, c->d_counts, sizeof(uint32_t),
-                            cudaMemcpyDeviceToHost, c->stream));
-                CK(cudaStreamSynchronize(c->stream));
-                uint32_t const ns = c->h_counts[0];
-                if (ns > c->cap_surv) {
-                    size_t cap = ns;
-                    grow_keep(c->d_surv, c->cap_surv, cap, done[0], c->stream);
-                    continue;
-                }
+                /* no wait for the survivor count here (it left the
+                 * stream idle): the resieving kernels read it on the
+                 * device, and every count is checked once, below */
                 for (int side = 0; side < 2; side++) {
                     lsg_side const & sd = sides[side];
                     lfg_state * const sin = first ? nullptr : c->d_st[side][0];
+                    auto const rl_blocks = [&](size_t nn) {
+                        return (unsigned) std::min<size_t>((nn + 255) / 256, 8 * (size_t) c->nsm);
+                    };
                     if (ntab[side])
-                        lsg_resieve_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
+                        lsg_resieve_large<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
                                 sd.table->d, (uint32_t) ntab[side], Q, sin, lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (nlat[side])
-                        lsg_resieve_large<<<(unsigned) ((nlat[side] + 127) / 128), 128, 0, c->stream>>>(
+                        lsg_resieve_large<<<rl_blocks(nlat[side]), 256, 0, c->stream>>>(
                                 c->d_lats[side], (uint32_t) nlat[side], Q,
                                 sin ? sin + ntab[side] : nullptr, lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
-                    if (ns > done[0] && sd.nsmall)
-                        lsg_resieve_small<<<(ns - done[0] + 3) / 4, 128, 0, c->stream>>>(
-                                c->d_surv + done[0], ns - done[0], c->d_small[side],
-                                (uint32_t) sd.nsmall, logI, side, c->d_hs, c->d_counts + 2,
-                                (uint32_t) c->cap_hs);
+                    if (sd.nsmall && c->cap_surv > done[0])
+                        lsg_resieve_small<<<(unsigned) ((c->cap_surv - done[0] + 3) / 4), 128, 0, c->stream>>>(
+                                c->d_surv + done[0], c->d_counts, done[0], (uint32_t) c->cap_surv,
+                                c->d_small[side], (uint32_t) sd.nsmall, logI, side, c->d_hs,
+                                c->d_counts + 2, (uint32_t) c->cap_hs);
                 }
                 CK(cudaGetLastError());
                 CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
                             cudaMemcpyDeviceToHost, c->stream));
                 CK(cudaStreamSynchronize(c->stream));
                 bool redo = false;
+                if (c->h_counts[0] > c->cap_surv) {
+                    size_t cap = c->h_counts[0];
+                    grow_keep(c->d_surv, c->cap_surv, cap, done[0], c->stream);
+                    redo = true;
+                }
                 if (c->h_counts[1] > c->cap_hl) {
                     size_t cap = c->h_counts[1];
                     grow_keep(c->d_hl, c->cap_hl, cap, done[1], c->stream);
