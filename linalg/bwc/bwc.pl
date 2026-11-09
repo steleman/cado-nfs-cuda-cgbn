@@ -195,7 +195,8 @@ for my $k (keys %$param_defaults) {
 #     (lingen_thr= the thr= that was asked for, unless set);
 #   - the default block size m=n=64 becomes m=n=simd=gpu_block (128):
 #     a 128-bit product costs the GPU about what a 64-bit one does, so
-#     krylov and mksol need half the products.
+#     krylov and mksol need half the products (not for matrices of fewer
+#     than 16*(m+n) rows, for which 64 stays);
 # gpu=0 keeps the CPU code; gpu=1 fails if there is no GPU.
 {
     my $gpu = $param->{'gpu'} // 'auto';
@@ -231,9 +232,23 @@ for my $k (keys %$param_defaults) {
         if ($param->{'lingen_thr'} eq '1x1') {
             $param->{'lingen_thr'} = $asked;
         }
+        # not for small matrices: bwc needs well over m+n rows (prep
+        # looks for start vectors of full rank, and loops forever when
+        # there are fewer rows than that -- a 140-row matrix of the c40
+        # QS test hung with m=n=128). The row count is that of the
+        # .rw.bin file that replay writes (4 bytes a row), when there is
+        # one.
+        my $small = 0;
+        if (defined(my $mtx = $param->{'matrix'})) {
+            (my $mrw = $mtx) =~ s/(\.(?:bin|txt))$/.rw$1/;
+            if ($mrw ne $mtx && -f $mrw) {
+                my $nr = (stat $mrw)[7] / 4;
+                $small = 1 if $nr < 16 * 2 * $gpu_block;
+            }
+        }
         if (defined($param->{'m'}) && defined($param->{'n'})
             && $param->{'m'} == 64 && $param->{'n'} == 64
-            && !defined($param->{'simd'}) && $gpu_block > 64)
+            && !defined($param->{'simd'}) && $gpu_block > 64 && !$small)
         {
             $param->{'m'} = $param->{'n'} = $param->{'simd'} = $gpu_block;
         }
