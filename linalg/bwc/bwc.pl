@@ -51,6 +51,11 @@ simd                 SIMD width to be used for krylov (ys=) and mksol,
                      prime=2 or 1 otherwise
 lingen_mpi           like mpi, but for lingen only
 lingen_thr           like thr, but for lingen only
+gpu                  auto (default), 1 or 0: run the products on the GPU
+                     when this is a CUDA build and there is one (see the
+                     "GPU defaults" comment in this script)
+gpu_block            with the GPU, the default m=n=64 becomes m=n=simd=
+                     this value (default 128; 64 keeps 64)
 
 matrix               input matrix file. Must be a complete path. Binary, 32-b LE
 rhs                  rhs file for inhomogeneous systems (ascii with header)
@@ -176,6 +181,60 @@ for my $k (keys %$param_defaults) {
     next if exists $param->{$k};
     $param->{$k} = $param_defaults->{$k};
 }
+
+# {{{ GPU defaults (CUDA builds, GF(2))
+# gpu=auto (default): if the cuda matmul backend was built and there is a
+# GPU, and mm_impl is not set to something else, then
+#   - mm_impl=cuda, and thr= one thread per GPU of the node (one in
+#     total with mpi=), each thread's matrix block on its own GPU; with
+#     one GPU per process krylov, mksol and secure keep their vectors on
+#     the GPU;
+#   - lingen, which stays on the CPU, gets the threads instead
+#     (lingen_thr= the thr= that was asked for, unless set);
+#   - the default block size m=n=64 becomes m=n=simd=gpu_block (128):
+#     a 128-bit product costs the GPU about what a 64-bit one does, so
+#     krylov and mksol need half the products.
+# gpu=0 keeps the CPU code; gpu=1 fails if there is no GPU.
+{
+    my $gpu = $param->{'gpu'} // 'auto';
+    delete $param->{'gpu'};
+    my $gpu_block = $param->{'gpu_block'} // 128;
+    delete $param->{'gpu_block'};
+    $gpu =~ /^(auto|0|1)$/ or die "gpu= must be auto, 0 or 1\n";
+    my $want = $gpu ne '0' && $param->{'prime'} eq '2'
+        && (!defined($param->{'mm_impl'}) || $param->{'mm_impl'} eq 'cuda');
+    my $ngpu = 0;
+    if ($want && -x "$bindir/cuda_devices") {
+        $ngpu = `"$bindir/cuda_devices" 2>/dev/null`;
+        chomp $ngpu;
+        $ngpu = 0 unless defined($ngpu) && $ngpu =~ /^\d+$/;
+    }
+    if ($gpu eq '1' && !$ngpu) {
+        die "gpu=1 but no usable GPU (or no cuda matmul backend in this build)\n";
+    }
+    if ($want && $ngpu) {
+        my $asked = $param->{'thr'};
+        $param->{'mm_impl'} = 'cuda';
+        my $jobs = 1;
+        $jobs *= $_ for (split /x/, $param->{'mpi'});
+        $param->{'thr'} = $jobs > 1 ? 1 : $ngpu;
+        if ($param->{'lingen_thr'} eq '1x1') {
+            $param->{'lingen_thr'} = $asked;
+        }
+        if (defined($param->{'m'}) && defined($param->{'n'})
+            && $param->{'m'} == 64 && $param->{'n'} == 64
+            && !defined($param->{'simd'}) && $gpu_block > 64)
+        {
+            $param->{'m'} = $param->{'n'} = $param->{'simd'} = $gpu_block;
+        }
+        print STDERR "## GPU: $ngpu device(s); mm_impl=cuda thr=$param->{'thr'}"
+            . " lingen_thr=$param->{'lingen_thr'}"
+            . (defined($param->{'m'}) ? " m=$param->{'m'} n=$param->{'n'}" : "")
+            . (defined($param->{'simd'}) ? " simd=$param->{'simd'}" : "")
+            . "\n";
+    }
+}
+# }}}
 
 
 # }}}
@@ -2479,9 +2538,16 @@ sub task_cleanup {
         my $nsols = $2-$1;
         task_common_run('cleanup', "--ncols", $nsols, "--out", $wfile, @x);
     }
-    if (scalar @todo == 1 && (!-f"$wdir/W" || ((stat "$wdir/W")[7] lt (stat "$wdir/W.sols$solutions[0]")[7]))) {
-        print STDERR "## Providing $wdir/W as an alias to $wdir/W.sols$solutions[0]\n";
-        symlink "W.sols$solutions[0]", "$wdir/W";
+    # W is the first block of $splitwidth solutions (with simd=128,
+    # solutions=0-128 gives W.sols0-64 and W.sols64-128).
+    my ($s0) = $solutions[0] =~ /^(\d+)-/;
+    my $first = "$s0-" . ($s0 + $splitwidth);
+    if (-f "$wdir/W.sols$first") {
+        if (!-f"$wdir/W" || ((stat "$wdir/W")[7] lt (stat "$wdir/W.sols$first")[7])) {
+            print STDERR "## Providing $wdir/W as an alias to $wdir/W.sols$first\n";
+            unlink "$wdir/W" if -l "$wdir/W";
+            symlink "W.sols$first", "$wdir/W";
+        }
     }
 }
 # }}}

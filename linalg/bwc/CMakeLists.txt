@@ -491,6 +491,13 @@ endif()
 set_property(SOURCE lingen_qcode_binary.cpp
     APPEND PROPERTY COMPILE_DEFINITIONS GF2X_CANTOR_BASE_FIELD_SIZE=128)
 
+if(HAVE_CUDA)
+    # tells bwc.pl whether there is a GPU to use
+    add_executable(cuda_devices cuda_devices.cpp)
+    target_link_libraries(cuda_devices PRIVATE CUDA::cudart)
+    install(TARGETS cuda_devices RUNTIME DESTINATION ${LIBSUFFIX}/linalg/bwc)
+endif()
+
 add_executable(cleanup cleanup.cpp)
 cado_apply_pch(cleanup)
 target_link_libraries(cleanup PRIVATE bitlinalg utils)
