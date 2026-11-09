@@ -891,7 +891,9 @@ void process_bucket_region_run::cofactoring_sync (survivors_t & survivors)/*{{{*
         {
             /* see above */
             rep.reports++;
-            if (ws.conf.sublat_bound && !cur.ab_coprime()) continue;
+            /* without sublattices (sublat_bound == 1), gcd(i,j) = 1
+             * already makes (a,b) coprime */
+            if (ws.conf.sublat_bound > 1 && !cur.ab_coprime()) continue;
             /* make sure threads don't write the cofactor list at the
              * same time !!! */
             cur.transfer_to_cofac_list(ws.cofac_candidates);
