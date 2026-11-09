@@ -73,8 +73,32 @@ Setting `tasks.sieve.las.threads` yourself turns the layout off.
 - `CADO_LAS_GPU_SIEVE_CHECK=1`: las sieves on the CPU, and
   `process_bucket_region` compares every region's sieve array with the
   GPU's at the positions with gcd(i,j) = 1 (`CADO_LAS_GPU_SIEVE_NORMS=1`:
-  the lognorms alone). c120 polynomial: 0 mismatches at I = 12, 13, 14
-  (1.1 billion positions).
+  the lognorms alone). c120 polynomial: 0 mismatches at I = 12, 13, 14,
+  15, special-q 1000000-1000400 and 2000000-2000200. (Before the fix
+  below, I = 14 and 15 had one mismatch every few dozen special-q, at
+  (1,0) on side 0.)
+
+## Optimizations (Nov 2026), from Nsight Compute
+
+c120 work unit (10000 special-q range, I = 12, `-t Machine,8,4`), las
+time 1.49 s -> 1.18 s, relations identical:
+
+- `lsg_resieve_small`: a warp per survivor, its lanes over the small
+  entries (it was a thread per survivor: 8% occupancy): 194 -> 25 us.
+- `lsg_small_tiles`: tiles of 2^14 positions (32 KB of shared sums: 3
+  blocks an SM instead of 1): 242 -> 128 us.
+- `lsg_norms`: a thread per row instead of a warp per row (all 32 lanes
+  computed the same row: FP64 pipe 72% busy), with 16-byte stores.
+- Bug: every small sieve entry hits (0,0), whose 16-bit sum, past 65535
+  (I >= 14), carried into (1,0) in the same 32-bit word; (0,0) (never a
+  survivor) is no longer sieved.
+- Tried and dropped: testing the survivors against each lattice instead
+  of walking the lattices again (exact, but slower with the ~5000
+  survivors per special-q the GPU keeps), batching the resieve walk,
+  larger blocks for it, other subjob layouts, larger mfb/lambda.
+
+cado-nfs.py also gives the GPU siever workunits 5 times longer (each las
+pays ~0.3 s to start): c120 sieving 7.5 -> 5.4 min.
 - `sieve/ecm/facul_gpu_test` compares the GPU cofactorization with
   `facul_all` on a `las -dump-cofactors` file (identical on 1,268,053
   three-large-prime candidates).

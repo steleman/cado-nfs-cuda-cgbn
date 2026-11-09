@@ -38,7 +38,8 @@
 } while (0)
 
 #define LOGNORM_GUARD_BITS 1
-#define TILE_LOG 15     /* positions per small sieve tile */
+#define TILE_LOG 14     /* positions per small sieve tile (32 KB of
+                           shared sums: 3 blocks an SM; 2^15 allowed 1) */
 #define SLAB_LOG 25     /* positions sieved at a time */
 
 /* {{{ lognorms: las-norms.cpp, line by line */
@@ -52,28 +53,46 @@ __device__ __forceinline__ uint8_t compute_y(double G, double offset, double mod
     return (uint8_t) (int) y;
 }
 
-/* The lognorm algorithm is sequential along a row. All 32 lanes of a
- * warp run it (same values, no divergence), and write each run of equal
- * values together. */
-__device__ __forceinline__ void dmemset(uint8_t * S, uint8_t y, size_t n)
-{
-    unsigned const lane = threadIdx.x & 31;
-    for (size_t k = lane; k < n; k += 32) S[k] = y;
-}
-__device__ __forceinline__ void dput(uint8_t * S, uint8_t y)
-{
-    if ((threadIdx.x & 31) == 0) *S = y;
-}
+/* The lognorm algorithm is sequential along a row: one thread per row
+ * (it was a warp per row, all 32 lanes computing the same values, which
+ * kept the FP64 pipe 72% busy for nothing). Each thread writes its row
+ * through a 16-byte buffer, so that the stores are 16 bytes wide. */
+struct row_writer {
+    uint8_t * base;     /* the row, 16-byte aligned */
+    uint32_t pos;       /* next position in the row */
+    uint32_t buf[4];
+    __device__ __forceinline__ void flush()
+    {
+        *(uint4 *) (base + (pos & ~15u)) = make_uint4(buf[0], buf[1], buf[2], buf[3]);
+    }
+    __device__ __forceinline__ void put(uint8_t y)
+    {
+        uint32_t const k = pos & 15;
+        uint32_t & w = buf[k >> 2];
+        uint32_t const sh = 8 * (k & 3);
+        w = (w & ~(0xffu << sh)) | ((uint32_t) y << sh);
+        if (k == 15) flush();
+        pos++;
+    }
+    __device__ __forceinline__ void fill(uint8_t y, size_t n)
+    {
+        for ( ; n && (pos & 15) ; n--) put(y);
+        uint32_t const r = 0x01010101u * y;
+        for ( ; n >= 16 ; n -= 16, pos += 16)
+            *(uint4 *) (base + pos) = make_uint4(r, r, r, r);
+        for ( ; n ; n--) put(y);
+    }
+};
 
-/* fill_rat_inner for one row j */
-__device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
+/* fill_rat_inner for one row j, positions i0 .. i1 (the writer is at i0) */
+__device__ void fill_rat_row(row_writer & W, int i0, int i1, unsigned int j,
         double u0, double u1, double c, lsg_norm const & N)
 {
     double const offset = N.offset, modscale = N.modscale;
     if (u1 == 0) {
         double const g = fabs(u0 * j + c);
         uint8_t const y = compute_y(g, offset, modscale);
-        dmemset(S, y, i1 - i0);
+        W.fill(y, i1 - i0);
         return;
     }
     double const u1_abs = fabs(u1);
@@ -103,14 +122,13 @@ __device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
             i = (int) ix;
             if (!di)
                 break;
-            dmemset(S, y, di);
-            S += di;
+            W.fill(y, di);
         }
         if (i >= i1)
             return;
         g = t0 + u1 * i;
         for (; i < i1 && signbit(g) != signbit(u1); i++) {
-            dput(S++, compute_y(fabs(g), offset, modscale));
+            W.put(compute_y(fabs(g), offset, modscale));
             g += u1;
         }
         if (i >= i1)
@@ -120,7 +138,7 @@ __device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
     }
 
     for (; i < i1;) {
-        dput(S++, y);
+        W.put(y);
         i++;
         g += u1_abs;
         uint8_t const oy = y;
@@ -139,8 +157,7 @@ __device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
                 ix = i1;
             size_t const di = (size_t) ((int) ix - i);
             i = (int) ix;
-            dmemset(S, y, di);
-            S += di;
+            W.fill(y, di);
         }
     }
 }
@@ -148,22 +165,25 @@ __device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
 __global__ void lsg_norms(uint8_t * S, lsg_norm N, const double * G_end,
         const double * G_eq, int logI, uint32_t j_lo, uint32_t nrows)
 {
-    /* one warp per row; S starts at row j_lo */
-    uint32_t const drow = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    /* one thread per row; S starts at row j_lo */
+    uint32_t const drow = blockIdx.x * blockDim.x + threadIdx.x;
     if (drow >= nrows) return;
     uint32_t const j = j_lo + drow;
     int const I = 1 << logI;
     int const i0 = -I / 2, i1 = I / 2;
-    uint8_t * row = S + ((size_t) drow << logI);
+    row_writer W;
+    W.base = S + ((size_t) drow << logI);
+    W.pos = 0;
+    W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
     if (j == 0) {
-        dmemset(row, 255, I);
-        __syncwarp();
-        dput(row + 1 - i0, N.origin);
+        W.fill(255, 1 - i0);
+        W.put(N.origin);
+        W.fill(255, I - (1 - i0) - 1);
         return;
     }
     if (N.degree <= 1) {
         double const c = (N.u0 * 0.0 + N.u1 * 0.0) / 1;
-        fill_rat_row(row, i0, i1, j, N.u0, N.u1, c, N);
+        fill_rat_row(W, i0, i1, j, N.u0, N.u1, c, N);
         return;
     }
     /* fill_alg */
@@ -182,9 +202,8 @@ __global__ void lsg_norms(uint8_t * S, lsg_norm N, const double * G_end,
             break;
         } else if (Gi1 > Gi0) {
             Gi1 = min(Gi1, i1);
-            fill_rat_row(row, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
+            fill_rat_row(W, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
                     (e0 * dj + e1 * di) * mj1, N);
-            row += Gi1 - Gi0;
             Gi0 = Gi1;
         }
     }
@@ -329,6 +348,11 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
         uint32_t const iend = ilo + rowlen;
         uint32_t const add = (uint32_t) s.logp;
         for (uint32_t i = start + lane * q; i < iend; i += 32 * q) {
+            /* not (0,0): every entry hits it, and past 65535 its 16-bit
+             * sum carried into its neighbour (1,0) in the same word (I >=
+             * 14). It is never a survivor; the CPU's value there is not
+             * used either. */
+            if (j == 0 && i == hI) continue;
             uint32_t const x = dr * rowlen + (i - ilo);
             atomicAdd(&sh[x >> 1], add << (16 * (x & 1)));
         }
@@ -349,6 +373,7 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
         uint32_t const iend = ilo + rowlen;
         uint32_t const add = (uint32_t) s.logp;
         for (uint32_t i = start; i < iend; i += q) {
+            if (j == 0 && i == hI) continue;     /* (0,0): see above */
             uint32_t const x = dr * rowlen + (i - ilo);
             atomicAdd(&sh[x >> 1], add << (16 * (x & 1)));
         }
@@ -440,17 +465,20 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     }
 }
 
+/* a warp per survivor, its lanes over the small sieve entries (one
+ * thread per survivor left most of the GPU idle: 8% occupancy) */
 __global__ void lsg_resieve_small(const lsg_survivor * surv, uint32_t nsurv,
         const lsg_small * E, uint32_t n, int logI, uint32_t side,
         lsg_hit_small * hits, uint32_t * nhits, uint32_t cap)
 {
-    uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t const t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t const lane = threadIdx.x & 31;
     if (t >= nsurv) return;
     uint32_t const x = surv[t].x;
     uint32_t const ir = x & ((1u << logI) - 1);   /* i + I/2 */
     uint32_t const j = x >> logI;
     uint32_t const hI = 1u << (logI - 1);
-    for (uint32_t e = 0; e < n; e++) {
+    for (uint32_t e = lane; e < n; e += 32) {
         lsg_small const s = E[e];
         if (!s.resieve) continue;
         bool hit;
@@ -665,7 +693,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             uint8_t * const norms = c->d_norms[side];
             uint32_t * const SS = c->d_SS[side];
             double * const G = c->d_Gs[side];
-            lsg_norms<<<(nrows + 3) / 4, 128, 0, c->stream>>>(norms, sd.norm,
+            lsg_norms<<<(nrows + 63) / 64, 64, 0, c->stream>>>(norms, sd.norm,
                     G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
             lfg_state * const sin = first ? nullptr : c->d_st[side][0];
@@ -723,7 +751,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (ns > done[0] && sd.nsmall)
-                        lsg_resieve_small<<<(ns - done[0] + 127) / 128, 128, 0, c->stream>>>(
+                        lsg_resieve_small<<<(ns - done[0] + 3) / 4, 128, 0, c->stream>>>(
                                 c->d_surv + done[0], ns - done[0], c->d_small[side],
                                 (uint32_t) sd.nsmall, logI, side, c->d_hs, c->d_counts + 2,
                                 (uint32_t) c->cap_hs);
