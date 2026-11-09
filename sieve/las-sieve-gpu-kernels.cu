@@ -39,6 +39,7 @@
 
 #define LOGNORM_GUARD_BITS 1
 #define TILE_LOG 15     /* positions per small sieve tile */
+#define SLAB_LOG 25     /* positions sieved at a time */
 
 /* {{{ lognorms: las-norms.cpp, line by line */
 __device__ __forceinline__ uint8_t compute_y(double G, double offset, double modscale)
@@ -145,14 +146,15 @@ __device__ void fill_rat_row(uint8_t * S, int i0, int i1, unsigned int j,
 }
 
 __global__ void lsg_norms(uint8_t * S, lsg_norm N, const double * G_end,
-        const double * G_eq, int logI, uint32_t J)
+        const double * G_eq, int logI, uint32_t j_lo, uint32_t nrows)
 {
-    /* one warp per row */
-    uint32_t const j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    if (j >= J) return;
+    /* one warp per row; S starts at row j_lo */
+    uint32_t const drow = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (drow >= nrows) return;
+    uint32_t const j = j_lo + drow;
     int const I = 1 << logI;
     int const i0 = -I / 2, i1 = I / 2;
-    uint8_t * row = S + ((size_t) j << logI);
+    uint8_t * row = S + ((size_t) drow << logI);
     if (j == 0) {
         dmemset(row, 255, I);
         __syncwarp();
@@ -251,32 +253,48 @@ __device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & s
     return true;
 }
 
+/* The walk of each p-lattice over the slab [lo, hi) of the region: the
+ * state comes from the previous slab (st_in), or from setup_walk for the
+ * first one (st_in == NULL), and goes to st_out. lo is even. */
+__device__ __forceinline__ lfg_state load_state(lsg_lat const & E,
+        lfg_qinfo const & Q, const lfg_state * st_in, uint32_t t)
+{
+    lfg_state st;
+    if (st_in) return st_in[t];
+    if (!setup_walk(E, Q, st)) st.x = UINT64_MAX;
+    return st;
+}
+
 __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
+        const lfg_state * st_in, lfg_state * st_out, uint64_t lo, uint64_t hi,
         uint32_t * SS)
 {
     uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     lsg_lat const E = lats[t];
-    lfg_state st;
-    if (!setup_walk(E, Q, st)) return;
+    lfg_state st = load_state(E, Q, st_in, t);
     uint32_t const maskI = (1u << Q.logI) - 1;
     uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
-    uint64_t const end = (uint64_t) Q.J << Q.logI;
     uint32_t const add = E.logp;
-    for (; st.x < end; step(st, maskI))
-        if (st.x & even_mask)
-            atomicAdd(&SS[st.x >> 1], add << (16 * (st.x & 1)));
+    for (; st.x < hi; step(st, maskI))
+        if (st.x & even_mask) {
+            uint64_t const y = st.x - lo;
+            atomicAdd(&SS[y >> 1], add << (16 * (y & 1)));
+        }
+    st_out[t] = st;
 }
 /* }}} */
 
 /* {{{ small primes, and the final values */
 __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
-        uint32_t nwarp_entries, int logI,
+        uint32_t nwarp_entries, int logI, uint64_t lo,
         const uint32_t * SSl, const uint8_t * norms, uint8_t * S)
 {
     extern __shared__ uint32_t sh[];     /* 2^TILE_LOG 16-bit sums */
     uint32_t const npos = 1u << TILE_LOG;
-    uint64_t const base = (uint64_t) blockIdx.x << TILE_LOG;
+    /* positions relative to the slab; base is the absolute one */
+    uint64_t const rel = (uint64_t) blockIdx.x << TILE_LOG;
+    uint64_t const base = lo + rel;
     for (uint32_t k = threadIdx.x; k < npos / 2; k += blockDim.x) sh[k] = 0;
     __syncthreads();
 
@@ -337,7 +355,7 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
     }
     __syncthreads();
     for (uint32_t k = threadIdx.x; k < npos; k += blockDim.x) {
-        uint64_t const x = base + k;
+        uint64_t const x = rel + k;
         uint32_t const sl = (SSl[x >> 1] >> (16 * (x & 1))) & 0xffff;
         uint32_t const ss = (sh[k >> 1] >> (16 * (k & 1))) & 0xffff;
         uint8_t const sum = (uint8_t) (sl + ss);
@@ -372,14 +390,16 @@ __device__ __forceinline__ bool coprime_ij(uint64_t x, int logI)
  * memory. */
 #define SUMMARY_WORDS 4096
 __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
-        uint64_t area, int logI, uint8_t b0, uint8_t b1,
+        uint64_t lo, uint64_t npos, int logI, uint8_t b0, uint8_t b1,
         lsg_survivor * surv, uint32_t * nsurv, uint32_t cap, uint32_t * bitmap,
         uint32_t * summary, int glog)
 {
-    uint64_t const x = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (x >= area) return;
-    uint8_t const s0 = S0[x], s1 = S1[x];
+    /* y relative to the slab, x absolute; the bitmaps are per slab */
+    uint64_t const y = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (y >= npos) return;
+    uint8_t const s0 = S0[y], s1 = S1[y];
     if (s0 > b0 || s1 > b1) return;
+    uint64_t const x = lo + y;
     if (!coprime_ij(x, logI)) return;
     uint32_t const k = atomicAdd(nsurv, 1u);
     if (k < cap) {
@@ -387,12 +407,13 @@ __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
         v.x = (uint32_t) x; v.S[0] = s0; v.S[1] = s1; v.pad = 0;
         surv[k] = v;
     }
-    atomicOr(&bitmap[x >> 5], 1u << (x & 31));
-    uint64_t const g = x >> glog;
+    atomicOr(&bitmap[y >> 5], 1u << (y & 31));
+    uint64_t const g = y >> glog;
     atomicOr(&summary[g >> 5], 1u << (g & 31));
 }
 
 __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
+        const lfg_state * st_in, uint64_t lo, uint64_t hi,
         const uint32_t * bitmap, const uint32_t * summary, int glog,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap)
@@ -403,14 +424,13 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     lsg_lat const E = lats[t];
-    lfg_state st;
-    if (!setup_walk(E, Q, st)) return;
+    lfg_state st = load_state(E, Q, st_in, t);
     uint32_t const maskI = (1u << Q.logI) - 1;
-    uint64_t const end = (uint64_t) Q.J << Q.logI;
-    for (; st.x < end; step(st, maskI)) {
-        uint64_t const g = st.x >> glog;
+    for (; st.x < hi; step(st, maskI)) {
+        uint64_t const y = st.x - lo;
+        uint64_t const g = y >> glog;
         if (!((sum_sh[g >> 5] >> (g & 31)) & 1)) continue;
-        if (!((__ldg(bitmap + (st.x >> 5)) >> (st.x & 31)) & 1)) continue;
+        if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1)) continue;
         uint32_t const k = atomicAdd(nhits, 1u);
         if (k < cap) {
             lsg_hit_large h;
@@ -462,6 +482,8 @@ struct lsg_ctx {
     lsg_small * d_small[2] = { nullptr, nullptr }; size_t cap_small[2] = { 0, 0 };
     uint32_t * d_bitmap = nullptr; size_t cap_bitmap = 0;
     uint32_t * d_summary = nullptr;
+    lfg_state * d_st[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+    size_t cap_st[2][2] = { { 0, 0 }, { 0, 0 } };
     uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
     uint32_t * h_counts = nullptr;
     lsg_survivor * d_surv = nullptr; size_t cap_surv = 0;
@@ -480,6 +502,20 @@ template<typename T> static void grow(T *& p, size_t & cap, size_t n)
     cudaFree(p);
     cap = n + n / 8 + 16;
     CK(cudaMalloc(&p, cap * sizeof(T)));
+}
+/* grows, keeping the first `keep` elements */
+template<typename T> static void grow_keep(T *& p, size_t & cap, size_t n,
+        size_t keep, cudaStream_t stream)
+{
+    if (n <= cap) return;
+    T * q;
+    size_t const ncap = n + n / 4 + 16;
+    CK(cudaMalloc(&q, ncap * sizeof(T)));
+    if (keep) CK(cudaMemcpyAsync(q, p, keep * sizeof(T), cudaMemcpyDeviceToDevice, stream));
+    CK(cudaStreamSynchronize(stream));
+    cudaFree(p);
+    p = q;
+    cap = ncap;
 }
 template<typename T> static void grow_host(T *& p, size_t & cap, size_t n)
 {
@@ -538,7 +574,7 @@ void lsg_ctx_free(struct lsg_ctx * c)
     cudaSetDevice(c->device);
     for (int k = 0; k < 2; k++) {
         cudaFree(c->d_norms[k]); cudaFree(c->d_SS[k]); cudaFree(c->d_S[k]);
-        cudaFree(c->d_Gs[k]);
+        cudaFree(c->d_Gs[k]); cudaFree(c->d_st[k][0]); cudaFree(c->d_st[k][1]);
     }
     for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
@@ -559,129 +595,167 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     CK(cudaEventCreate(&e1));
     CK(cudaEventRecord(e0, c->stream));
 
-    size_t const area = (size_t) Qi->J << Qi->logI;
+    int const logI = Qi->logI;
+    size_t const area = (size_t) Qi->J << logI;
+    /* slabs of whole rows (logI <= 16 < SLAB_LOG), whole tiles */
+    size_t const slab = std::min(area, (size_t) 1 << SLAB_LOG);
 
     lfg_qinfo Q {};
     Q.a0 = Qi->a0; Q.b0 = Qi->b0; Q.a1 = Qi->a1; Q.b1 = Qi->b1;
     for (int k = 0; k < Qi->nqfac; k++) Q.qfac[k] = Qi->qfac[k];
     Q.nqfac = Qi->nqfac;
-    Q.logI = Qi->logI;
+    Q.logI = logI;
     Q.J = Qi->J;
 
-    /* both sides, one after the other in the stream, no wait in between:
-     * each side has its own buffers */
+    /* per side: inputs of this q, buffers, walk states (table, then the
+     * extra lattices) */
+    uint32_t nwe[2] = { 0, 0 };
+    size_t ntab[2] = { 0, 0 }, nlat[2] = { 0, 0 };
     for (int side = 0; side < nsides; side++) {
         lsg_side const & sd = sides[side];
-        grow(c->d_norms[side], c->cap_norms[side], area);
-        grow(c->d_SS[side], c->cap_SS[side], area / 2);
-        grow(c->d_S[side], c->cap_S[side], area);
-        uint8_t * const norms = c->d_norms[side];
-        uint32_t * const SS = c->d_SS[side];
-        /* lognorms */
+        grow(c->d_norms[side], c->cap_norms[side], slab);
+        grow(c->d_SS[side], c->cap_SS[side], slab / 2);
+        grow(c->d_S[side], c->cap_S[side], slab);
         size_t const ng = sd.norm.degree > 1 ? 3 * sd.norm.nseg + 1 : 1;
         grow(c->d_Gs[side], c->cap_Gs[side], ng);
-        double * const G = c->d_Gs[side];
         if (sd.norm.degree > 1) {
-            CK(cudaMemcpyAsync(G, sd.G_endpoints, (sd.norm.nseg + 1) * sizeof(double),
+            CK(cudaMemcpyAsync(c->d_Gs[side], sd.G_endpoints, (sd.norm.nseg + 1) * sizeof(double),
                         cudaMemcpyHostToDevice, c->stream));
-            CK(cudaMemcpyAsync(G + sd.norm.nseg + 1, sd.G_equations,
+            CK(cudaMemcpyAsync(c->d_Gs[side] + sd.norm.nseg + 1, sd.G_equations,
                         2 * sd.norm.nseg * sizeof(double), cudaMemcpyHostToDevice, c->stream));
         }
-        lsg_norms<<<(Qi->J + 3) / 4, 128, 0, c->stream>>>(norms, sd.norm,
-                G, G + sd.norm.nseg + 1, Qi->logI, Qi->J);
-        CK(cudaGetLastError());
-        /* large primes: the table, then the ones of this q */
-        CK(cudaMemsetAsync(SS, 0, area / 2 * sizeof(uint32_t), c->stream));
-        if (sd.table && sd.table->n)
-            lsg_large<<<(unsigned) ((sd.table->n + 127) / 128), 128, 0, c->stream>>>(
-                    sd.table->d, (uint32_t) sd.table->n, Q, SS);
+        ntab[side] = sd.table ? sd.table->n : 0;
+        nlat[side] = sd.nlats;
         grow(c->d_lats[side], c->cap_lats[side], sd.nlats + 1);
-        if (sd.nlats) {
+        if (sd.nlats)
             CK(cudaMemcpyAsync(c->d_lats[side], sd.lats, sd.nlats * sizeof(lsg_lat),
                         cudaMemcpyHostToDevice, c->stream));
-            lsg_large<<<(unsigned) ((sd.nlats + 127) / 128), 128, 0, c->stream>>>(
-                    c->d_lats[side], (uint32_t) sd.nlats, Q, SS);
-        }
-        CK(cudaGetLastError());
-        /* small primes and the final values */
         grow(c->d_small[side], c->cap_small[side], sd.nsmall + 1);
         if (sd.nsmall)
             CK(cudaMemcpyAsync(c->d_small[side], sd.small, sd.nsmall * sizeof(lsg_small),
                         cudaMemcpyHostToDevice, c->stream));
-        unsigned const ntiles = (unsigned) (area >> TILE_LOG);
-        /* entries with fewer than 64 hits per tile row go to lanes */
-        uint32_t const rowlen = Qi->logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << Qi->logI);
-        uint32_t nwe = 0;
-        while (nwe < sd.nsmall && sd.small[nwe].q * 64 <= rowlen) nwe++;
-        lsg_small_tiles<<<ntiles, 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
-                c->d_small[side], (uint32_t) sd.nsmall, nwe, Qi->logI, SS, norms,
-                c->d_S[side]);
-        CK(cudaGetLastError());
-        if (S && S[side])
-            CK(cudaMemcpyAsync(S[side], getenv("CADO_LAS_GPU_SIEVE_NORMS") ?
-                        norms : c->d_S[side], area, cudaMemcpyDeviceToHost,
-                        c->stream));
+        uint32_t const rowlen = logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << logI);
+        while (nwe[side] < sd.nsmall && sd.small[nwe[side]].q * 64 <= rowlen) nwe[side]++;
+        for (int k = 0; k < 2; k++)
+            grow(c->d_st[side][k], c->cap_st[side][k], ntab[side] + nlat[side] + 1);
+    }
+
+    bool const want_out = out && nsides == 2;
+    size_t const nwords = (slab + 31) / 32;
+    int glog = 6;
+    while ((slab >> glog) > (size_t) SUMMARY_WORDS * 32) glog++;
+    uint32_t const nsummary = (uint32_t) (((slab >> glog) + 31) / 32);
+    if (want_out) {
+        grow(c->d_bitmap, c->cap_bitmap, nwords);
+        CK(cudaMemsetAsync(c->d_counts, 0, 4 * sizeof(uint32_t), c->stream));
+        grow(c->d_surv, c->cap_surv, 65536);
+        grow(c->d_hl, c->cap_hl, 1 << 20);
+        grow(c->d_hs, c->cap_hs, 1 << 20);
+    }
+    uint32_t done[3] = { 0, 0, 0 };   /* survivors, large hits, small hits so far */
+
+    for (size_t lo = 0; lo < area; lo += slab) {
+        size_t const hi = std::min(area, lo + slab);
+        size_t const npos = hi - lo;
+        uint32_t const j_lo = (uint32_t) (lo >> logI);
+        uint32_t const nrows = (uint32_t) (npos >> logI);
+        bool const first = lo == 0;
+        for (int side = 0; side < nsides; side++) {
+            lsg_side const & sd = sides[side];
+            uint8_t * const norms = c->d_norms[side];
+            uint32_t * const SS = c->d_SS[side];
+            double * const G = c->d_Gs[side];
+            lsg_norms<<<(nrows + 3) / 4, 128, 0, c->stream>>>(norms, sd.norm,
+                    G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+            CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
+            lfg_state * const sin = first ? nullptr : c->d_st[side][0];
+            lfg_state * const sout = c->d_st[side][1];
+            if (ntab[side])
+                lsg_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
+                        sd.table->d, (uint32_t) ntab[side], Q, sin, sout, lo, hi, SS);
+            if (nlat[side])
+                lsg_large<<<(unsigned) ((nlat[side] + 127) / 128), 128, 0, c->stream>>>(
+                        c->d_lats[side], (uint32_t) nlat[side], Q,
+                        sin ? sin + ntab[side] : nullptr, sout + ntab[side], lo, hi, SS);
+            lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
+                    c->d_small[side], (uint32_t) sd.nsmall, nwe[side], logI, lo, SS, norms,
+                    c->d_S[side]);
+            CK(cudaGetLastError());
+            if (S && S[side])
+                CK(cudaMemcpyAsync(S[side] + lo, getenv("CADO_LAS_GPU_SIEVE_NORMS") ?
+                            norms : c->d_S[side], npos, cudaMemcpyDeviceToHost,
+                            c->stream));
+        }
+
+        if (want_out) {
+            /* survivors of the slab, and their resieving; redone with
+             * more room if a list overflows */
+            for (;;) {
+                CK(cudaMemsetAsync(c->d_bitmap, 0, nwords * sizeof(uint32_t), c->stream));
+                CK(cudaMemsetAsync(c->d_summary, 0, SUMMARY_WORDS * sizeof(uint32_t), c->stream));
+                CK(cudaMemcpyAsync(c->d_counts, done, 3 * sizeof(uint32_t),
+                            cudaMemcpyHostToDevice, c->stream));
+                lsg_survivors<<<(unsigned) ((npos + 255) / 256), 256, 0, c->stream>>>(
+                        c->d_S[0], c->d_S[1], lo, npos, logI, bound[0], bound[1],
+                        c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
+                        c->d_summary, glog);
+                CK(cudaMemcpyAsync(c->h_counts, c->d_counts, sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, c->stream));
+                CK(cudaStreamSynchronize(c->stream));
+                uint32_t const ns = c->h_counts[0];
+                if (ns > c->cap_surv) {
+                    size_t cap = ns;
+                    grow_keep(c->d_surv, c->cap_surv, cap, done[0], c->stream);
+                    continue;
+                }
+                for (int side = 0; side < 2; side++) {
+                    lsg_side const & sd = sides[side];
+                    lfg_state * const sin = first ? nullptr : c->d_st[side][0];
+                    if (ntab[side])
+                        lsg_resieve_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
+                                sd.table->d, (uint32_t) ntab[side], Q, sin, lo, hi,
+                                c->d_bitmap, c->d_summary, glog, nsummary, side,
+                                c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
+                    if (nlat[side])
+                        lsg_resieve_large<<<(unsigned) ((nlat[side] + 127) / 128), 128, 0, c->stream>>>(
+                                c->d_lats[side], (uint32_t) nlat[side], Q,
+                                sin ? sin + ntab[side] : nullptr, lo, hi,
+                                c->d_bitmap, c->d_summary, glog, nsummary, side,
+                                c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
+                    if (ns > done[0] && sd.nsmall)
+                        lsg_resieve_small<<<(ns - done[0] + 127) / 128, 128, 0, c->stream>>>(
+                                c->d_surv + done[0], ns - done[0], c->d_small[side],
+                                (uint32_t) sd.nsmall, logI, side, c->d_hs, c->d_counts + 2,
+                                (uint32_t) c->cap_hs);
+                }
+                CK(cudaGetLastError());
+                CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
+                            cudaMemcpyDeviceToHost, c->stream));
+                CK(cudaStreamSynchronize(c->stream));
+                bool redo = false;
+                if (c->h_counts[1] > c->cap_hl) {
+                    size_t cap = c->h_counts[1];
+                    grow_keep(c->d_hl, c->cap_hl, cap, done[1], c->stream);
+                    redo = true;
+                }
+                if (c->h_counts[2] > c->cap_hs) {
+                    size_t cap = c->h_counts[2];
+                    grow_keep(c->d_hs, c->cap_hs, cap, done[2], c->stream);
+                    redo = true;
+                }
+                if (redo) continue;
+                for (int k = 0; k < 3; k++) done[k] = c->h_counts[k];
+                break;
+            }
+        }
+        /* the end states of this slab start the next one */
+        for (int side = 0; side < nsides; side++)
+            std::swap(c->d_st[side][0], c->d_st[side][1]);
     }
     CK(cudaStreamSynchronize(c->stream));
 
-    if (out && nsides == 2) {
-        /* survivors, then resieving, retried with more room if needed */
-        size_t const nwords = (area + 31) / 32;
-        grow(c->d_bitmap, c->cap_bitmap, nwords);
-        CK(cudaMemsetAsync(c->d_bitmap, 0, nwords * sizeof(uint32_t), c->stream));
-        /* granules: the smallest power of 2 such that the summary fits */
-        int glog = 6;
-        while ((area >> glog) > (size_t) SUMMARY_WORDS * 32) glog++;
-        uint32_t const nsummary = (uint32_t) (((area >> glog) + 31) / 32);
-        CK(cudaMemsetAsync(c->d_summary, 0, SUMMARY_WORDS * sizeof(uint32_t), c->stream));
-        size_t cap = std::max<size_t>(c->cap_surv, 65536);
-        for (;;) {
-            grow(c->d_surv, c->cap_surv, cap);
-            CK(cudaMemsetAsync(c->d_counts, 0, 4 * sizeof(uint32_t), c->stream));
-            lsg_survivors<<<(unsigned) ((area + 255) / 256), 256, 0, c->stream>>>(
-                    c->d_S[0], c->d_S[1], area, Qi->logI, bound[0], bound[1],
-                    c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
-                    c->d_summary, glog);
-            CK(cudaGetLastError());
-            CK(cudaMemcpyAsync(c->h_counts, c->d_counts, sizeof(uint32_t),
-                        cudaMemcpyDeviceToHost, c->stream));
-            CK(cudaStreamSynchronize(c->stream));
-            if (c->h_counts[0] <= c->cap_surv) break;
-            cap = c->h_counts[0];
-        }
-        uint32_t const nsurv = c->h_counts[0];
-        size_t capl = std::max<size_t>(c->cap_hl, 16 * (size_t) nsurv + 1024);
-        size_t caps = std::max<size_t>(c->cap_hs, 16 * (size_t) nsurv + 1024);
-        for (;;) {
-            grow(c->d_hl, c->cap_hl, capl);
-            grow(c->d_hs, c->cap_hs, caps);
-            CK(cudaMemsetAsync(c->d_counts + 1, 0, 2 * sizeof(uint32_t), c->stream));
-            for (int side = 0; side < 2; side++) {
-                lsg_side const & sd = sides[side];
-                if (sd.table && sd.table->n)
-                    lsg_resieve_large<<<(unsigned) ((sd.table->n + 127) / 128), 128, 0, c->stream>>>(
-                            sd.table->d, (uint32_t) sd.table->n, Q, c->d_bitmap,
-                            c->d_summary, glog, nsummary, side,
-                            c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
-                if (sd.nlats)
-                    lsg_resieve_large<<<(unsigned) ((sd.nlats + 127) / 128), 128, 0, c->stream>>>(
-                            c->d_lats[side], (uint32_t) sd.nlats, Q, c->d_bitmap,
-                            c->d_summary, glog, nsummary, side,
-                            c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
-                if (nsurv && sd.nsmall)
-                    lsg_resieve_small<<<(nsurv + 127) / 128, 128, 0, c->stream>>>(
-                            c->d_surv, nsurv, c->d_small[side], (uint32_t) sd.nsmall,
-                            Qi->logI, side, c->d_hs, c->d_counts + 2, (uint32_t) c->cap_hs);
-            }
-            CK(cudaGetLastError());
-            CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
-                        cudaMemcpyDeviceToHost, c->stream));
-            CK(cudaStreamSynchronize(c->stream));
-            if (c->h_counts[1] <= c->cap_hl && c->h_counts[2] <= c->cap_hs) break;
-            capl = std::max<size_t>(capl, c->h_counts[1]);
-            caps = std::max<size_t>(caps, c->h_counts[2]);
-        }
-        uint32_t const nl = c->h_counts[1], ns = c->h_counts[2];
+    if (want_out) {
+        uint32_t const nsurv = done[0], nl = done[1], ns = done[2];
         grow_host(c->h_surv, c->cap_h_surv, nsurv + 1);
         grow_host(c->h_hl, c->cap_h_hl, nl + 1);
         grow_host(c->h_hs, c->cap_h_hs, ns + 1);
@@ -696,6 +770,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         out->large = c->h_hl; out->nlarge = nl;
         out->small = c->h_hs; out->nsmall = ns;
     }
+
     CK(cudaEventRecord(e1, c->stream));
     CK(cudaStreamSynchronize(c->stream));
     float ms = 0;
