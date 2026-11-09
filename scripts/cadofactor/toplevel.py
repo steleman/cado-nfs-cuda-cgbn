@@ -1056,7 +1056,11 @@ class Cado_NFS_toplevel(object):
             tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
             per_gpu = max(4, tt // ngpu)
             p = "tasks.sieve.las.threads"
-            pa.set_simple(p, "Machine,%d,4" % max(1, per_gpu // 4))
+            # twice as many 4-thread subjobs as the threads would give:
+            # each subjob waits on the GPU or works on the CPU in turn, and
+            # more of them keep both busier (c120, 32 threads: Machine,16,4
+            # 8% faster than Machine,8,4; 24 or 32 subjobs no better)
+            pa.set_simple(p, "Machine,%d,4" % max(1, per_gpu // 2))
             os.environ["CADO_SIEVE_WU_LIMIT"] = str(ngpu)
             self.las_gpu_layout = True
             # each las pays about 0.3 s to start (CUDA context, factor

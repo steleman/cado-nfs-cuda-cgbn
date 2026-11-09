@@ -337,40 +337,43 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
     /* by region; a region is 2^LOG_BUCKET_REGION consecutive positions */
     int const logB = LOG_BUCKET_REGION;
     uint32_t const mask = (1u << logB) - 1;
-    std::map<unsigned int, size_t> idx;
+    /* the region of each region number (a flat table: a std::map lookup
+     * per hit was a tenth of las's CPU time) */
+    size_t const nreg = (((size_t) ws.J << ws.conf.logI) >> logB) + 1;
+    std::vector<int32_t> idx(nreg, -1);
     regions.clear();
     std::vector<lsg_survivor> sv(out.surv, out.surv + out.nsurv);
     std::sort(sv.begin(), sv.end(), [](lsg_survivor const & a, lsg_survivor const & b) {
             return a.x < b.x; });
     for (auto const & v : sv) {
         unsigned int const N = v.x >> logB;
-        auto it = idx.find(N);
-        if (it == idx.end()) {
-            it = idx.emplace(N, regions.size()).first;
+        ASSERT_ALWAYS(N < nreg);
+        if (idx[N] < 0) {
+            idx[N] = (int32_t) regions.size();
             regions.emplace_back();
             regions.back().N = N;
         }
-        gpu_sieve_region & R = regions[it->second];
+        gpu_sieve_region & R = regions[idx[N]];
         R.x.push_back(v.x & mask);
         R.S[0].push_back(v.S[0]);
         R.S[1].push_back(v.S[1]);
     }
     for (size_t k = 0; k < out.nlarge; k++) {
         lsg_hit_large const & h = out.large[k];
-        auto it = idx.find(h.x >> logB);
-        if (it == idx.end()) continue;
+        size_t const N = h.x >> logB;
+        if (N >= nreg || idx[N] < 0) continue;
         bucket_update_t<1, longhint_t> u(h.x & mask, 0, h.hint,
                 in.T[h.side]->slice_index[h.slice]);
-        regions[it->second].purged[h.side].push_back(u);
+        regions[idx[N]].purged[h.side].push_back(u);
     }
     for (size_t k = 0; k < out.nsmall; k++) {
         lsg_hit_small const & h = out.small[k];
-        auto it = idx.find(h.x >> logB);
-        if (it == idx.end()) continue;
+        size_t const N = h.x >> logB;
+        if (N >= nreg || idx[N] < 0) continue;
         bucket_update_t<1, primehint_t> u;
         u.p = h.p;
         u.x = h.x & mask;
-        regions[it->second].primes[h.side].push_back(u);
+        regions[idx[N]].primes[h.side].push_back(u);
     }
     std::lock_guard<std::mutex> const dummy(stats_lock);
     stats_wall += wct_seconds() - t0;

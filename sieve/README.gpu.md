@@ -53,14 +53,17 @@ batched (`CADO_LAS_GPU_BATCH`, 65536, or after `CADO_LAS_GPU_WAIT`, 1 s).
 ## Process layout
 
 las is fastest as one process per GPU with several subjobs:
-`-t Machine,8,4` is 8 subjobs of 4 threads, each with its own special-q.
+`-t Machine,16,4` is 16 subjobs of 4 threads, each with its own special-q
+(each subjob alternates between waiting on the GPU and working on the
+CPU, so more subjobs than cores helps: 8% faster than `Machine,8,4` on
+the c120; 24 or 32 subjobs no better).
 Subjobs of one process share the GPU; separate processes take turns on
 it (16 x `las -t 2` on the c120: 4.9 s, one `-t Machine,8,4`: 2.5 s).
 NVIDIA MPS should let separate processes share it too (not tested here).
 
 `cado-nfs.py` does this by itself when `linalg/bwc/cuda_devices` finds a
 GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,4`
-with J x 4 = the threads per GPU, and the server hands out at most one
+with J x 4 = twice the threads per GPU, and the server hands out at most one
 sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
 `scripts/cadofactor/wudb.py`); polynomial selection and the other tasks
 keep their clients. With several GPUs, each las takes a GPU that no other
@@ -122,3 +125,23 @@ is the limit, at about 7 CPU threads busy. Larger areas: I = 14, 1.77 s
 
 Three large primes (mfb 81/84, lambda 3), one thread: 222 s -> 19 s with
 the GPU cofactorization alone (the cofactorization was 92% of it).
+
+### Tried for the large primes, and dropped (Nov 2026)
+
+- Bucket records: lsg_large writing every point (position, lattice) to a
+  per-block region, and resieving by a scan of the records instead of a
+  second walk. Writing the records made lsg_large 150 -> 277 us and the
+  scan took 362 us against 256 for the walk: these kernels are latency
+  bound with little work per launch (Nsight Compute: 6% of the issue
+  slots used), not bound by the number of points.
+- One launch for both sides and both lattice sets (4 times wider):
+  resieve kernel time halved, las 3% slower.
+- Reusing lsg_large's start states in the resieve (no second
+  setup_walk): no change.
+
+What limits las now: each subjob's stream is busy 29% of the time; the
+rest is CPU work between special-q (cofactoring the ~5000 GPU survivors,
+97% of which fail check_leftover_norm, lognorm_smart setup, bucket
+sorting) done by threads that are each about 35% busy. More subjobs
+help (above); the next step would be overlapping a subjob's CPU work on
+one special-q with the GPU's work on the next.
