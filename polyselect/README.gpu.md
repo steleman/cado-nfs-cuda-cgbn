@@ -181,3 +181,29 @@ rightly: one process alone gains (the c120 work unit at `-t 1`: 21.1 s ->
 against 39.7 s without. For comparison, evaluations of `L2_skew_lognorm`:
 32 CPU threads 20.2 M/s, this GPU 15.5 M/s at best. On GPUs with fast
 FP64 the same code should be about 30x faster per SM (not measured here).
+
+## CPU and GPU together in the size optimization: measured, dropped (Nov 2026)
+
+Size optimization is 84% of the time of a polyselect workunit (c120: 19.8
+of 23.7 CPU-seconds), the GPU collision search the rest. On GPUs with
+slow double precision (RTX PRO 4500, also RTX PRO 6000) the CPU does it
+by default. The c120's first 16 workunits, run as cado-nfs.py runs them
+(16 processes of 2 threads at once, 32 hardware threads):
+
+| Size optimization | Wall | CPU |
+| --- | ---: | ---: |
+| CPU (default here) | 25.8 s | 473 s |
+| GPU (CADO_POLYSELECT_GPU_SOPT=1) | 42.3 s | 668 s |
+| one thread per process sending batches to the GPU, the other on the CPU | 91.2 s | |
+
+Same polynomials in all three. The GPU does the descents only; the
+batches' preparation and the descents it hands back stay on the CPU,
+which is why it uses more CPU, not less. Making the waits sleep instead of
+spin changed nothing (668.8 vs 667.2 CPU-seconds). The mixed version was
+slow because a process's threads do the collision search as a team: the
+thread waiting for its GPU batch (the GPU shared by 16 processes) holds
+up the other at the team's barriers. A separate helper thread outside
+the team could add the GPU's share (estimate: about 30% off this phase),
+but needs its own job-slot recycling and end-of-work handling; not done.
+On the B200 (fast FP64) the GPU path is the default and should be
+measured there.
