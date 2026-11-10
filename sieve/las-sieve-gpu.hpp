@@ -29,8 +29,13 @@ bool las_sieve_gpu_enabled(nfs_work const & ws, qlattice_basis const & Q);
 
 /* After small_sieve_init on both sides: sieves on the GPU and gives the
  * regions that have survivors. */
+/* With wc (and its accept_estimate not empty), the survivors that
+ * filter_survivors_by_region would drop are dropped on the GPU, before
+ * resieving and copying. */
+class nfs_work_cofac;
 bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
-        std::vector<gpu_sieve_region> & regions);
+        std::vector<gpu_sieve_region> & regions,
+        nfs_work_cofac const * wc = nullptr);
 
 /* Check mode (CADO_LAS_GPU_SIEVE_CHECK=1): las sieves on the CPU, and
  * process_bucket_region compares its sieve arrays with the GPU's. */

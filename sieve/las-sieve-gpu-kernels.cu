@@ -21,11 +21,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <cub/cub.cuh>
 #include <vector>
 
 #include <cuda_runtime.h>
 
 #include "las-sieve-gpu-kernels.h"
+#include "las-sieve-gpu-cofilter.h"
 #include "las-gpu-lattice.cuh"
 
 #define CK(x) do {                                                      \
@@ -423,13 +425,17 @@ __device__ __forceinline__ bool coprime_ij(uint64_t x, int logI)
 __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
         uint64_t lo, uint64_t npos, int logI, uint8_t b0, uint8_t b1,
         lsg_survivor * surv, uint32_t * nsurv, uint32_t cap, uint32_t * bitmap,
-        uint32_t * summary, int glog)
+        uint32_t * summary, int glog, const uint32_t * accept)
 {
     /* y relative to the slab, x absolute; the bitmaps are per slab */
     uint64_t const y = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (y >= npos) return;
     uint8_t const s0 = S0[y], s1 = S1[y];
     if (s0 > b0 || s1 > b1) return;
+    if (accept) {
+        uint32_t const k = (uint32_t) s0 * 256 + s1;
+        if (!((__ldg(accept + (k >> 5)) >> (k & 31)) & 1)) return;
+    }
     uint64_t const x = lo + y;
     if (!coprime_ij(x, logI)) return;
     uint32_t const k = atomicAdd(nsurv, 1u);
@@ -469,9 +475,25 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         if (k < cap) {
             lsg_hit_large h;
             h.x = (uint32_t) st.x; h.slice = E.L.slice; h.hint = E.L.hint; h.side = side;
+            h.p = E.L.p;
             hits[k] = h;
         }
     }
+    }
+}
+
+/* the primes of the hits, keyed by position and side, for the cofactor
+ * filter: (x << 33) | (side << 32) | p */
+__global__ void lsg_hit_keys(const lsg_hit_large * hl, uint32_t nl,
+        const lsg_hit_small * hs, uint32_t ns, uint64_t * keys)
+{
+    uint32_t const k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < nl) {
+        lsg_hit_large const h = hl[k];
+        keys[k] = ((uint64_t) h.x << 33) | ((uint64_t) h.side << 32) | h.p;
+    } else if (k < nl + ns) {
+        lsg_hit_small const h = hs[k - nl];
+        keys[k] = ((uint64_t) h.x << 33) | ((uint64_t) h.side << 32) | h.p;
     }
 }
 
@@ -531,6 +553,15 @@ struct lsg_ctx {
     lsg_small * d_small[2] = { nullptr, nullptr }; size_t cap_small[2] = { 0, 0 };
     uint32_t * d_bitmap = nullptr; size_t cap_bitmap = 0;
     uint32_t * d_summary = nullptr;
+    uint32_t * d_accept = nullptr;      /* 65536 bits, see lsg_sieve */
+    /* the cofactor filter: hit keys (sorted into keys2), CUB's scratch,
+     * the trial division primes */
+    uint64_t * d_keys = nullptr, * d_keys2 = nullptr; size_t cap_keys = 0;
+    void * d_cub = nullptr; size_t cap_cub = 0;
+    uint32_t * d_td[2] = { nullptr, nullptr }; size_t cap_td[2] = { 0, 0 };
+    uint64_t td_version = 0;
+    
+    uint64_t accept_version = 0;
     lfg_state * d_st[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
     size_t cap_st[2][2] = { { 0, 0 }, { 0, 0 } };
     uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
@@ -641,6 +672,9 @@ void lsg_ctx_free(struct lsg_ctx * c)
     }
     for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
+    cudaFree(c->d_accept);
+    cudaFree(c->d_keys); cudaFree(c->d_keys2); cudaFree(c->d_cub);
+    cudaFree(c->d_td[0]); cudaFree(c->d_td[1]);
     cudaFree(c->d_surv); cudaFree(c->d_hl); cudaFree(c->d_hs);
     cudaFreeHost(c->h_counts); cudaFreeHost(c->h_surv); cudaFreeHost(c->h_hl);
     cudaFreeHost(c->h_hs);
@@ -651,9 +685,18 @@ void lsg_ctx_free(struct lsg_ctx * c)
 
 void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         const struct lsg_side * sides, int nsides, uint8_t ** S,
-        const uint8_t * bound, struct lsg_out * out)
+        const uint8_t * bound, struct lsg_out * out,
+        const uint32_t * accept, uint64_t accept_version,
+        const struct lsg_cofilter * cof)
 {
     CK(cudaSetDevice(c->device));
+    if (accept && accept_version != c->accept_version) {
+        if (!c->d_accept)
+            CK(cudaMalloc(&c->d_accept, 65536 / 8));
+        CK(cudaMemcpyAsync(c->d_accept, accept, 65536 / 8, cudaMemcpyHostToDevice,
+                    c->stream));
+        c->accept_version = accept_version;
+    }
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
@@ -762,7 +805,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 lsg_survivors<<<(unsigned) ((npos + 255) / 256), 256, 0, c->stream>>>(
                         c->d_S[0], c->d_S[1], lo, npos, logI, bound[0], bound[1],
                         c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
-                        c->d_summary, glog);
+                        c->d_summary, glog, accept ? c->d_accept : nullptr);
                 /* no wait for the survivor count here (it left the
                  * stream idle): the resieving kernels read it on the
                  * device, and every count is checked once, below */
@@ -817,6 +860,47 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         /* the end states of this slab start the next one */
         for (int side = 0; side < nsides; side++)
             std::swap(c->d_st[side][0], c->d_st[side][1]);
+    }
+    /* the cofactor filter: marks (pad = 1) the survivors that
+     * check_leftover_norm() rejects, so that the CPU skips them */
+    if (want_out && cof && cof->bits && done[0]) {
+        uint32_t const nkeys = done[1] + done[2];
+        if (nkeys + 1 > c->cap_keys) {
+            cudaFree(c->d_keys); cudaFree(c->d_keys2);
+            c->cap_keys = nkeys + nkeys / 4 + 1024;
+            CK(cudaMalloc(&c->d_keys, c->cap_keys * sizeof(uint64_t)));
+            CK(cudaMalloc(&c->d_keys2, c->cap_keys * sizeof(uint64_t)));
+        }
+        if (nkeys)
+            lsg_hit_keys<<<(nkeys + 255) / 256, 256, 0, c->stream>>>(
+                    c->d_hl, done[1], c->d_hs, done[2], c->d_keys);
+        size_t need = 0;
+        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, c->d_keys, c->d_keys2,
+                    (int) nkeys, 0, 64, c->stream));
+        if (need > c->cap_cub) {
+            cudaFree(c->d_cub);
+            c->cap_cub = need + need / 4;
+            CK(cudaMalloc(&c->d_cub, c->cap_cub));
+        }
+        size_t have = c->cap_cub;
+        if (nkeys)
+            CK(cub::DeviceRadixSort::SortKeys(c->d_cub, have, c->d_keys, c->d_keys2,
+                        (int) nkeys, 0, 64, c->stream));
+        lsg_cofilter P = *cof;
+        for (int side = 0; side < 2; side++) {
+            if (cof->td_version != c->td_version) {
+                grow(c->d_td[side], c->cap_td[side], cof->s[side].ntd + 1);
+                if (cof->s[side].ntd)
+                    CK(cudaMemcpyAsync(c->d_td[side], cof->s[side].td,
+                                cof->s[side].ntd * sizeof(uint32_t),
+                                cudaMemcpyHostToDevice, c->stream));
+            }
+            P.s[side].td = c->d_td[side];
+        }
+        c->td_version = cof->td_version;
+        lsg_cofilter_launch(c->stream, P, c->d_surv, done[0], c->d_keys2,
+                nkeys, logI);
+        CK(cudaGetLastError());
     }
     /* the copies below are ordered after the kernels on the stream */
     CK(cudaEventRecord(e1, c->stream));

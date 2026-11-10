@@ -211,3 +211,46 @@ and a step of the resieve walk. Alone, lsg_large handles ~39G hits/s.
   one subjob, GPU time per run: base 0.82 s; MID=15 1.03 s, 16 1.14 s,
   17 1.36 s, 18 1.79 s). The FK walk visits only the hits and is the
   cheaper way.
+
+### The survivors' cofactor checks on the GPU, with CGBN (Nov 2026)
+
+Designed for the production GPUs (RTX PRO 6000 at least, B200): with a
+GPU 2.3x or more faster than the RTX PRO 4500, las is CPU-bound, and the
+CPU's main work was GMP code on every GPU survivor, 97% of which it then
+rejected. That work is now done on the GPU (las-sieve-gpu-cofilter.cu):
+
+- for each survivor and side, the cofactor of cofactoring_sync(): the
+  norm |F(i,j)| (lognorm_base::norm, with the fij coefficients) in CGBN
+  (256 or 512 bits, chosen from the coefficient sizes), all its 2s, the
+  primes of its hits (resieved and bucket primes: the hit lists sorted by
+  (position, side, prime) with CUB), the trial division primes (in groups
+  whose product is below 2^32: one remainder per group) and, on the
+  special-q side of a composite q, its prime factors, each removed fully;
+- check_leftover_norm() on it: the mfb, lpb and B^k-gap tests (mpz_get_d
+  as truncation), and the base-2 strong probable prime test of
+  modredc*_sprp2 (with the one-word variant's shorter search when
+  n = +-1 mod 8); above 126 bits, where las uses mpz_probab_prime_p, the
+  survivor is left to the CPU, as is a zero norm.
+
+Survivors rejected on a side are dropped before they go back; the CPU
+redoes everything for the others. The estimate filter of strategy files
+(filter_survivors_by_region) is also applied on the GPU (one 8 KB bit
+table of (S0, S1)).
+
+Checks, filter on against off: the survivors entering cofactoring are
+the same number (I=12: 323,288; I=14: 387,801; I=15; composite
+special-q: 23,432; forced 512-bit kernel: 62,584), relations identical;
+175/175 las, sieve, F9, descent and cado-nfs.py tests.
+
+On the RTX PRO 4500 (GPU-bound) it costs GPU time: the kernel takes
+1.5 ms per special-q at I=14 alone. 30000-q c120 range, Machine,16,2:
+
+| | CPU off | GPU filter |
+| --- | ---: | ---: |
+| I=12 wall / CPU | 2.33 s / 28.2 s | 2.76 s / 18.0 s |
+| I=14 wall / CPU | 6.07 s / 30.2 s | 6.62 s / 18.6 s |
+
+Full c120: 385 s -> 429 s wall here, total CPU 3739 s -> 2797 s.
+CADO_LAS_GPU_COFILTER=0 turns it off (the previous behaviour, faster on
+a GPU-bound card), CADO_LAS_GPU_FILTER=0 the estimate filter,
+CADO_LAS_GPU_COFILTER_BITS=512 forces the wider kernel (testing).

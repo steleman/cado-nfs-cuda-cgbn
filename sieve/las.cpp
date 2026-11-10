@@ -868,7 +868,7 @@ static void do_one_special_q_sublat(nfs_work & ws, std::shared_ptr<nfs_work_cofa
         bool ok;
         {
             SIBLING_TIMER(timer_special_q, "GPU siever");
-            ok = las_sieve_gpu_sieve(ws, Q, *regions);
+            ok = las_sieve_gpu_sieve(ws, Q, *regions, wc_p.get());
         }
         if (ok) {
             CHILD_TIMER(timer_special_q, "process_bucket_region outer container");

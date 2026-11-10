@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -41,6 +42,7 @@
 #include "las-sieve-gpu.hpp"
 #include "las-smallsieve.hpp"
 #include "las-threads-work-data.hpp"
+#include "trialdiv.hpp"
 #include "macros.h"
 #include "timing.h"
 #include "verbose.hpp"
@@ -146,6 +148,7 @@ std::mutex stats_lock;
 double stats_wall = 0;
 unsigned long stats_calls = 0;
 size_t stats_survivors = 0;
+size_t stats_cof_rejected = 0;    /* by the GPU cofactor filter */
 
 } /* namespace */
 
@@ -323,8 +326,167 @@ bool las_sieve_gpu_enabled(nfs_work const & ws, qlattice_basis const & Q)
     return real_mode() && !check_mode() && applicable(ws, Q) && context();
 }
 
+/* filter_survivors_by_region as one table of the pair (S0, S1): bit
+ * s0 * 256 + s1 is A[est0[s0] * 256 + est1[s1]], with est as there.
+ * Rebuilt when what it depends on changes (the strategies, the bounds of
+ * the siever config that accept_estimate comes from, the scales and the
+ * offsets); per thread, as the GPU context is. */
+/* true if the variable is set to 0 */
+static bool getenv_flag_off(char const * name)
+{
+    char const * e = getenv(name);
+    return e && strcmp(e, "0") == 0;
+}
+
+struct accept_cache {
+    facul_strategies const * strategies = nullptr;
+    unsigned int mfb[2] = { 0, 0 };
+    unsigned long lim[2] = { 0, 0 };
+    double scale[2] = { 0, 0 };
+    int offset[2] = { 0, 0 };
+    uint64_t version = 0;
+    std::vector<uint32_t> bits;
+};
+
+static uint32_t const * accept_table(nfs_work const & ws, nfs_work_cofac const & wc,
+        uint64_t & version)
+{
+    static thread_local accept_cache C;
+    double scale[2];
+    int offset[2];
+    for (int side = 0; side < 2; side++) {
+        scale[side] = ws.sides[side].lognorms.scale;
+        offset[side] = LOGNORM_GUARD_BITS + ws.sides[side].ssd->constant_logp;
+    }
+    bool same = C.version && C.strategies == wc.strategies;
+    for (int side = 0; same && side < 2; side++)
+        same = C.mfb[side] == wc.sc.sides[side].mfb && C.lim[side] == wc.sc.sides[side].lim
+            && C.scale[side] == scale[side] && C.offset[side] == offset[side];
+    if (!same) {
+        std::array<std::array<uint8_t, 256>, 2> est;
+        for (int side = 0; side < 2; side++)
+            for (int v = 0; v < 256; v++) {
+                double const e = (v - offset[side]) / scale[side];
+                est[side][v] = e < 0 ? 0 : (e > 255 ? 255 : (uint8_t) e);
+            }
+        auto const & A = wc.accept_estimate;
+        C.bits.assign(65536 / 32, 0);
+        for (unsigned int s0 = 0; s0 < 256; s0++)
+            for (unsigned int s1 = 0; s1 < 256; s1++)
+                if (A[est[0][s0] * 256 + est[1][s1]]) {
+                    unsigned int const k = s0 * 256 + s1;
+                    C.bits[k >> 5] |= 1u << (k & 31);
+                }
+        C.strategies = wc.strategies;
+        for (int side = 0; side < 2; side++) {
+            C.mfb[side] = wc.sc.sides[side].mfb;
+            C.lim[side] = wc.sc.sides[side].lim;
+            C.scale[side] = scale[side];
+            C.offset[side] = offset[side];
+        }
+        C.version++;
+    }
+    version = C.version;
+    return C.bits.data();
+}
+
+/* The parameters of the cofactor filter for this q (see lsg_cofilter):
+ * false if the GPU cannot do it (the CPU then sees every survivor). The
+ * trial division primes are kept per thread and get a new version when
+ * the lists change. */
+struct td_cache {
+    trialdiv_data const * td[2] = { nullptr, nullptr };
+    size_t n[2] = { 0, 0 };
+    std::vector<uint32_t> p[2];
+    uint64_t version = 0;
+};
+
+static bool cofilter_params(nfs_work const & ws, qlattice_basis const & Q,
+        lsg_cofilter & P)
+{
+    static thread_local td_cache T;
+    char const * e = getenv("CADO_LAS_GPU_COFILTER");
+    if (e && strcmp(e, "0") == 0) return false;
+    memset(&P, 0, sizeof(P));
+    int const logI = ws.conf.logI;
+    unsigned int const jbits = ws.J ? (unsigned int) (64 - __builtin_clzll(ws.J)) : 1;
+    unsigned int const xbits = std::max((unsigned int) (logI - 1) + 1, jbits);
+    unsigned int need = 0;
+    bool td_changed = false;
+    for (int side = 0; side < 2; side++) {
+        nfs_work::side_data const & wss(ws.sides[side]);
+        lsg_cofilter_side & S = P.s[side];
+        if (wss.no_fb() || !wss.td) {
+            S.deg = -1;
+            continue;
+        }
+        cxx_mpz_poly const & f = wss.lognorms.fij;
+        int const d = f->deg;
+        if (d < 0 || d > LSG_COF_MAXDEG) return false;
+        S.deg = d;
+        size_t maxc = 0;
+        for (int k = 0; k <= d; k++) {
+            mpz_srcptr c = mpz_poly_coeff_const(f, k);
+            size_t const b = mpz_sizeinbase(c, 2);
+            if (b > 512) return false;
+            maxc = std::max(maxc, b);
+            S.sign[k] = (int8_t) mpz_sgn(c);
+            size_t cnt = 0;
+            mpz_export(S.limbs[k], &cnt, -1, sizeof(uint32_t), 0, 0, c);
+        }
+        /* each term below 2^(maxc + d xbits), and their sums */
+        unsigned int const nb = (unsigned int) maxc + (unsigned int) d * xbits + 6;
+        need = std::max(need, nb);
+        siever_side_config const & sc = ws.conf.sides[side];
+        S.lpb = sc.lpb;
+        S.mfb = sc.mfb;
+        S.lim = sc.lim;
+        if (!Q.doing.is_prime() && (int) side == Q.doing.side) {
+            for (auto q : Q.doing.prime_factors) {
+                if (S.nqf == 8 || q >> 32) return false;
+                S.qf[S.nqf++] = (uint32_t) q;
+            }
+        }
+        if (T.td[side] != wss.td || T.n[side] != wss.td->size()) {
+            T.td[side] = wss.td;
+            T.n[side] = wss.td->size();
+            /* in groups for the GPU: count, product (< 2^32), primes */
+            T.p[side].clear();
+            std::vector<uint32_t> grp;
+            uint64_t prod = 1;
+            auto flush = [&]() {
+                if (grp.empty()) return;
+                T.p[side].push_back((uint32_t) grp.size());
+                T.p[side].push_back((uint32_t) prod);
+                T.p[side].insert(T.p[side].end(), grp.begin(), grp.end());
+                grp.clear();
+                prod = 1;
+            };
+            for (auto const & t : *wss.td) {
+                if (t.p == 1) continue;
+                if (t.p >> 32) return false;
+                if (prod * t.p >> 32) flush();
+                grp.push_back((uint32_t) t.p);
+                prod *= t.p;
+            }
+            flush();
+            td_changed = true;
+        }
+        S.td = T.p[side].data();
+        S.ntd = (uint32_t) T.p[side].size();
+    }
+    if (td_changed || !T.version) T.version++;
+    P.td_version = T.version;
+    /* CADO_LAS_GPU_COFILTER_BITS=512 forces the wider kernel (testing) */
+    char const * wb = getenv("CADO_LAS_GPU_COFILTER_BITS");
+    if (need <= 256 && !(wb && atoi(wb) == 512)) P.bits = 256;
+    else if (need <= 512) P.bits = 512;
+    else return false;
+    return true;
+}
+
 bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
-        std::vector<gpu_sieve_region> & regions)
+        std::vector<gpu_sieve_region> & regions, nfs_work_cofac const * wc)
 {
     lsg_ctx * ctx = context();
     if (!ctx) return false;
@@ -332,7 +494,14 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
     if (!build_inputs(ws, Q, in)) return false;
     lsg_out out {};
     double const t0 = wct_seconds();
-    lsg_sieve(ctx, &in.qi, in.sd, 2, nullptr, in.bound, &out);
+    uint64_t accept_version = 0;
+    uint32_t const * accept = nullptr;
+    if (wc && !wc->accept_estimate.empty() && !getenv_flag_off("CADO_LAS_GPU_FILTER"))
+        accept = accept_table(ws, *wc, accept_version);
+    lsg_cofilter cof;
+    bool const use_cof = cofilter_params(ws, Q, cof);
+    lsg_sieve(ctx, &in.qi, in.sd, 2, nullptr, in.bound, &out, accept, accept_version,
+            use_cof ? &cof : nullptr);
 
     /* by region; a region is 2^LOG_BUCKET_REGION consecutive positions */
     int const logB = LOG_BUCKET_REGION;
@@ -345,7 +514,12 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
     std::vector<lsg_survivor> sv(out.surv, out.surv + out.nsurv);
     std::sort(sv.begin(), sv.end(), [](lsg_survivor const & a, lsg_survivor const & b) {
             return a.x < b.x; });
+    size_t nrejected = 0;
     for (auto const & v : sv) {
+        if (v.pad) {        /* check_leftover_norm() would reject it */
+            nrejected++;
+            continue;
+        }
         unsigned int const N = v.x >> logB;
         ASSERT_ALWAYS(N < nreg);
         if (idx[N] < 0) {
@@ -379,6 +553,7 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
     stats_wall += wct_seconds() - t0;
     stats_calls++;
     stats_survivors += out.nsurv;
+    stats_cof_rejected += nrejected;
     return true;
 }
 
@@ -402,7 +577,7 @@ bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
     C->small[0] = in.small[0];
     C->small[1] = in.small[1];
     double const t0 = wct_seconds();
-    lsg_sieve(ctx, &in.qi, in.sd, nsides, S, in.bound, nullptr);
+    lsg_sieve(ctx, &in.qi, in.sd, nsides, S, in.bound, nullptr, nullptr, 0, nullptr);
     {
         std::lock_guard<std::mutex> const dummy(stats_lock);
         stats_wall += wct_seconds() - t0;
@@ -476,8 +651,9 @@ void las_sieve_gpu_report()
 {
     if (real_mode() && stats_calls) {
         verbose_fmt_print(0, 1, "# GPU siever: {} special-q, {:.2f} s"
-                " (GPU and copies), {} survivors\n", stats_calls, stats_wall,
-                stats_survivors);
+                " (GPU and copies), {} survivors, {} rejected by the GPU"
+                " cofactor filter\n", stats_calls, stats_wall,
+                stats_survivors, stats_cof_rejected);
         return;
     }
     if (!check_mode()) return;
@@ -491,7 +667,7 @@ void las_sieve_gpu_report()
 
 bool las_sieve_gpu_enabled(nfs_work const &, qlattice_basis const &) { return false; }
 bool las_sieve_gpu_sieve(nfs_work &, qlattice_basis const &,
-        std::vector<gpu_sieve_region> &) { return false; }
+        std::vector<gpu_sieve_region> &, nfs_work_cofac const *) { return false; }
 bool las_sieve_gpu_run(nfs_work &, qlattice_basis const &) { return false; }
 void las_sieve_gpu_check_region(nfs_work const &, int, unsigned int,
         unsigned char const *) {}

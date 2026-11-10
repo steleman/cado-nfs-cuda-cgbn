@@ -89,6 +89,7 @@ struct lsg_hit_large {  /* a bucket-sieved entry that hits a survivor */
     uint16_t slice;     /* as in lsg_lat */
     uint16_t hint;
     uint32_t side;
+    uint32_t p;         /* the prime (for the cofactor filter) */
 };
 struct lsg_hit_small {  /* a resieved small sieve entry that hits */
     uint32_t x;
@@ -99,6 +100,31 @@ struct lsg_out {
     const struct lsg_survivor * surv; size_t nsurv;
     const struct lsg_hit_large * large; size_t nlarge;
     const struct lsg_hit_small * small; size_t nsmall;
+};
+
+/* The cofactor filter (las-sieve-gpu-cofilter.cu): for each survivor and
+ * each side, the cofactor that las computes in cofactoring_sync() (the
+ * norm |F(i,j)|, all its factors 2, the primes of the hits at that
+ * position, the trial division primes and, on the special-q side if q is
+ * composite, its prime factors removed) and check_leftover_norm() on it.
+ * A survivor that check_leftover_norm() rejects on a side gets pad = 1;
+ * whatever the GPU cannot decide (a cofactor of more than 126 bits that
+ * passes the size tests, a zero norm) is left to the CPU. */
+#define LSG_COF_MAXDEG 8
+struct lsg_cofilter_side {
+    int32_t deg;                /* < 0: this side is not checked */
+    int8_t sign[LSG_COF_MAXDEG + 1];     /* of the coefficients of fij */
+    uint32_t limbs[LSG_COF_MAXDEG + 1][16];  /* |coefficient|, 512 bits */
+    uint32_t lpb, mfb;
+    uint64_t lim;
+    uint32_t nqf, qf[8];        /* q's factors (composite q, its side) */
+    const uint32_t * td;        /* the trial division primes */
+    uint32_t ntd;
+};
+struct lsg_cofilter {
+    int bits;                   /* the CGBN width, 256 or 512; 0: off */
+    uint64_t td_version;        /* changes when the td lists do */
+    struct lsg_cofilter_side s[2];
 };
 
 struct lsg_ctx;
@@ -112,9 +138,16 @@ void lsg_ctx_free(struct lsg_ctx *);
  * both sides, gcd(i,j) = 1, only (1,0) on row 0) and resieves them;
  * the arrays belong to the context and stay valid until its next call.
  * The small sieve entries with resieve != 0 are resieved. */
+/* accept (with out): if not NULL, a survivor (s0, s1) is kept only if
+ * bit s0 * 256 + s1 of accept (8 KB) is set: las's estimate filter
+ * (filter_survivors_by_region), applied before resieving. accept_version
+ * changes whenever its contents do (it is copied to the GPU then); the
+ * array must stay valid until the call returns. */
 void lsg_sieve(struct lsg_ctx *, const struct lsg_qinfo *,
         const struct lsg_side * sides, int nsides, uint8_t ** S,
-        const uint8_t * bound, struct lsg_out * out);
+        const uint8_t * bound, struct lsg_out * out,
+        const uint32_t * accept, uint64_t accept_version,
+        const struct lsg_cofilter * cof);
 
 void lsg_ctx_stats(const struct lsg_ctx *, double * seconds, unsigned long * calls);
 

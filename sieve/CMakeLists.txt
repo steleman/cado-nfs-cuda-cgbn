@@ -159,10 +159,12 @@ add_subdirectory(strategies)
 if(HAVE_CUDA)
     # GPU bucket fill (las-fill-gpu.cpp); every las variant links facul
     add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu
-        las-sieve-gpu-kernels.cu)
+        las-sieve-gpu-kernels.cu las-sieve-gpu-cofilter.cu)
+    # CGBN (the cofactor filter)
+    target_include_directories(las_gpu_kernels PRIVATE /usr/local/include)
     # the lognorms must use the CPU's double operations (no FMA there)
-    set_source_files_properties(las-sieve-gpu-kernels.cu PROPERTIES
-        COMPILE_OPTIONS "-fmad=false")
+    set_source_files_properties(las-sieve-gpu-kernels.cu las-sieve-gpu-cofilter.cu
+        PROPERTIES COMPILE_OPTIONS "-fmad=false")
     set_target_properties(las_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)
