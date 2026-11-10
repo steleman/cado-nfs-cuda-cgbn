@@ -4885,6 +4885,15 @@ class PurgeTask(Task):
         else:
             relsdelfile = None
             keep = self.keep
+            # bwc over GF(2) works with blocks of at least m = n = 64
+            # and needs a matrix of more than m + n rows (prep loops
+            # forever otherwise); merge leaves about the excess that
+            # purge keeps. With keep = 32 (params.qs.c40) the c40 QS
+            # matrix had 127 rows, and the run hung.
+            if keep is not None and keep < 160:
+                self.logger.info("Increasing keep from %d to 160 for the"
+                                 " linear algebra (blocks of 64)", keep)
+                keep = 160
         freerel_filename = self.merged_args[0].pop("_freerel", None)
         # Remark: "Galois unique" and "unique" are in the same files
         # because filter_galois works in place. Same request.
