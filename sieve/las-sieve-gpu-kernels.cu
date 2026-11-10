@@ -943,6 +943,13 @@ static void lsg_wait(lsg_ctx * c)
     CK(cudaEventSynchronize(c->ev_wait));
 }
 
+int lsg_device_count(void)
+{
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    return n;
+}
+
 struct lsg_ctx * lsg_ctx_create(void)
 {
     int ndev = 0;

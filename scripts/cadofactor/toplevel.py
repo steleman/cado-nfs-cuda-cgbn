@@ -1050,18 +1050,25 @@ class Cado_NFS_toplevel(object):
         # other tasks keep their clients. CADO_LAS_GPU_SIEVE=0, or setting
         # tasks.sieve.las.threads, turns this off.
         ngpu = self.number_of_gpus_for_las()
-        if ngpu and not las_set_by_user \
-                and not self.args.client_threads \
-                and self.using_default_parameter_file:
-            tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
-            per_gpu = max(4, tt // ngpu)
-            p = "tasks.sieve.las.threads"
-            # 2-thread subjobs, one per 2 threads: each subjob sieves a
-            # special-q on the GPU while its threads cofactor the previous
-            # one, and many subjobs keep the GPU busy (c120, 32 threads:
-            # Machine,16,2 2.45 s, 16,4 2.60, 8,4 2.71; 32,1 and 20,2 the
-            # same as 16,2)
-            pa.set_simple(p, "Machine,%d,2" % max(1, per_gpu // 2))
+        # tasks.sieve.las.threads=gpu-auto: each las works out its share
+        # of its own node (sieve/las-parallel.cpp: its CPUs / its node's
+        # GPUs, subjobs of 2 threads), for clusters of unlike nodes; the
+        # rest of the GPU layout applies as below
+        las_gpu_auto = las_set_by_user and str(pa.get_or_set_default(
+            "tasks.sieve.las.threads", "")) == "gpu-auto"
+        if ngpu and (las_gpu_auto or (not las_set_by_user
+                                      and not self.args.client_threads
+                                      and self.using_default_parameter_file)):
+            if not las_gpu_auto:
+                tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
+                per_gpu = max(4, tt // ngpu)
+                # 2-thread subjobs, one per 2 threads: each subjob sieves
+                # a special-q on the GPU while its threads cofactor the
+                # previous one, and many subjobs keep the GPU busy (c120,
+                # 32 threads: Machine,16,2 2.45 s, 16,4 2.60, 8,4 2.71;
+                # 32,1 and 20,2 the same as 16,2)
+                pa.set_simple("tasks.sieve.las.threads",
+                              "Machine,%d,2" % max(1, per_gpu // 2))
             os.environ["CADO_SIEVE_WU_LIMIT"] = str(ngpu)
             self.las_gpu_layout = True
             # each las pays about 0.3 s to start (CUDA context, factor
@@ -1076,9 +1083,11 @@ class Cado_NFS_toplevel(object):
             if q and not given:
                 pa.set_simple(p, 5 * q)
                 self.logger.info("%s=%d for the GPU siever", p, 5 * q)
-            self.logger.info("%d GPU(s) for las: %s=%s, at most %d sieving"
-                             " workunit(s) at a time"
-                             % (ngpu, p, pa.get_or_set_default(p), ngpu))
+            self.logger.info("%d GPU(s) for las: tasks.sieve.las.threads=%s,"
+                             " at most %d sieving workunit(s) at a time"
+                             " per node"
+                             % (ngpu, pa.get_or_set_default(
+                                 "tasks.sieve.las.threads"), ngpu))
 
         # last thing. For sqrt, more than 8 threads is slightly overkill.
         # So unless explicitly stated otherwise, we set it to 1. It might

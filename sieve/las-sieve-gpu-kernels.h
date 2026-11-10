@@ -131,6 +131,8 @@ struct lsg_cofilter {
 struct lsg_ctx;
 
 struct lsg_ctx * lsg_ctx_create(void);
+/* the CUDA devices this process can see (0 if none) */
+int lsg_device_count(void);
 void lsg_ctx_free(struct lsg_ctx *);
 
 /* Sieves both sides; the final sieve arrays (I*J bytes each, row major,

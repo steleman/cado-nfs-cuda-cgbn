@@ -68,7 +68,12 @@ sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
 keep their clients. With several GPUs, each las takes a GPU that no other
 las holds (lock files `/tmp/cado-las-gpu-<uid>-<dev>.lock`);
 `CADO_LAS_GPU_DEVICE` or an MPI/SLURM local rank override that.
-Setting `tasks.sieve.las.threads` yourself turns the layout off.
+Setting `tasks.sieve.las.threads` yourself turns the layout off, except
+`gpu-auto`: then each las chooses `Machine,J,2` itself from the CPUs it
+may use (its affinity mask) and the GPUs it sees, J = CPUs / GPUs / 2
+(at least 2), or `auto` without a GPU, and the rest of the layout stays.
+For clusters whose nodes differ (see the top-level README.gpu.md).
+`las -t gpu-auto` works outside cado-nfs.py too.
 
 ## Checks
 

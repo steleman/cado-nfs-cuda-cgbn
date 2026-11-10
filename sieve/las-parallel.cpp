@@ -15,6 +15,10 @@
 #include <vector>
 #include <memory>
 #include <sstream>
+#include <thread>
+#include <algorithm>
+#include <cstring>
+#include <sched.h>
 
 #include <strings.h>
 #include <regex.h>
@@ -24,6 +28,9 @@
 #include "hwloc-aux.hpp"
 #endif
 #include "las-parallel.hpp"
+#ifdef HAVE_CUDA
+#include "las-sieve-gpu-kernels.h"
+#endif
 
 #include "misc.h"
 #include "utils_cxx.hpp"
@@ -213,6 +220,35 @@ struct las_parallel_desc::helper {
             return;
         }
         if (desc == "single") { desc = "machine,1,pu"; return; }
+        if (desc == "gpu-auto") {
+            /* las with the GPU siever, one per GPU of the node (as
+             * cado-nfs.py runs them): this process's share of the CPUs
+             * that it may use, in subjobs of 2 threads (one subjob per 2
+             * threads was best, see sieve/README.gpu.md). Each node
+             * decides for itself, so that the nodes of a cluster need
+             * not be alike. Without a GPU: "auto". */
+            int ngpu = 0;
+#ifdef HAVE_CUDA
+            char const * e = getenv("CADO_LAS_GPU_SIEVE");
+            if (!(e && strcmp(e, "0") == 0))
+                ngpu = lsg_device_count();
+#endif
+            if (ngpu <= 0) {
+                desc = default_placement_with_auto;
+                return;
+            }
+            int ncpu = 0;
+            cpu_set_t set;
+            if (sched_getaffinity(0, sizeof(set), &set) == 0)
+                ncpu = CPU_COUNT(&set);
+            if (ncpu <= 0)
+                ncpu = (int) std::thread::hardware_concurrency();
+            int const per_gpu = std::max(4, ncpu / ngpu);
+            std::ostringstream os;
+            os << "Machine," << std::max(1, per_gpu / 2) << ",2";
+            desc = os.str();
+            return;
+        }
         if (desc == "auto") { desc = default_placement_with_auto; return; }
         if (desc == "auto,no-replicate") { desc = default_placement_with_auto; desc += ",no-replicate"; return; }
         if (desc.substr(0,7) == "single-") {
