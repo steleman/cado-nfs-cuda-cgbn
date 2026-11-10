@@ -14,6 +14,60 @@
 
 namespace {
 
+/* {{{ the base-2 strong probable prime test of modredcul_sprp2 for n < 2^64
+ * (n odd, n > 2), in 64-bit Montgomery arithmetic: the same test as the
+ * CGBN one below, with one multiplication instead of 256-bit ones (the
+ * CGBN version was 80% of this kernel at c140, where cofactors have at
+ * most 58 bits) */
+__device__ __forceinline__ uint64_t mont_mul64(uint64_t a, uint64_t b,
+        uint64_t n, uint64_t ninv)
+{
+    /* a b R^-1 mod n, a, b < n, R = 2^64 */
+    uint64_t const tlo = a * b, thi = __umul64hi(a, b);
+    uint64_t const m = tlo * ninv;
+    uint64_t const mlo = m * n, mhi = __umul64hi(m, n);
+    /* (t + m n) / R: the low words cancel (carry iff tlo != 0) */
+    uint64_t const c = tlo != 0;
+    (void) mlo;
+    uint64_t r = thi + mhi;
+    bool const over = r < thi;
+    uint64_t r2 = r + c;
+    bool const over2 = r2 < r;
+    if (over || over2 || r2 >= n) r2 -= n;
+    return r2;
+}
+
+__device__ bool sprp2_u64(uint64_t n)
+{
+    uint64_t ninv = n;                  /* n^-1 mod 2^64, then its negation */
+    for (int k = 0; k < 6; k++) ninv *= 2 - n * ninv;
+    ninv = (uint64_t) 0 - ninv;
+    uint64_t const one = ((uint64_t) 0 - n) % n;       /* R mod n */
+    uint64_t const minus_one = n - one;
+    uint64_t const m1 = n - 1;
+    int const l = __ffsll((long long) m1) - 1;
+    uint64_t const k = m1 >> l;
+    int po2 = l;
+    if ((n & 7) == 1 || (n & 7) == 7) po2--;   /* as mod_ul_common.c */
+    /* r = 2^k, left to right, doubling by an addition */
+    uint64_t r = one;
+    for (int b = 63 - __clzll((long long) k); b >= 0; b--) {
+        r = mont_mul64(r, r, n, ninv);
+        if ((k >> b) & 1) {
+            uint64_t const d = r + r;
+            r = (d < r || d >= n) ? d - n : d;
+        }
+    }
+    if (r == one || r == minus_one) return true;
+    int i;
+    for (i = 1; i < po2; i++) {
+        r = mont_mul64(r, r, n, ninv);
+        if (r == minus_one) break;
+    }
+    return i < po2;
+}
+/* }}} */
+
 template<uint32_t BITS, uint32_t TPI>
 struct cof_kernel {
     typedef cgbn_context_t<TPI> context_t;
@@ -21,11 +75,14 @@ struct cof_kernel {
     typedef typename env_t::cgbn_t bn_t;
     typedef typename env_t::cgbn_wide_t bnw_t;
 
+    /* cgbn_div_ui32 returns the remainder: one call a factor, and one
+     * that finds no more (instead of remainder, division, remainder) */
     static __device__ void remove_all(env_t & env, bn_t & N, uint32_t p)
     {
         if (p < 2) return;
-        while (cgbn_rem_ui32(env, N, p) == 0)
-            cgbn_div_ui32(env, N, N, p);
+        bn_t Q;
+        while (cgbn_div_ui32(env, Q, N, p) == 0)
+            cgbn_set(env, N, Q);
     }
 
     /* mpz_get_d: truncation towards zero */
@@ -136,6 +193,11 @@ struct cof_kernel {
         for (uint32_t klpb = S.lpb; klpb < s; klpb += S.lpb, kB *= B)
             if (nd < kB) return 0;
         if (s > 126) return 1;      /* mpz_probab_prime_p there: the CPU's */
+        if (s <= 64) {
+            uint64_t const n = cgbn_extract_bits_ui32(env, N, 0, 32)
+                | ((uint64_t) cgbn_extract_bits_ui32(env, N, 32, 32) << 32);
+            return sprp2_u64(n) ? 0 : 1;
+        }
         return sprp2(env, N, s) ? 0 : 1;
     }
 };

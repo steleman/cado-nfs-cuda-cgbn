@@ -332,3 +332,21 @@ lsg_large, the last resieved by lsg_resieve_large; the check mode (no
 resieving) is unchanged. Relations identical. Machine,16,2: c140 5.71 ->
 5.63 s, c120 I=12 2.63 -> 2.59 s, I=14 (32 slabs) 6.04 -> 5.59 s.
 CADO_LAS_GPU_FUSE=0 keeps the separate passes.
+
+### The cofactor filter's prime test in 64-bit arithmetic (Nov 2026)
+
+The base-2 strong probable prime test (CGBN modular_power at 256 bits)
+was 80% of lsg_cofilter_kernel at c140 (752 us a call, 154 without it):
+a few survivors reaching it set the kernel's length, and the cofactors
+there have at most mfb bits (58 at c140). Up to 64 bits it now runs in
+64-bit Montgomery arithmetic (sprp2_u64, the same test as
+modredcul_sprp2, with its shorter search when n = +-1 mod 8); from 65 to
+126 bits the CGBN version stays. Checked against a Python version of
+mod_ul_common.c's mod_sprp2 on 302,019 values (all odd n < 200,002, the
+small base-2 strong pseudoprimes and 3825123056546413051, n near 2^63
+and 2^64, 200,000 random 64-bit values): 0 differences; survivors
+entering cofactoring identical with the filter on and off (c140 65,312,
+c120 108,151), relations identical. The kernel: 752 -> 155 us; las
+(Machine,16,2): c140 5.54 -> 5.45 s, c120 2.62 -> 2.37 s. Removing a
+prime now uses the remainder that cgbn_div_ui32 returns (one call a
+factor and one more, instead of remainder, division, remainder).
