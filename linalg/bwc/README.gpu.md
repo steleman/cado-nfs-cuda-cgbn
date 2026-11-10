@@ -97,3 +97,29 @@ peaks at ~122 T GF(2) multiply-adds/s on the RTX PRO 4500, against
 lingen would at best match the CPU here, so it was not written.
 recursive:64 instead of 128 gave the same F files in 10.8 s instead of
 11.8 s with 35% more CPU; not changed.
+
+## The product kernel: measured limits (c140, Nov 2026)
+
+c140 matrix: 1,679,568 rows, 210.3 M entries (125 per row), m = n = 128
+(one 128-bit vector, `W = 2`): 3.34-3.44 ms per product, so krylov 99.6 s
+and mksol 48.3 s of the 221 s of linear algebra.
+
+- The gathers set the speed: 210 M random 16-byte reads from a 27 MB
+  vector (in L2) per product, ~2 TB/s of L2 sector traffic; the index
+  stream is only ~250 GB/s of DRAM.
+- Fewer lanes per row (16, 8 or 4 lanes per row, 2-8 rows per warp,
+  more loads in flight per lane, fewer shuffle steps; split rows still a
+  warp each): 3.36 / 3.44 / 3.60 ms against 3.36-3.44 ms for a warp per
+  row; output identical. Not kept.
+- No hot columns to keep in shared memory: after balancing, the source
+  indices are uniform (each power-of-two range holds its share), and the
+  heaviest 8192 columns hold 1.7% of the entries (65536: 10.5%).
+- Wider vectors use the 32-byte sectors fully (c120: 1.04 ms at 128
+  bits, 1.3 ms at 256), so m = n = 256 would make krylov and mksol
+  ~0.63x; but lingen grows faster than that with m + n (41 s at 128 on
+  the c140, sequential basecase), so it was not changed.
+- Counters (Nsight Compute) need root here (`RmProfilingAdminOnly`);
+  these are timings.
+
+On a PRO 6000 (128 MB L2, more bandwidth: untested estimate) the vector
+of matrices up to twice this size still fits in L2.
