@@ -15,6 +15,8 @@ import logging
 import pathlib
 import socket
 import gzip
+import shutil
+import subprocess
 import heapq
 import errno
 from cadofactor import patterns, wudb, cadoprograms
@@ -1327,7 +1329,35 @@ class Task(patterns.Colleague, SimpleStatistics, HasState, DoesLogging,
     def paramnames(self):
         # Parameters that all tasks use
         return self.join_params(super().paramnames,
-                                {"name": str, "workdir": str, "run": True})
+                                {"name": str, "workdir": str, "run": True,
+                                 "compression": "auto"})
+
+    def compression_suffix(self, written_by_clients=False):
+        """ The suffix of the compressed files that this task writes: ""
+        if its gzip parameter is off; else ".zst" if tasks.compression
+        is "zst", or "auto" (the default) and zstd is installed here,
+        and ".gz" otherwise. zstd -1 makes files a little smaller than
+        gzip --fast and decompresses about 10 times faster (c120: the
+        six dup2 files, 3.45 s with gzip, 0.35 s), and filtering
+        rereads its files in every round. Files that the clients write
+        (las output) take .zst only with tasks.compression=zst: "auto"
+        cannot know whether the clients' hosts have zstd. """
+        try:
+            if not self.params.get("gzip", True):
+                return ""
+            c = str(self.params.get("compression", "auto"))
+        except AttributeError:
+            c = "auto"
+        if c == "gz":
+            return ".gz"
+        if c == "zst":
+            return ".zst"
+        if c != "auto":
+            raise ValueError("tasks.compression must be auto, gz or zst,"
+                             " not %s" % c)
+        if not written_by_clients and shutil.which("zstd"):
+            return ".zst"
+        return ".gz"
 
     @property
     def param_nodename(self):
@@ -3638,7 +3668,8 @@ class FactorBaseTask(Task):
         if not self.has_all_outputfiles_in_state(poly):
             # Make file name for factor base/free relations file
             # We use .gzip by default, unless set to no in parameters
-            use_gz = ".gz" if self.params["gzip"] else ""
+            # the clients' las read it
+            use_gz = self.compression_suffix(written_by_clients=True)
 
             # Run command to generate factor base file
             (stdoutpath, stderrpath) = self.make_std_paths(
@@ -3830,7 +3861,7 @@ class FreeRelTask(Task):
         if "freerelfilename" not in self.state or self.have_new_input_files():
             # Make file name for factor base/free relations file
             # We use .gzip by default, unless set to no in parameters
-            use_gz = ".gz" if self.params["gzip"] else ""
+            use_gz = self.compression_suffix()
             freerelfilename = self.workdir.make_filename("freerel" + use_gz)
             renumberfilename = self.workdir.make_filename("renumber" + use_gz)
             (stdoutpath, stderrpath) = self.make_std_paths(
@@ -4061,7 +4092,7 @@ class SievingTask(ClientServerTask, DoesImport, FilesCreator, HasStatistics):
             q1 = q1 - (q1 % qrange)
             assert q1 > q0
             # We use .gzip by default, unless set to no in parameters
-            use_gz = ".gz" if self.params["gzip"] else ""
+            use_gz = self.compression_suffix(written_by_clients=True)
             outputfilename = \
                 self.workdir.make_filename("%d-%d%s" % (q0, q1, use_gz))
             self.check_files_exist([outputfilename], "output",
@@ -4191,6 +4222,9 @@ class SievingTask(ClientServerTask, DoesImport, FilesCreator, HasStatistics):
         try:
             if ext == ".gz":
                 f = gzip.open(filename, "rb")
+            elif ext == ".zst":
+                f = subprocess.Popen(["zstd", "-dcq", filename],
+                                     stdout=subprocess.PIPE).stdout
             else:
                 f = open(filename, "rb")
         except (OSError, IOError) as e:
@@ -4441,6 +4475,10 @@ class Duplicates1Task(Task, FilesCreator, HasStatistics):
                     subdir.mkdir(parent=True)
                 run_counter = self.state.get("run_counter", 0)
                 prefix = "dup1.%s" % run_counter
+                # dup2 and purge reread these in every round: the
+                # compression of the filtering files (compression_suffix)
+                sfx = self.compression_suffix()
+                outfmt = {"outfmt": sfx} if sfx else {}
                 (stdoutpath, stderrpath) = self.make_std_paths(
                     cadoprograms.Duplicates1.name)
 
@@ -4448,6 +4486,7 @@ class Duplicates1Task(Task, FilesCreator, HasStatistics):
                     p = cadoprograms.Duplicates1(*newfiles,
                                                  prefix=prefix,
                                                  out=outputdir,
+                                                 **outfmt,
                                                  stdout=str(stdoutpath),
                                                  stderr=str(stderrpath),
                                                  **self.progparams[0])
@@ -4456,6 +4495,7 @@ class Duplicates1Task(Task, FilesCreator, HasStatistics):
                     p = cadoprograms.Duplicates1(filelist=filelistname,
                                                  prefix=prefix,
                                                  out=outputdir,
+                                                 **outfmt,
                                                  stdout=str(stdoutpath),
                                                  stderr=str(stderrpath),
                                                  **self.progparams[0])
@@ -4825,7 +4865,7 @@ class PurgeTask(Task):
         else:
             self.logger.info("Reading %d Galois unique" % input_nrels)
 
-        use_gz = ".gz" if self.params["gzip"] else ""
+        use_gz = self.compression_suffix()
         purgedfile = self.workdir.make_filename("purged" + use_gz)
         if self.params["computation"] == Computation.DLP:
             relsdelfile = self.workdir.make_filename("relsdel" + use_gz)
@@ -5186,7 +5226,7 @@ class MergeDLPTask(Task):
             # nmaps = self.send_request(Request.GET_NMAPS)
             # keep = sum(nmaps)
             # We use .gzip by default, unless set to no in parameters
-            use_gz = ".gz" if self.params["gzip"] else ""
+            use_gz = self.compression_suffix()
             historyfile = self.workdir.make_filename("history" + use_gz)
             (stdoutpath, stderrpath) = self.make_std_paths(
                 cadoprograms.MergeDLP.name)
@@ -5306,7 +5346,7 @@ class MergeTask(Task):
                 del self.state["densefile"]
 
             # We use .gzip by default, unless set to no in parameters
-            use_gz = ".gz" if self.params["gzip"] else ""
+            use_gz = self.compression_suffix()
             historyfile = self.workdir.make_filename("history" + use_gz)
             (stdoutpath, stderrpath) = self.make_std_paths(
                 cadoprograms.Merge.name)
