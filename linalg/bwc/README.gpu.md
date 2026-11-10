@@ -114,10 +114,24 @@ and mksol 48.3 s of the 221 s of linear algebra.
 - No hot columns to keep in shared memory: after balancing, the source
   indices are uniform (each power-of-two range holds its share), and the
   heaviest 8192 columns hold 1.7% of the entries (65536: 10.5%).
-- Wider vectors use the 32-byte sectors fully (c120: 1.04 ms at 128
-  bits, 1.3 ms at 256), so m = n = 256 would make krylov and mksol
-  ~0.63x; but lingen grows faster than that with m + n (41 s at 128 on
-  the c140, sequential basecase), so it was not changed.
+- Wider vectors (`gpu_block=256`, m = n = simd = 256), measured on the
+  c140 with cado-nfs.py's bwc.pl command otherwise unchanged:
+
+  | | m = n = 128 (default) | m = n = 256 |
+  | --- | ---: | ---: |
+  | per product | 3.47 ms | 5.02 ms (1.45x) |
+  | prep + secure | 29.8 s | 30.0 s |
+  | krylov | 99.6 s | 83.1 s |
+  | lingen_b64 (32 threads) | 41.1 s | 78.0 s |
+  | mksol | 48.3 s | 38.3 s |
+  | gather | 1.6 s | 2.5 s |
+  | total | 220.4 s | 231.9 s |
+
+  Both find left nullspace vectors. The products cost 1.45x per product
+  on this matrix (1.25x on the c120's smaller one), so krylov and mksol
+  gain only 0.79-0.83x, and lingen nearly doubles: 128 stays the
+  default. 256 would pay only with a GPU lingen or a matrix whose
+  products dominate more.
 - Counters (Nsight Compute) need root here (`RmProfilingAdminOnly`);
   these are timings.
 
