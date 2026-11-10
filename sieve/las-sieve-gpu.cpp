@@ -9,7 +9,7 @@
  * whole region on the GPU.
  *
  * It is used for every special-q it applies to (two sides with factor
- * bases, no sublattices, logI <= 16), unless CADO_LAS_GPU_SIEVE=0.
+ * bases, no sublattices, logI <= 16), unless CADO_LAS_GPU_SIEVE=0 (atoi).
  *
  * With CADO_LAS_GPU_SIEVE_CHECK=1, las still sieves on the CPU, and
  * process_bucket_region compares its sieve arrays, after SminusS, with

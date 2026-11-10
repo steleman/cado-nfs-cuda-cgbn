@@ -230,7 +230,8 @@ struct las_parallel_desc::helper {
             int ngpu = 0;
 #ifdef HAVE_CUDA
             char const * e = getenv("CADO_LAS_GPU_SIEVE");
-            if (!(e && strcmp(e, "0") == 0))
+            /* off as las reads it (atoi: "0", "off", "no") */
+            if (!(e && atoi(e) == 0))
                 ngpu = lsg_device_count();
 #endif
             if (ngpu <= 0) {

@@ -4652,8 +4652,14 @@ class Duplicates2Task(Task, FilesCreator, HasStatistics):
         jobs = []
         # threads computing roots in each dup2 (dup2 -t, default 3 there):
         # 6 is best on a 32-thread machine for two slices
+        # Only a threads value given for the filtering (tasks.filter...)
+        # counts: the global tasks.threads reached dup2 through the
+        # parameter hierarchy, and this default never applied.
         dup2_args = dict(self.merged_args[0])
-        if "threads" not in dup2_args:
+        task_path = self.parameters.get_param_path()
+        where = self.parameters.parameters.locate(".".join(
+            task_path + [self.programs[0][0].name, "threads"]))
+        if where is None or not where.startswith(".".join(task_path[:2])):
             ncpu = os.cpu_count() or 1
             dup2_args["threads"] = min(6, max(3, ncpu // (2 * self.nr_slices)))
         for i in range(0, self.nr_slices):

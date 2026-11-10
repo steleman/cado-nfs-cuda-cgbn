@@ -1218,31 +1218,28 @@ static void transfer_local_cofac_candidates_to_global(las_info & las, nfs_work &
 
 
 #ifdef HAVE_CUDA
-/* With several GPUs and several las processes (cado-nfs.py runs one
- * sieving workunit per GPU at a time), each process takes a GPU that no
- * other las holds, through a lock file; CADO_LAS_GPU_DEVICE or an MPI /
- * SLURM local rank take precedence. The lock is held until exit. */
+#include "gpu_claim.h"
+/* The GPU of this las, decided once at start and put in
+ * CADO_LAS_GPU_DEVICE, which every GPU part of las (siever, bucket fill,
+ * cofactorization) reads first, so that they all use the same GPU:
+ * CADO_LAS_GPU_DEVICE if given, else an MPI / Slurm local rank, else a
+ * GPU claimed through utils/gpu_claim.cpp (lock files in
+ * $TMPDIR/cado-gpu-<uid>: the las of a node take the GPUs in turn; with
+ * several GPUs, cado-nfs.py runs one sieving workunit per GPU). Before,
+ * a separate lock (/tmp/cado-las-gpu-<uid>-<dev>.lock) did this on
+ * multi-GPU nodes only, and the parts read the ranks differently. */
 static void choose_gpu_device()
 {
-    if (getenv("CADO_LAS_GPU_DEVICE") || getenv("OMPI_COMM_WORLD_LOCAL_RANK")
-            || getenv("MPI_LOCALRANKID") || getenv("SLURM_LOCALID"))
+    if (getenv("CADO_LAS_GPU_DEVICE"))
         return;
     int const n = fgpu_device_count();
-    if (n <= 1) return;
+    if (n <= 0) return;
+    const char * lr = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
+    if (!lr) lr = getenv("MPI_LOCALRANKID");
+    if (!lr) lr = getenv("SLURM_LOCALID");
+    int const d = (lr ? atoi(lr) : cado_gpu_claim("las", n)) % n;
     char buf[32];
-    for (int d = 0; d < n; d++) {
-        char path[128];
-        snprintf(path, sizeof(path), "/tmp/cado-las-gpu-%d-%d.lock", (int) getuid(), d);
-        int const fd = open(path, O_CREAT | O_RDWR, 0600);
-        if (fd < 0) continue;
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            snprintf(buf, sizeof(buf), "%d", d);
-            setenv("CADO_LAS_GPU_DEVICE", buf, 1);
-            return;     /* fd stays open: the lock lasts as long as we do */
-        }
-        close(fd);
-    }
-    snprintf(buf, sizeof(buf), "%d", (int) (getpid() % n));
+    snprintf(buf, sizeof(buf), "%d", d);
     setenv("CADO_LAS_GPU_DEVICE", buf, 1);
 }
 #endif

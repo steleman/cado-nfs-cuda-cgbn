@@ -1042,7 +1042,7 @@ class Cado_NFS_toplevel(object):
                 pa.set_simple(p, t)
 
         # The GPU siever (sieve/las-sieve-gpu.cpp): las does best as one
-        # process per GPU, with several subjobs of 4 threads (separate
+        # process per GPU, with several subjobs of 2 threads (separate
         # processes take turns on the GPU, subjobs of one process run
         # side by side). So each sieving workunit gets the GPU's share of
         # the threads, and the server hands out at most one sieving
@@ -1125,8 +1125,12 @@ class Cado_NFS_toplevel(object):
         """ The number of GPUs that las can sieve on: what
         linalg/bwc/cuda_devices (built with CUDA) says, unless
         CADO_LAS_GPU_SIEVE=0. """
-        if os.environ.get("CADO_LAS_GPU_SIEVE", "1") == "0":
-            return 0
+        # off as las reads it (atoi: "0", but also "off", "no")
+        v = os.environ.get("CADO_LAS_GPU_SIEVE")
+        if v is not None:
+            m = re.match(r"\s*([+-]?\d+)", v)
+            if not m or int(m.group(1)) == 0:
+                return 0
         # a cluster whose server node has no GPU (or another number of
         # them than the sieving nodes): the GPUs of a sieving host
         e = os.environ.get("CADO_LAS_NGPU")

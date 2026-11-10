@@ -63,9 +63,10 @@ endif()
 
 enable_language(ASM)
 
-# Optional NVIDIA GPU support (the bwc "cuda" matmul backend). On by
-# default when nvcc is found; -DENABLE_CUDA=OFF (or ENABLE_CUDA=0 in
-# local.sh) turns it off. CMAKE_CUDA_ARCHITECTURES, if not given, is
+# Optional NVIDIA GPU support (all the GPU code). On by default when
+# nvcc is found; -DENABLE_CUDA=OFF turns it off (with the top-level
+# Makefile: CMAKE_EXTRA_ARGS="-DENABLE_CUDA=OFF", in local.sh or the
+# environment). CMAKE_CUDA_ARCHITECTURES, if not given, is
 # $CADO_CUDA_ARCHITECTURES, else the GPUs of the build host, else (a
 # build host without a GPU, such as a cluster's login node) the
 # production GPUs: B200 (sm_100) and RTX PRO 6000 (sm_120), with PTX for

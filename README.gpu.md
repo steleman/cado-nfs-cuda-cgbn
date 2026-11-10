@@ -119,9 +119,11 @@ server, done by cado-nfs-client.py processes on any number of nodes:
   a node without (or with other) GPUs, such as the server. An explicit
   `tasks.linalg.bwc.mpi` is kept. Nodes need passwordless ssh between
   them (Open MPI starts its daemons that way) and, for NCCL, a network it
-  can use (`NCCL_SOCKET_IFNAME`, InfiniBand); pass other variables to the
-  jobs with `mpi_extra_args="-x NAME"`. Filtering, characters and sqrt run
-  on the server node.
+  can use (`NCCL_SOCKET_IFNAME`, InfiniBand). Running bwc.pl directly,
+  `mpi_extra_args="-x NAME"` passes other variables to the jobs (cado-nfs.py
+  has no parameter for it, nor for bwc.pl's `gpu=` and `gpu_block=`: export
+  such variables in the environment Open MPI forwards, or run bwc.pl by
+  hand). Filtering, characters and sqrt run on the server node.
 
   Tested on one machine only: `--show` gives `mpi=8 thr=1` and
   `mpiexec -machinefile <2 hosts> --map-by node -n 8` for two nodes of 4

@@ -32,7 +32,8 @@ stays on the CPU, as do the root computations per ad.
 Used when p^2 < 2^62 (p < 2^31), M < 2^61 and the values fit 8192
 slices (all parameter files). `CADO_POLYSELECT_GPU=0` turns it off;
 `CADO_POLYSELECT_GPU_DEVICE` picks the GPU (else the MPI/SLURM local
-rank, else the process id modulo the number of GPUs);
+rank, else a GPU claimed through lock files, see the top-level
+README.gpu.md);
 `CADO_POLYSELECT_GPU_VERBOSE=1` prints the counts at exit.
 
 ## Checks

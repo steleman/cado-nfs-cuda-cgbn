@@ -7,8 +7,10 @@ sparse matrix products on the GPU. lingen stays on the CPU.
 
 CUDA is detected at configure time (`ENABLE_CUDA`, on by default when `nvcc`
 is found; `CUDACXX=/usr/local/cuda/bin/nvcc` if it is not on the `PATH`).
-`CMAKE_CUDA_ARCHITECTURES` defaults to the GPUs of the build host (`native`):
-set it explicitly when building for other machines, for example `120` for
+`CMAKE_CUDA_ARCHITECTURES` defaults to `$CADO_CUDA_ARCHITECTURES`, else
+the GPUs of the build host (`native`), else (no GPU on the build host)
+`100-real;120-real;120-virtual`; see the top-level README.gpu.md. Set it
+explicitly when building for other machines, for example `120` for
 Blackwell RTX PRO cards or `100` for B200. NCCL is used when found
 (`ENABLE_NCCL`, `NCCL_HOME`).
 

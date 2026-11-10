@@ -65,9 +65,13 @@ GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,2`
 with J x 2 = the threads per GPU, and the server hands out at most one
 sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
 `scripts/cadofactor/wudb.py`); polynomial selection and the other tasks
-keep their clients. With several GPUs, each las takes a GPU that no other
-las holds (lock files `/tmp/cado-las-gpu-<uid>-<dev>.lock`);
-`CADO_LAS_GPU_DEVICE` or an MPI/SLURM local rank override that.
+keep their clients. With several GPUs, each las claims a GPU at start
+(utils/gpu_claim.cpp, lock files in `$TMPDIR/cado-gpu-<uid>`: the las of
+a node take the GPUs in turn) and puts it in `CADO_LAS_GPU_DEVICE`, which
+the siever, the bucket fill and the cofactorization all read;
+`CADO_LAS_GPU_DEVICE` or an MPI/SLURM local rank override the claim.
+(Until Nov 2026 las used its own lock, `/tmp/cado-las-gpu-<uid>-<dev>.lock`,
+on multi-GPU hosts only, and its parts read the ranks differently.)
 Setting `tasks.sieve.las.threads` yourself turns the layout off, except
 `gpu-auto`: then each las chooses `Machine,J,2` itself from the CPUs it
 may use (its affinity mask) and the GPUs it sees, J = CPUs / GPUs / 2
