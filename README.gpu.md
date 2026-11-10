@@ -46,7 +46,9 @@ CGBN (header only) is looked up in `$CGBN_HOME/include`, then
 `/usr/local/include` and `/usr/include`.
 
 Run-time choices follow the device, not the development card: SM counts
-are read from the device (las persistent kernels, bwc), and the GPU size
+are read from the device (las persistent kernels, bwc), the las slab size
+follows the L2 size (an estimate for the production GPUs,
+`CADO_LAS_GPU_SLAB_LOG` overrides it), and the GPU size
 optimization of polyselect is used when the FP32/FP64 throughput ratio
 is at most 4 (B200: yes; RTX PRO 6000 and 4500, ratio 64: the CPU path).
 

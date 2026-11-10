@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <cmath>
 #include <cub/cub.cuh>
 #include <vector>
 
@@ -49,8 +50,10 @@
  * compete for its L2 cache (64 MB on an RTX PRO 4500): 2^22 positions,
  * 64 MB per subjob, against 2^25 before. 16 subjobs: 4% faster at I=12
  * (one slab -> 2), 2.1x at I=14, 2.0x at I=15; 2^21 and 2^23 slower. */
-#define SLAB_LOG 22
-static_assert(SLAB_LOG > 16 && SLAB_LOG >= TILE_LOG, "slabs of whole rows, whole tiles");
+#define SLAB_LOG 22     /* for a 64 MB L2; see slab_log() */
+#define SLAB_LOG_MIN 17         /* whole rows (logI <= 16), whole tiles */
+#define SLAB_LOG_MAX 26
+static_assert(SLAB_LOG_MIN > 16 && SLAB_LOG_MIN >= TILE_LOG, "slabs of whole rows, whole tiles");
 
 /* {{{ lognorms: las-norms.cpp, line by line */
 __device__ __forceinline__ uint8_t compute_y(double G, double offset, double modscale)
@@ -591,6 +594,7 @@ __global__ void lsg_resieve_small(const lsg_survivor * surv,
 struct lsg_ctx {
     int device = 0;
     int nsm = 1;
+    int slab_log = SLAB_LOG;    /* positions sieved at a time, log2 */
     cudaStream_t stream;
     /* waits on the stream sleep on this event instead of spinning in
      * cudaStreamSynchronize: with a dozen subjobs per GPU, the spinning
@@ -712,6 +716,21 @@ struct lsg_ctx * lsg_ctx_create(void)
     CK(cudaEventCreateWithFlags(&c->ev_wait, cudaEventDisableTiming
                 | (c->spin ? 0 : cudaEventBlockingSync)));
     CK(cudaDeviceGetAttribute(&c->nsm, cudaDevAttrMultiProcessorCount, c->device));
+    {
+        /* SLAB_LOG was best with the 64 MB L2 of the RTX PRO 4500 (16
+         * subjobs: 2^22 against 2^21 and 2^23); other GPUs get one more
+         * for each doubling of the L2 (rounded: RTX PRO 6000 and B200, 
+         * 128 and 126 MB, get 2^23). That is an estimate, not measured
+         * on them; CADO_LAS_GPU_SLAB_LOG sets it. */
+        int l2 = 0;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, c->device);
+        int sl = SLAB_LOG;
+        if (l2 > 0)
+            sl += (int) lround(log2((double) l2 / (64.0 * 1024 * 1024)));
+        if (const char * e = getenv("CADO_LAS_GPU_SLAB_LOG"))
+            if (atoi(e) > 0) sl = atoi(e);
+        c->slab_log = std::max(SLAB_LOG_MIN, std::min(SLAB_LOG_MAX, sl));
+    }
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
     CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
@@ -765,8 +784,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
 
     int const logI = Qi->logI;
     size_t const area = (size_t) Qi->J << logI;
-    /* slabs of whole rows (logI <= 16 < SLAB_LOG), whole tiles */
-    size_t const slab = std::min(area, (size_t) 1 << SLAB_LOG);
+    /* slabs of whole rows (logI <= 16 < slab_log), whole tiles */
+    size_t const slab = std::min(area, (size_t) 1 << c->slab_log);
 
     lfg_qinfo Q {};
     Q.a0 = Qi->a0; Q.b0 = Qi->b0; Q.a1 = Qi->a1; Q.b1 = Qi->b1;

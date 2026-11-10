@@ -254,3 +254,14 @@ Full c120: 385 s -> 429 s wall here, total CPU 3739 s -> 2797 s.
 CADO_LAS_GPU_COFILTER=0 turns it off (the previous behaviour, faster on
 a GPU-bound card), CADO_LAS_GPU_FILTER=0 the estimate filter,
 CADO_LAS_GPU_COFILTER_BITS=512 forces the wider kernel (testing).
+
+### Slab size from the GPU's L2 (Nov 2026)
+
+The slab size (2^22 positions, measured best on the RTX PRO 4500's 64 MB
+L2, see above) now follows the GPU: one more power of 2 for each doubling
+of the L2, rounded, between 2^17 and 2^26. The RTX PRO 6000 (128 MB) and
+the B200 (126 MB) get 2^23. **That default is an estimate for those
+GPUs, not a measurement**; `CADO_LAS_GPU_SLAB_LOG=<k>` sets 2^k, to tune
+it there (relations do not depend on it: identical at 2^21, 2^22, 2^23).
+On the RTX PRO 4500 nothing changes (I=14, 4000 q: 3.47 s, previous
+build 3.42 s; 2^21 3.62 s, 2^23 3.59 s).
