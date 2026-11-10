@@ -560,16 +560,12 @@ __device__ __forceinline__ bool coprime_ij(uint64_t x, int logI)
  * of 2^glog positions, at most SUMMARY_WORDS words, which fits in shared
  * memory. */
 #define SUMMARY_WORDS 4096
-__global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
-        uint64_t lo, uint64_t npos, int logI, uint8_t b0, uint8_t b1,
-        lsg_survivor * surv, uint32_t * nsurv, uint32_t cap, uint32_t * bitmap,
-        uint32_t * summary, int glog, const uint32_t * accept)
+/* a position whose values are within the bounds */
+__device__ __forceinline__ void lsg_survivor_at(uint64_t y, uint8_t s0, uint8_t s1,
+        uint64_t lo, int logI, lsg_survivor * surv, uint32_t * nsurv,
+        uint32_t cap, uint32_t * bitmap, uint32_t * summary, int glog,
+        const uint32_t * accept)
 {
-    /* y relative to the slab, x absolute; the bitmaps are per slab */
-    uint64_t const y = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= npos) return;
-    uint8_t const s0 = S0[y], s1 = S1[y];
-    if (s0 > b0 || s1 > b1) return;
     if (accept) {
         uint32_t const k = (uint32_t) s0 * 256 + s1;
         if (!((__ldg(accept + (k >> 5)) >> (k & 31)) & 1)) return;
@@ -585,6 +581,37 @@ __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
     atomicOr(&bitmap[y >> 5], 1u << (y & 31));
     uint64_t const g = y >> glog;
     atomicOr(&summary[g >> 5], 1u << (g & 31));
+}
+
+/* A thread per 16 positions (npos is a multiple of 16), read 16 bytes at
+ * a time and compared 4 at a time: one thread per position, reading two
+ * bytes each, made this kernel the largest by threads times time (41% at
+ * c140) for about a thousand survivors a slab. y is relative to the
+ * slab, x absolute; the bitmaps are per slab. */
+__global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
+        uint64_t lo, uint64_t npos, int logI, uint8_t b0, uint8_t b1,
+        lsg_survivor * surv, uint32_t * nsurv, uint32_t cap, uint32_t * bitmap,
+        uint32_t * summary, int glog, const uint32_t * accept)
+{
+    uint64_t const c = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t const y0 = c * 16;
+    if (y0 >= npos) return;
+    uint4 const a = *(const uint4 *) (S0 + y0);
+    uint4 const b = *(const uint4 *) (S1 + y0);
+    uint32_t const B0 = 0x01010101u * b0, B1 = 0x01010101u * b1;
+    uint32_t const m[4] = {
+        __vcmpleu4(a.x, B0) & __vcmpleu4(b.x, B1),
+        __vcmpleu4(a.y, B0) & __vcmpleu4(b.y, B1),
+        __vcmpleu4(a.z, B0) & __vcmpleu4(b.z, B1),
+        __vcmpleu4(a.w, B0) & __vcmpleu4(b.w, B1) };
+    if (!(m[0] | m[1] | m[2] | m[3])) return;
+    uint32_t const wa[4] = { a.x, a.y, a.z, a.w }, wb[4] = { b.x, b.y, b.z, b.w };
+    for (int w = 0; w < 4; w++)
+        for (int k = 0; k < 4; k++)
+            if ((m[w] >> (8 * k)) & 0xff)
+                lsg_survivor_at(y0 + 4 * w + k, (uint8_t) (wa[w] >> (8 * k)),
+                        (uint8_t) (wb[w] >> (8 * k)), lo, logI, surv, nsurv, cap,
+                        bitmap, summary, glog, accept);
 }
 
 /* from x_cur (which a redo of the slab reads again), to x_next */
@@ -757,10 +784,13 @@ __global__ void lsg_resieve_small(const lsg_survivor * surv,
         const lsg_small * E, uint32_t n, int logI, uint32_t side,
         lsg_hit_small * hits, uint32_t * nhits, uint32_t cap)
 {
-    uint32_t const t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    /* a fixed grid whose warps go over the survivors (their number is
+     * only on the device: a grid sized for the capacity launched mostly
+     * warps with nothing to do) */
     uint32_t const lane = threadIdx.x & 31;
     uint32_t const nsurv = min(*count, cap_surv) - first;
-    if (t >= nsurv) return;
+    uint32_t const nwarps = (gridDim.x * blockDim.x) >> 5;
+    for (uint32_t t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; t < nsurv; t += nwarps) {
     uint32_t const x = surv[t].x;
     uint32_t const ir = x & ((1u << logI) - 1);   /* i + I/2 */
     uint32_t const j = x >> logI;
@@ -769,11 +799,14 @@ __global__ void lsg_resieve_small(const lsg_survivor * surv,
         lsg_small const s = E[e];
         if (!s.resieve) continue;
         bool hit;
-        if (s.kind == 0) {
-            hit = ir % s.q == (uint32_t) (((uint64_t) s.r * j + hI) % s.q);
-        } else {
-            hit = (j % s.g == 0) && ir % s.q == (uint32_t) (((uint64_t) s.r * (j / s.g) + hI) % s.q);
+        uint32_t jj = j;
+        if (s.kind != 0) {
+            if (j % s.g) continue;
+            jj = j / s.g;
         }
+        uint64_t const v = (uint64_t) s.r * jj + hI;
+        uint32_t const rv = v >> 32 ? (uint32_t) (v % s.q) : (uint32_t) v % s.q;
+        hit = ir % s.q == rv;
         if (!hit) continue;
         uint32_t const k = atomicAdd(nhits, 1u);
         if (k < cap) {
@@ -781,6 +814,7 @@ __global__ void lsg_resieve_small(const lsg_survivor * surv,
             h.x = x; h.p = s.kind == 0 ? s.q : s.g; h.side = side;
             hits[k] = h;
         }
+    }
     }
 }
 /* }}} */
@@ -1129,7 +1163,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 CK(cudaMemsetAsync(c->d_summary, 0, SUMMARY_WORDS * sizeof(uint32_t), c->stream));
                 CK(cudaMemcpyAsync(c->d_counts, done, 3 * sizeof(uint32_t),
                             cudaMemcpyHostToDevice, c->stream));
-                lsg_survivors<<<(unsigned) ((npos + 255) / 256), 256, 0, c->stream>>>(
+                lsg_survivors<<<(unsigned) ((npos / 16 + 255) / 256), 256, 0, c->stream>>>(
                         c->d_S[0], c->d_S[1], lo, npos, logI, bound[0], bound[1],
                         c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
                         c->d_summary, glog, accept ? c->d_accept : nullptr);
@@ -1173,7 +1207,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     }
                     if (sd.nsmall && c->cap_surv > done[0])
-                        lsg_resieve_small<<<(unsigned) ((c->cap_surv - done[0] + 3) / 4), 128, 0, c->stream>>>(
+                        lsg_resieve_small<<<(unsigned) std::min<size_t>((c->cap_surv - done[0] + 3) / 4,
+                                    8 * (size_t) c->nsm), 128, 0, c->stream>>>(
                                 c->d_surv + done[0], c->d_counts, done[0], (uint32_t) c->cap_surv,
                                 c->d_small[side], (uint32_t) sd.nsmall, logI, side, c->d_hs,
                                 c->d_counts + 2, (uint32_t) c->cap_hs);

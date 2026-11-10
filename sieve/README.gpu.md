@@ -350,3 +350,16 @@ c120 108,151), relations identical. The kernel: 752 -> 155 us; las
 (Machine,16,2): c140 5.54 -> 5.45 s, c120 2.62 -> 2.37 s. Removing a
 prime now uses the remainder that cgbn_div_ui32 returns (one call a
 factor and one more, instead of remainder, division, remainder).
+
+### Survivor search and small-prime resieving: fewer threads (Nov 2026)
+
+Weighted by threads launched times time, lsg_survivors (a thread per
+position, two bytes read, for about a thousand survivors a slab) and
+lsg_resieve_small (a warp per survivor slot of the list's capacity, since
+the count is only on the device) were the top two at c140 (41%, 21%).
+lsg_survivors now takes 16 positions a thread (16-byte loads, compared 4
+bytes at a time with __vcmpleu4), lsg_resieve_small runs a fixed grid
+(8 blocks an SM) whose warps go over the survivors, with a 32-bit
+remainder when r j + I/2 fits. Relations and survivors entering
+cofactoring identical. The weighting overstated them (most of those
+threads ended at once): c120 2.35 -> 2.28 s, c140 5.46 -> 5.44 s.
