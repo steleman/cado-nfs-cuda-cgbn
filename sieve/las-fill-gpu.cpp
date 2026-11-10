@@ -11,8 +11,8 @@
  * vertical ones (with the code of fill_in_buckets_toplevel_impl) and the
  * powers of 2.
  *
- * Off with CADO_LAS_GPU_FILL=0. CADO_LAS_GPU_FILL_CHECK=1 also runs the
- * CPU fill into a scratch copy and compares the buckets (slow; tests).
+ * Off with CADO_LAS_GPU_FILL=0. (There is no check mode of its own:
+ * it was checked by comparing las's relations with the CPU fill's.)
  */
 
 #include <cstdint>
