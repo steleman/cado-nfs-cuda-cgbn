@@ -397,14 +397,16 @@ __device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & s
  * 1.6 million lattices, 4 slabs a special-q). lo is even. */
 struct lsg_cst {
     uint64_t inc_warp, inc_step;
-    uint32_t bound_step, bound_warp;
+    uint32_t bound_step;
+    uint32_t bound_warp;    /* <= I <= 2^16; bits 24..31: logp (lsg_large
+                               then need not read the lattice) */
 };
 
 __device__ __forceinline__ void load_walk(lfg_state & st, uint64_t x, lsg_cst const & C)
 {
     st.x = x;
     st.inc_warp = C.inc_warp; st.inc_step = C.inc_step;
-    st.bound_step = C.bound_step; st.bound_warp = C.bound_warp;
+    st.bound_step = C.bound_step; st.bound_warp = C.bound_warp & 0xffffffu;
 }
 
 /* first: compute the walk (cst, and x: the start); else x from x_cur.
@@ -422,7 +424,8 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         if (!setup_walk(E, Q, st)) st.x = UINT64_MAX;
         lsg_cst C;
         C.inc_warp = st.inc_warp; C.inc_step = st.inc_step;
-        C.bound_step = st.bound_step; C.bound_warp = st.bound_warp;
+        C.bound_step = st.bound_step;
+        C.bound_warp = st.bound_warp | ((uint32_t) E.logp << 24);
         cst[t] = C;
         x_cur[t] = st.x;
         add = E.logp;
@@ -432,8 +435,9 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             if (x_next) x_next[t] = x;
             return;
         }
-        load_walk(st, x, cst[t]);
-        add = lats[t].logp;
+        lsg_cst const C = cst[t];
+        load_walk(st, x, C);
+        add = C.bound_warp >> 24;
     }
     uint32_t const maskI = (1u << Q.logI) - 1;
     uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
