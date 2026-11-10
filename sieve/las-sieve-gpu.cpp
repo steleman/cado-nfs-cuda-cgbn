@@ -532,10 +532,17 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
         R.S[0].push_back(v.S[0]);
         R.S[1].push_back(v.S[1]);
     }
+    /* only the hits at a survivor that is kept: the CPU looks at no other
+     * (divide_known_primes), and with the cofactor filter most survivors
+     * of a region are gone; R.x is sorted */
+    auto const at_survivor = [&](gpu_sieve_region const & R, uint32_t pos) {
+        return std::binary_search(R.x.begin(), R.x.end(), (uint16_t) pos);
+    };
     for (size_t k = 0; k < out.nlarge; k++) {
         lsg_hit_large const & h = out.large[k];
         size_t const N = h.x >> logB;
         if (N >= nreg || idx[N] < 0) continue;
+        if (!at_survivor(regions[idx[N]], h.x & mask)) continue;
         bucket_update_t<1, longhint_t> u(h.x & mask, 0, h.hint,
                 in.T[h.side]->slice_index[h.slice]);
         regions[idx[N]].purged[h.side].push_back(u);
@@ -544,6 +551,7 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
         lsg_hit_small const & h = out.small[k];
         size_t const N = h.x >> logB;
         if (N >= nreg || idx[N] < 0) continue;
+        if (!at_survivor(regions[idx[N]], h.x & mask)) continue;
         bucket_update_t<1, primehint_t> u;
         u.p = h.p;
         u.x = h.x & mask;
