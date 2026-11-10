@@ -71,3 +71,41 @@ Tested on the single-GPU development box with `CADO_GPU_SIMULATE_NDEV=4`
 simulated GPUs 0, 1, 2, 3 twice each; a las started after they exited
 took GPU 0 again, one started while another ran took the next GPU. A
 real multi-GPU node has not been tested.
+
+## Clusters: several GPU nodes (Nov 2026)
+
+The sieving and polynomial selection run as workunits of cado-nfs.py's
+server, done by cado-nfs-client.py processes on any number of nodes:
+
+    cado-nfs.py --server -t <threads of a sieving node> <N> server.whitelist=<nodes' network>
+    # on each node, several clients (the server prints --server and --certsha1):
+    cado-nfs-client.py --server=https://<server>:<port> --certsha1=<sha1>
+
+- With the GPU siever, each las takes a GPU's share of the node
+  (`tasks.sieve.las.threads`, from `-t` and the number of GPUs, see
+  sieve/README.gpu.md), so the server hands out at most one sieving
+  workunit per GPU at a time. **This limit is per node**: each client
+  sends its host name and its node's number of GPUs with its requests
+  (`nvidia-smi -L`, after `CUDA_VISIBLE_DEVICES`; `CADO_CLIENT_NGPU`
+  overrides it), and a node gets sieving workunits while its clients hold
+  fewer than that many. Before, the limit was the server's own number of
+  GPUs for the whole cluster. Older clients (no host sent) still count
+  against that global limit.
+- On the node, each las claims a GPU of its own (lock files, see
+  "Several GPUs on a node"), as do polyselect, sqrt and characters.
+- The server decides `tasks.sieve.las.threads` from its own GPUs. When
+  the server node has no GPU, or not as many as the sieving nodes, set
+  `CADO_LAS_NGPU=<GPUs of a sieving node>` for cado-nfs.py, and `-t` to a
+  sieving node's threads. The layout assumes sieving nodes of one kind;
+  for mixed nodes set `tasks.sieve.las.threads` by hand.
+- Linear algebra: `bwc.pl` with MPI, one job per GPU across the nodes
+  (`tasks.linalg.bwc.mpi=<rows>x<cols>` and an MPI host file), each job on
+  the GPU of its local rank, vectors exchanged with NCCL; filtering,
+  characters and sqrt run on the server node.
+
+Tested on one machine: a c75 with `--server` and four clients posing as
+two nodes of 1 GPU each (`CADO_CLIENT_HOST`, `CADO_CLIENT_NGPU`, test
+only): two sieving workunits at a time, at most one per "node" (the old
+limit allowed one in all), factors correct; the server's assignment
+checked directly with a node of 2 GPUs, one of 1 and an old client. Not
+tested on real nodes.

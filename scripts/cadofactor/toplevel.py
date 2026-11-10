@@ -1118,6 +1118,11 @@ class Cado_NFS_toplevel(object):
         CADO_LAS_GPU_SIEVE=0. """
         if os.environ.get("CADO_LAS_GPU_SIEVE", "1") == "0":
             return 0
+        # a cluster whose server node has no GPU (or another number of
+        # them than the sieving nodes): the GPUs of a sieving host
+        e = os.environ.get("CADO_LAS_NGPU")
+        if e is not None and e.strip().isdigit():
+            return int(e)
         lib = getattr(self, "pathdict", {}).get("lib")
         if not lib:
             return 0
