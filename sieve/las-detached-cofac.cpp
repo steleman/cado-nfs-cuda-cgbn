@@ -87,6 +87,35 @@ static relation detached_cofac_inner(worker_thread * worker,
 
     las.cofac_stats.success(cof_bitsize);
 
+    /* The common case only prints the relation: format it directly
+     * (cofac_standalone::format_relation, the same text), instead of
+     * building a relation with two mpz per prime, sorting and
+     * printing those. That was about a sixth of las's CPU time with
+     * the GPU siever (c140), which the CPU must keep up with on faster
+     * GPUs. */
+    if (!las.suppress_duplicates && las.galois == nullptr
+            && !dlp_descent && !cur.trace_on_spot()) {
+        std::string text;
+        text.reserve(256);
+        if (cur.format_relation(aux.doing, text)) {
+            nfs_aux::abpair_t const ab(cur.a, cur.b);
+            const bool is_new_rel = rel_hash.locked()->insert(ab).second;
+            std::string line;
+            if (prepend_relation_time) {
+                std::ostringstream os;
+                os << "(" << seconds() - tt_qstart << ") ";
+                line = os.str();
+            }
+            if (!is_new_rel)
+                line += "# DUP ";
+            line += text;
+            line += '\n';
+            rep.reports ++;
+            verbose_fmt_print(0, 1, "{}", line);
+            return {};
+        }
+    }
+
     relation rel = cur.get_relation(aux.doing);
 
     if (cur.trace_on_spot()) {

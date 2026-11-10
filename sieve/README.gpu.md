@@ -111,6 +111,33 @@ pays ~0.3 s to start): c120 sieving 7.5 -> 5.4 min.
   three-large-prime candidates).
 - Relations identical to the CPU in every run below.
 
+## CPU time per special-q (Nov 2026)
+
+With the GPU sieving, the CPU's share is what a faster GPU waits on when
+a node has few threads per GPU (a B200 node: ~28 threads per GPU, with a
+GPU several times this one). Profile of the c140 benchmark (25000 q,
+`Machine,16,2`), CPU samples of las:
+
+| Part | Share |
+| --- | ---: |
+| writing relations (`get_relation`, `compress`, `operator<<`) | ~23% before, ~6% after |
+| norm set-up per special-q (`lognorm_smart`: real roots of polynomials, double) | ~13-17% |
+| GPU sieve host side (`las_sieve_gpu_sieve`, launches) | ~11-14% |
+| survivors: trial division, norms (`cofactoring_sync`) | ~15% |
+| system time: futex (thread pool, GPU waits), per-thread CPU clocks | 4-5 s of ~20 s |
+
+- **Relations are written directly** (`cofac_standalone::format_relation`):
+  the primes as 64-bit integers, sorted, printed in hex, instead of a
+  `relation` with two `mpz` per prime (the root is not printed),
+  `compress()` copying them, and `mpz_get_str`. Taken when no duplicate
+  check (`-dup`), no Galois and no descent, all values within 64 bits;
+  otherwise the old code. Output byte-identical: the 227,192 relations of
+  the benchmark, sorted, equal the old binary's. CPU (user) 16.1-16.4 s
+  -> 15.1 s; wall unchanged (GPU-bound here).
+- A different allocator (jemalloc, tcmalloc) changed nothing.
+- The norm set-up iterates its root finding to the last bit; anything
+  faster would change the norms, and so the relations. Left as is.
+
 ## Results (one RTX PRO 4500 Blackwell, i9 32 threads)
 
 c120 polynomial and parameters (I = 12, two large primes), special-q
