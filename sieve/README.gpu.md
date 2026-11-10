@@ -318,3 +318,17 @@ lsg_large does. GPU sieve check 0 mismatches at I=12..15; relations
 identical. Machine,16,2: c140 (25000 q) 6.76 -> 5.84 s (-13.7%), c120
 I=12 (30000 q) 2.75 -> 2.65 s. The slab default (2^23 at c140, 2^22 at
 c120) is still the best or within 2%.
+
+### Resieving a slab and sieving the next in one pass (Nov 2026)
+
+At c140 a lattice has about three points a slab, and lsg_resieve_large
+(210 us a call) cost nearly what lsg_large did (249 us): both were mostly
+the work per lattice. lsg_resieve_sieve resieves slab s and goes on to
+sieve slab s+1 into its cleared sums, so that per-lattice work is done
+once a slab; it writes the position at the start of slab s+1, which the
+next pass resieves from, and leaves its input alone, so an overflow redo
+(the sums cleared again) is exact. The first slab is still sieved by
+lsg_large, the last resieved by lsg_resieve_large; the check mode (no
+resieving) is unchanged. Relations identical. Machine,16,2: c140 5.71 ->
+5.63 s, c120 I=12 2.63 -> 2.59 s, I=14 (32 slabs) 6.04 -> 5.59 s.
+CADO_LAS_GPU_FUSE=0 keeps the separate passes.

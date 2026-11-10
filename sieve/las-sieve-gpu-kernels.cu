@@ -629,6 +629,59 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     }
 }
 
+/* lsg_resieve_large on the slab [lo, hi), then lsg_large on the next one
+ * [hi, hi2) (its sums SS2, cleared): at c140 a lattice has about three
+ * points a slab, so both passes were mostly the work per lattice (its
+ * position and steps); this pays it once a slab instead of twice. x_next
+ * gets the position at hi: the start of the next slab, which the next
+ * pass resieves from. x_cur is not written, so the pass can be redone
+ * (after an overflow, with SS2 cleared again). */
+__global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
+        const uint64_t * x_cur, const lsg_cst * cst, uint64_t * x_next,
+        uint64_t lo, uint64_t hi, uint64_t hi2,
+        const uint32_t * bitmap, const uint32_t * summary, int glog,
+        uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
+        uint32_t * nhits, uint32_t cap, uint32_t * SS2)
+{
+    __shared__ uint32_t sum_sh[SUMMARY_WORDS];
+    for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
+    __syncthreads();
+    uint32_t const maskI = (1u << Q.logI) - 1;
+    uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
+    for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
+            t += gridDim.x * blockDim.x) {
+        uint64_t const x = x_cur[t];
+        if (x >= hi2) {
+            x_next[t] = x;
+            continue;
+        }
+        lsg_cst const C = cst[t];
+        lfg_state st;
+        load_walk(st, x, C);
+        for (; st.x < hi; step(st, maskI)) {
+            uint64_t const y = st.x - lo;
+            uint64_t const g = y >> glog;
+            if (!((sum_sh[g >> 5] >> (g & 31)) & 1)) continue;
+            if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1)) continue;
+            uint32_t const k = atomicAdd(nhits, 1u);
+            if (k < cap) {
+                lfg_lat const L = lats[t].L;
+                lsg_hit_large h;
+                h.x = (uint32_t) st.x; h.slice = L.slice; h.hint = L.hint; h.side = side;
+                h.p = L.p;
+                hits[k] = h;
+            }
+        }
+        x_next[t] = st.x;
+        uint32_t const add = C.bound_warp >> 24;
+        for (; st.x < hi2; step(st, maskI))
+            if (st.x & even_mask) {
+                uint64_t const y = st.x - hi;
+                atomicAdd(&SS2[y >> 1], add << (16 * (y & 1)));
+            }
+    }
+}
+
 /* the primes of the hits, keyed by position and side, for the cofactor
  * filter: (x << 33) | (side << 32) | p */
 __global__ void lsg_hit_keys(const lsg_hit_large * hl, uint32_t nl,
@@ -835,6 +888,13 @@ void lsg_table_free(struct lsg_table * t)
     delete t;
 }
 
+/* the environment variable is set to 0 */
+static bool getenv_flag_off(const char * name)
+{
+    const char * e = getenv(name);
+    return e && strcmp(e, "0") == 0;
+}
+
 /* the environment variable is set to something other than 0 */
 static bool getenv_flag(const char * name)
 {
@@ -1009,8 +1069,12 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     }
     uint32_t done[3] = { 0, 0, 0 };   /* survivors, large hits, small hits so far */
 
+    /* the resieving of a slab and the sieving of the next in one pass
+     * (lsg_resieve_sieve); CADO_LAS_GPU_FUSE=0: separately */
+    bool const fuse = want_out && !getenv_flag_off("CADO_LAS_GPU_FUSE");
     for (size_t lo = 0; lo < area; lo += slab) {
         size_t const hi = std::min(area, lo + slab);
+        size_t const hi2 = std::min(area, hi + slab);   /* the next slab's end */
         size_t const npos = hi - lo;
         uint32_t const j_lo = (uint32_t) (lo >> logI);
         uint32_t const nrows = (uint32_t) (npos >> logI);
@@ -1028,6 +1092,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 lsg_norms<<<(nrows + 63) / 64, 64, 0, c->stream>>>(norms, sd.norm,
                         G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
             }
+            /* with fusing, the previous slab's resieving pass did this
+             * slab's sums already */
+            if (!(fuse && !first)) {
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
             /* the table's lattices, then this q's: x and cst in that order;
              * without a resieving pass, lsg_large writes x_next itself */
@@ -1043,6 +1110,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         c->d_lats[side], (uint32_t) nlat[side], Q, first,
                         xc + ntab[side], cs + ntab[side], xn ? xn + ntab[side] : nullptr,
                         lo, hi, SS);
+            }
             lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
                     c->d_small[side], (uint32_t) sd.nsmall, nwe[side], logI, lo, SS, norms,
                     c->d_S[side]);
@@ -1076,6 +1144,22 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                     auto const rl_blocks = [&](size_t nn) {
                         return (unsigned) std::min<size_t>((nn + 255) / 256, 8 * (size_t) c->nsm);
                     };
+                    if (fuse && hi < area) {
+                        /* and the next slab's sieving, into its cleared sums */
+                        uint32_t * const SS2 = c->d_SS[side];
+                        CK(cudaMemsetAsync(SS2, 0, (hi2 - hi) / 2 * sizeof(uint32_t), c->stream));
+                        if (ntab[side])
+                            lsg_resieve_sieve<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
+                                    sd.table->d, (uint32_t) ntab[side], Q, xc, cs, xn,
+                                    lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
+                                    side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
+                        if (nlat[side])
+                            lsg_resieve_sieve<<<rl_blocks(nlat[side]), 256, 0, c->stream>>>(
+                                    c->d_lats[side], (uint32_t) nlat[side], Q,
+                                    xc + ntab[side], cs + ntab[side], xn + ntab[side],
+                                    lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
+                                    side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
+                    } else {
                     if (ntab[side])
                         lsg_resieve_large<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
                                 sd.table->d, (uint32_t) ntab[side], Q, xc, cs, xn, lo, hi,
@@ -1087,6 +1171,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                                 xc + ntab[side], cs + ntab[side], xn + ntab[side], lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
+                    }
                     if (sd.nsmall && c->cap_surv > done[0])
                         lsg_resieve_small<<<(unsigned) ((c->cap_surv - done[0] + 3) / 4), 128, 0, c->stream>>>(
                                 c->d_surv + done[0], c->d_counts, done[0], (uint32_t) c->cap_surv,
