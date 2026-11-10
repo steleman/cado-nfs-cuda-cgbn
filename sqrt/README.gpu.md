@@ -86,3 +86,18 @@ wall 2.3 -> 2.1 s: reading the relations is the rest.
 Fixed on the way: bwc.pl's GPU block size 128 on tiny matrices (the c40
 QS test hung in prep), and `full_p30`'s expected checksum (another, valid,
 log base since the polyselect_ropt sieve fix).
+
+## Several GPUs (Nov 2026)
+
+sqrt runs alone after the sieving, its dependencies in threads (cado-nfs.py:
+up to 4 at a time). Each thread now uses one of the node's GPUs in turn
+(all visible GPUs; one if CADO_SQRT_GPU_DEVICE or an MPI / Slurm local
+rank gives it), with the constants and twiddle tables on each GPU, instead
+of all threads sharing one GPU. On an 8-GPU node (B200), 4 dependencies
+run on 4 GPUs. `CADO_SQRT_GPU_VERBOSE=1` reports the number of GPUs.
+
+Tested on the single GPU with `CADO_GPU_SIMULATE_NDEV=4` (4 logical GPUs
+on the device, each with its own tables): c120, 4 dependencies at a time,
+the same results (the factors from one dependency, three failed) in
+10.5 s, like the 1-GPU run (10.6 s), since all share the one card. Not
+tested on several real GPUs.

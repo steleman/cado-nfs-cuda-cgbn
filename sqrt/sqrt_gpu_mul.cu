@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -210,12 +212,19 @@ __global__ void crt_kernel(uint64_t * out, const uint64_t * A, size_t N, size_t 
 /* ---- host ---- */
 
 namespace {
-/* shared: the primes, the twiddle tables */
+/* shared: the primes, the twiddle tables.
+ * The GPUs: every visible one (sqrt runs alone, after the sieving), each
+ * thread (one dependency) on one of them in turn; one if a device is
+ * given (CADO_SQRT_GPU_DEVICE, MPI or Slurm local rank).
+ * CADO_GPU_SIMULATE_NDEV=n makes n logical GPUs on the physical ones
+ * (testing). */
 struct state_t {
     bool ok = false;
-    int device = 0;
+    std::vector<int> devs;      /* logical GPU -> physical device */
     prime_t pr[NP];
-    std::map<int, std::pair<uint64_t *, uint64_t *>> twiddles;  /* log2 N -> fwd, inv */
+    /* (logical GPU, log2 N) -> fwd, inv */
+    std::map<std::pair<int, int>, std::pair<uint64_t *, uint64_t *>> twiddles;
+    std::atomic<unsigned> next_dev { 0 };
     std::mutex lock;            /* for twiddles and the counters */
     double seconds = 0;
     unsigned long calls = 0;
@@ -226,6 +235,8 @@ state_t S;
  * threads run at the same time */
 struct thread_ctx {
     bool init = false;
+    int dev = 0;                /* logical GPU */
+    int pdev = 0;               /* its device */
     cudaStream_t stream;
     uint64_t * d_a = nullptr; uint64_t * d_A = nullptr; uint64_t * d_B = nullptr;
     uint64_t * d_out = nullptr;
@@ -234,7 +245,7 @@ struct thread_ctx {
     uint64_t * d_w = nullptr;
     ~thread_ctx() {
         if (!init) return;
-        cudaSetDevice(S.device);
+        cudaSetDevice(pdev);
         cudaFree(d_a); cudaFree(d_A); cudaFree(d_B); cudaFree(d_out);
         cudaFree(d_w); cudaFreeHost(h_out);
         cudaStreamDestroy(stream);
@@ -245,7 +256,9 @@ thread_ctx & ctx()
     static thread_local thread_ctx c;
     if (!c.init) {
         c.init = true;
-        CK(cudaSetDevice(S.device));
+        c.dev = (int) (S.next_dev++ % S.devs.size());
+        c.pdev = S.devs[c.dev];
+        CK(cudaSetDevice(c.pdev));
         CK(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
         CK(cudaMalloc(&c.d_w, NP * sizeof(uint64_t)));
     }
@@ -267,9 +280,21 @@ int sgm_init(void)
         const char * e = getenv("CADO_SQRT_GPU_DEVICE");
         if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
         if (!e) e = getenv("SLURM_LOCALID");
-        S.device = (e ? atoi(e) : cado_gpu_claim("sqrt", ndev)) % ndev;
-        CK(cudaSetDevice(S.device));
-        if (!cado_cuda_can_run("sqrt GPU multiplication")) return;
+        std::vector<int> cand;
+        if (e) {
+            cand.push_back(atoi(e) % ndev);
+        } else {
+            int n = ndev;
+            if (const char * sim = getenv("CADO_GPU_SIMULATE_NDEV"))
+                if (atoi(sim) > 0) n = atoi(sim);
+            for (int k = 0; k < n; k++) cand.push_back(k % ndev);
+        }
+        for (int d : cand) {
+            CK(cudaSetDevice(d));
+            if (cado_cuda_can_run("sqrt GPU multiplication"))
+                S.devs.push_back(d);
+        }
+        if (S.devs.empty()) return;
         /* the three largest primes c 2^40 + 1 below 2^62 */
         int k = 0;
         for (uint64_t c = (((uint64_t) 1 << 62) - 1) >> LOG2_MAX; k < NP; c--) {
@@ -288,7 +313,7 @@ int sgm_init(void)
             while (powmod_h(g, (p - 1) / 2, p) == 1) g++;
             P.w0 = powmod_h(g, c, p);
         }
-        CK(cudaMemcpyToSymbol(c_pr, S.pr, sizeof(S.pr)));
+        /* the constants on every device used */
         crt_t C;
         const uint64_t p1 = S.pr[0].p, p2 = S.pr[1].p, p3 = S.pr[2].p;
         C.p1_inv_mod_p2R = to_mont_h(powmod_h(p1 % p2, p2 - 2, p2), p2);
@@ -298,7 +323,14 @@ int sgm_init(void)
         const unsigned __int128 pp = (unsigned __int128) p1 * p2;
         C.p1p2[0] = (uint64_t) pp;
         C.p1p2[1] = (uint64_t) (pp >> 64);
-        CK(cudaMemcpyToSymbol(c_crt, &C, sizeof(C)));
+        std::vector<int> done;
+        for (int d : S.devs) {
+            if (std::find(done.begin(), done.end(), d) != done.end()) continue;
+            done.push_back(d);
+            CK(cudaSetDevice(d));
+            CK(cudaMemcpyToSymbol(c_pr, S.pr, sizeof(S.pr)));
+            CK(cudaMemcpyToSymbol(c_crt, &C, sizeof(C)));
+        }
         S.ok = true;
     });
     return S.ok;
@@ -307,10 +339,11 @@ int sgm_init(void)
 /* the tables for N = 2^lg (made once, under the lock) */
 static std::pair<const uint64_t *, const uint64_t *> twiddles(int lg)
 {
+    thread_ctx & c = ctx();     /* the calling thread's GPU */
     std::lock_guard<std::mutex> g(S.lock);
-    auto it = S.twiddles.find(lg);
+    auto const key = std::make_pair(c.dev, lg);
+    auto it = S.twiddles.find(key);
     if (it != S.twiddles.end()) return it->second;
-    thread_ctx & c = ctx();
     const size_t N = (size_t) 1 << lg, half = N / 2;
     uint64_t * f, * iv;
     CK(cudaMalloc(&f, NP * half * sizeof(uint64_t) + 8));
@@ -331,7 +364,7 @@ static std::pair<const uint64_t *, const uint64_t *> twiddles(int lg)
         twiddle_kernel<<<grid, 256, 0, c.stream>>>(iv, half, c.d_w);
         CK(cudaStreamSynchronize(c.stream));
     }
-    return S.twiddles[lg] = { f, iv };
+    return S.twiddles[key] = { f, iv };
 }
 
 static double now()
@@ -356,8 +389,8 @@ void sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
         const uint64_t * b, size_t nb)
 {
     const double t0 = now();
-    CK(cudaSetDevice(S.device));
     thread_ctx & c = ctx();
+    CK(cudaSetDevice(c.pdev));
     const size_t nr = na + nb;
     int lg = 1;
     while (((size_t) 1 << lg) < nr) lg++;
@@ -425,6 +458,11 @@ void sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
     std::lock_guard<std::mutex> g(S.lock);
     S.calls++;
     S.seconds += now() - t0;
+}
+
+int sgm_ngpu(void)
+{
+    return (int) S.devs.size();
 }
 
 void sgm_stats(double * seconds, unsigned long * calls)

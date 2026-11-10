@@ -28,6 +28,8 @@ void sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
         const uint64_t * b, size_t nb);
 
 void sgm_stats(double * seconds, unsigned long * calls);
+/* the number of GPUs used (logical ones with CADO_GPU_SIMULATE_NDEV) */
+int sgm_ngpu(void);
 
 #ifdef __cplusplus
 }

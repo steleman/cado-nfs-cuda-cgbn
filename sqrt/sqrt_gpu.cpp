@@ -66,8 +66,9 @@ void sqrt_gpu_report ()
     double sec;
     unsigned long calls;
     sgm_stats (&sec, &calls);
-    fprintf (stderr, "# sqrt GPU: %lu products of >= %zu limbs in %.2f s\n",
-             calls, cado_mpz_mul_hook_threshold, sec);
+    fprintf (stderr, "# sqrt GPU: %lu products of >= %zu limbs in %.2f s"
+             " on %d GPU(s)\n",
+             calls, cado_mpz_mul_hook_threshold, sec, sgm_ngpu ());
 }
 
 #else
