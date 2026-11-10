@@ -278,7 +278,8 @@ process_bucket_region_run::process_bucket_region_run(
     }
 
     SS = tws.SS;
-    memset(SS, 0, BUCKET_REGION);
+    /* SS is cleared in operator()(), the only user: the GPU siever's
+     * regions (run_gpu) do not need it */
 
     do_resieve = ws.conf.needs_resieving();
 }
@@ -939,6 +940,8 @@ void process_bucket_region_run::operator()() {/*{{{*/
     auto tt = worker->trace(chronograms::PBR(
                 first_region0_index / ws.nb_buckets[1],
                 bucket_relative_index));
+
+    memset(SS, 0, BUCKET_REGION);
 
     int const nsides = (int) sides.size();
 

@@ -497,6 +497,57 @@ __global__ void lsg_hit_keys(const lsg_hit_large * hl, uint32_t nl,
     }
 }
 
+/* after the cofactor filter: the kept survivors, sorted by position, and
+ * only the hits at them, so that the host gets no more than it uses.
+ * Keys (x << 32) | (S0 << 24) | (S1 << 16), UINT64_MAX for a dropped one;
+ * counts[0] = the number kept. */
+__global__ void lsg_pack_kept(const lsg_survivor * surv, uint32_t n,
+        uint64_t * keys, uint32_t * counts)
+{
+    uint32_t const k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    lsg_survivor const v = surv[k];
+    if (v.pad) {
+        keys[k] = UINT64_MAX;
+        return;
+    }
+    keys[k] = ((uint64_t) v.x << 32) | ((uint64_t) v.S[0] << 24) | ((uint64_t) v.S[1] << 16);
+    atomicAdd(counts, 1u);
+}
+
+__global__ void lsg_unpack_kept(const uint64_t * keys, const uint32_t * counts,
+        lsg_survivor * surv)
+{
+    uint32_t const k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= counts[0]) return;
+    uint64_t const e = keys[k];
+    lsg_survivor v;
+    v.x = (uint32_t) (e >> 32); v.S[0] = (uint8_t) (e >> 24); v.S[1] = (uint8_t) (e >> 16);
+    v.pad = 0;
+    surv[k] = v;
+}
+
+__device__ __forceinline__ bool lsg_is_kept(const uint64_t * keys, uint32_t n, uint32_t x)
+{
+    uint32_t lo = 0, hi = n;
+    while (lo < hi) {
+        uint32_t const mid = (lo + hi) / 2;
+        if ((uint32_t) (keys[mid] >> 32) < x) lo = mid + 1; else hi = mid;
+    }
+    return lo < n && (uint32_t) (keys[lo] >> 32) == x;
+}
+
+template<typename H>
+__global__ void lsg_keep_hits(const H * in, uint32_t n, const uint64_t * keys,
+        const uint32_t * counts, H * out, uint32_t * nout)
+{
+    uint32_t const k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    H const h = in[k];
+    if (!lsg_is_kept(keys, counts[0], h.x)) return;
+    out[atomicAdd(nout, 1u)] = h;
+}
+
 /* a warp per survivor, its lanes over the small sieve entries (one
  * thread per survivor left most of the GPU idle: 8% occupancy) */
 /* the survivors are surv[0 .. min(*count, cap_surv) - first): their
@@ -557,6 +608,11 @@ struct lsg_ctx {
     /* the cofactor filter: hit keys (sorted into keys2), CUB's scratch,
      * the trial division primes */
     uint64_t * d_keys = nullptr, * d_keys2 = nullptr; size_t cap_keys = 0;
+    /* and the compaction after it */
+    uint64_t * d_skeys = nullptr, * d_skeys2 = nullptr; size_t cap_skeys = 0;
+    lsg_hit_large * d_hl2 = nullptr; size_t cap_hl2 = 0;
+    lsg_hit_small * d_hs2 = nullptr; size_t cap_hs2 = 0;
+    uint32_t * d_kcounts = nullptr, * h_kcounts = nullptr;
     void * d_cub = nullptr; size_t cap_cub = 0;
     uint32_t * d_td[2] = { nullptr, nullptr }; size_t cap_td[2] = { 0, 0 };
     uint64_t td_version = 0;
@@ -674,6 +730,8 @@ void lsg_ctx_free(struct lsg_ctx * c)
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
     cudaFree(c->d_accept);
     cudaFree(c->d_keys); cudaFree(c->d_keys2); cudaFree(c->d_cub);
+    cudaFree(c->d_skeys); cudaFree(c->d_skeys2); cudaFree(c->d_hl2); cudaFree(c->d_hs2);
+    cudaFree(c->d_kcounts); cudaFreeHost(c->h_kcounts);
     cudaFree(c->d_td[0]); cudaFree(c->d_td[1]);
     cudaFree(c->d_surv); cudaFree(c->d_hl); cudaFree(c->d_hs);
     cudaFreeHost(c->h_counts); cudaFreeHost(c->h_surv); cudaFreeHost(c->h_hl);
@@ -901,6 +959,52 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         lsg_cofilter_launch(c->stream, P, c->d_surv, done[0], c->d_keys2,
                 nkeys, logI);
         CK(cudaGetLastError());
+
+        /* keep only the survivors not rejected, and their hits */
+        uint32_t const ns = done[0];
+        if (ns + 1 > c->cap_skeys) {
+            cudaFree(c->d_skeys); cudaFree(c->d_skeys2);
+            c->cap_skeys = ns + ns / 4 + 1024;
+            CK(cudaMalloc(&c->d_skeys, c->cap_skeys * sizeof(uint64_t)));
+            CK(cudaMalloc(&c->d_skeys2, c->cap_skeys * sizeof(uint64_t)));
+        }
+        grow(c->d_hl2, c->cap_hl2, done[1] + 1);
+        grow(c->d_hs2, c->cap_hs2, done[2] + 1);
+        if (!c->d_kcounts) {
+            CK(cudaMalloc(&c->d_kcounts, 4 * sizeof(uint32_t)));
+            CK(cudaMallocHost(&c->h_kcounts, 4 * sizeof(uint32_t)));
+        }
+        CK(cudaMemsetAsync(c->d_kcounts, 0, 4 * sizeof(uint32_t), c->stream));
+        lsg_pack_kept<<<(ns + 255) / 256, 256, 0, c->stream>>>(c->d_surv, ns,
+                c->d_skeys, c->d_kcounts);
+        need = 0;
+        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, c->d_skeys, c->d_skeys2,
+                    (int) ns, 0, 64, c->stream));
+        if (need > c->cap_cub) {
+            cudaFree(c->d_cub);
+            c->cap_cub = need + need / 4;
+            CK(cudaMalloc(&c->d_cub, c->cap_cub));
+        }
+        have = c->cap_cub;
+        CK(cub::DeviceRadixSort::SortKeys(c->d_cub, have, c->d_skeys, c->d_skeys2,
+                    (int) ns, 0, 64, c->stream));
+        lsg_unpack_kept<<<(ns + 255) / 256, 256, 0, c->stream>>>(c->d_skeys2,
+                c->d_kcounts, c->d_surv);
+        if (done[1])
+            lsg_keep_hits<<<(done[1] + 255) / 256, 256, 0, c->stream>>>(c->d_hl,
+                    done[1], c->d_skeys2, c->d_kcounts, c->d_hl2, c->d_kcounts + 1);
+        if (done[2])
+            lsg_keep_hits<<<(done[2] + 255) / 256, 256, 0, c->stream>>>(c->d_hs,
+                    done[2], c->d_skeys2, c->d_kcounts, c->d_hs2, c->d_kcounts + 2);
+        CK(cudaGetLastError());
+        CK(cudaMemcpyAsync(c->h_kcounts, c->d_kcounts, 3 * sizeof(uint32_t),
+                    cudaMemcpyDeviceToHost, c->stream));
+        lsg_wait(c);
+        done[0] = c->h_kcounts[0];
+        done[1] = c->h_kcounts[1];
+        done[2] = c->h_kcounts[2];
+        std::swap(c->d_hl, c->d_hl2); std::swap(c->cap_hl, c->cap_hl2);
+        std::swap(c->d_hs, c->d_hs2); std::swap(c->cap_hs, c->cap_hs2);
     }
     /* the copies below are ordered after the kernels on the stream */
     CK(cudaEventRecord(e1, c->stream));
