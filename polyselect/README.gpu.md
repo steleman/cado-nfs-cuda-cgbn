@@ -219,3 +219,19 @@ GPU, and the helper is one more thread per process (48 on 32 hardware
 threads). A faster GPU does not change that, so it was not kept. The c140
 size optimization (457 s here, CPU-bound) stays on the CPU; on the
 RTX PRO 6000 it would be about a quarter of the total (estimate).
+
+## Size optimization on the CPU: inline FMA (Nov 2026)
+
+On GPUs with slow FP64 (RTX PRO 4500, RTX PRO 6000) the size optimization
+stays on the CPU, where about half its time is real root finding on
+double polynomials (`polynomial<double>::roots`: false position with
+Horner evaluations through `cado_math_aux::fma`). Without `-mfma` (the
+default build, no FP contraction) each `fma` was a call into libm through
+the PLT (~9% of the samples). `cado_math_aux::fma` for double and float
+now issues `vfmadd213sd/ss` inline when the CPU has FMA (checked once
+with `__builtin_cpu_supports`), else `std::fma` as before. A fused
+multiply-add is correctly rounded either way, so results are the same:
+the c140 work unit (P 125000, 1 ad, `-t 2`) gives the same output, size
+optimization 40.2 s -> 37.6 s, wall 44.1 s -> 41.7 s (A/B, 2 runs
+each). las's per-special-q norm set-up uses the same code: c140
+benchmark relations identical, user CPU ~1% lower (within noise).
