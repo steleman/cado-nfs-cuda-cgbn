@@ -212,6 +212,36 @@ for my $k (keys %$param_defaults) {
         chomp $ngpu;
         $ngpu = 0 unless defined($ngpu) && $ngpu =~ /^\d+$/;
     }
+    # Several nodes (hosts=, hostfile=, or a Slurm allocation): one MPI
+    # job per GPU of every node. CADO_BWC_GPUS_PER_NODE gives the GPUs of
+    # a node, for instance when bwc.pl is started on a node that has none
+    # (cado-nfs.py's server); it defaults to this node's.
+    my $nnodes = 0;
+    {
+        my %h;
+        if (defined(my $hv = $param->{'hosts'})) {
+            for my $x (ref $hv eq 'ARRAY' ? @$hv : ($hv)) {
+                $h{$_}=1 for grep { /\S/ } split(',', $x);
+            }
+        } elsif (defined(my $hf = $param->{'hostfile'})) {
+            if (open my $fh, '<', $hf) {
+                while (<$fh>) {
+                    s/#.*//; s/^\s+//; s/\s.*//s;
+                    s/:.*//;            # node:slots
+                    $h{$_}=1 if length $_;
+                }
+                close $fh;
+            }
+        } elsif (($ENV{'SLURM_JOB_NUM_NODES'} // '') =~ /^(\d+)$/) {
+            $h{$_}=1 for (1..$1);
+        }
+        $nnodes = scalar keys %h;
+    }
+    my $gpn = $ngpu;
+    if (($ENV{'CADO_BWC_GPUS_PER_NODE'} // '') =~ /^(\d+)$/ && $want) {
+        $gpn = $1;
+        $ngpu = $gpn if !$ngpu;
+    }
     if ($gpu eq '1' && !$ngpu) {
         die "gpu=1 but no usable GPU (or no cuda matmul backend in this build)\n";
     }
@@ -220,7 +250,12 @@ for my $k (keys %$param_defaults) {
         $param->{'mm_impl'} = 'cuda';
         my $jobs = 1;
         $jobs *= $_ for (split /x/, $param->{'mpi'});
-        if ($jobs == 1 && $ngpu > 1 && $mpiexec ne '') {
+        if ($jobs == 1 && $nnodes > 1 && $gpn >= 1 && $mpiexec ne '') {
+            # several nodes: a job per GPU on each (bwc.pl maps the jobs
+            # by node, each takes the GPU of its local rank)
+            $param->{'mpi'} = $nnodes * $gpn;
+            $param->{'thr'} = 1;
+        } elsif ($jobs == 1 && $ngpu > 1 && $mpiexec ne '') {
             # MPI build: one job per GPU, so that the vectors stay on
             # the GPUs (exchanges through NCCL)
             $param->{'mpi'} = $ngpu;
@@ -252,7 +287,8 @@ for my $k (keys %$param_defaults) {
         {
             $param->{'m'} = $param->{'n'} = $param->{'simd'} = $gpu_block;
         }
-        print STDERR "## GPU: $ngpu device(s); mm_impl=cuda mpi=$param->{'mpi'} thr=$param->{'thr'}"
+        print STDERR "## GPU: " . ($nnodes > 1 ? "$gpn device(s) per node, $nnodes nodes" : "$ngpu device(s)")
+            . "; mm_impl=cuda mpi=$param->{'mpi'} thr=$param->{'thr'}"
             . " lingen_thr=$param->{'lingen_thr'}"
             . (defined($param->{'m'}) ? " m=$param->{'m'} n=$param->{'n'}" : "")
             . (defined($param->{'simd'}) ? " simd=$param->{'simd'}" : "")

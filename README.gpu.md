@@ -98,10 +98,28 @@ server, done by cado-nfs-client.py processes on any number of nodes:
   `CADO_LAS_NGPU=<GPUs of a sieving node>` for cado-nfs.py, and `-t` to a
   sieving node's threads. The layout assumes sieving nodes of one kind;
   for mixed nodes set `tasks.sieve.las.threads` by hand.
-- Linear algebra: `bwc.pl` with MPI, one job per GPU across the nodes
-  (`tasks.linalg.bwc.mpi=<rows>x<cols>` and an MPI host file), each job on
-  the GPU of its local rank, vectors exchanged with NCCL; filtering,
-  characters and sqrt run on the server node.
+- Linear algebra on several nodes: build with MPI (configure with
+  `MPI=1` in the environment; note that a later automatic reconfigure
+  without it turns MPI off again) and give the nodes:
+  `tasks.linalg.bwc.hosts=node1,node2,...` (or
+  `tasks.linalg.bwc.hostfile=<file>`, or run inside a Slurm allocation).
+  bwc.pl then runs one MPI job per GPU of every node (`mpi = nodes x
+  GPUs per node`, `thr=1`; Open MPI with `--map-by node`, each job on the
+  GPU of its local rank, vectors exchanged with NCCL). The GPUs per node
+  are the local node's, or `CADO_BWC_GPUS_PER_NODE` when bwc.pl starts on
+  a node without (or with other) GPUs, such as the server. An explicit
+  `tasks.linalg.bwc.mpi` is kept. Nodes need passwordless ssh between
+  them (Open MPI starts its daemons that way) and, for NCCL, a network it
+  can use (`NCCL_SOCKET_IFNAME`, InfiniBand); pass other variables to the
+  jobs with `mpi_extra_args="-x NAME"`. Filtering, characters and sqrt run
+  on the server node.
+
+  Tested on one machine only: `--show` gives `mpi=8 thr=1` and
+  `mpiexec -machinefile <2 hosts> --map-by node -n 8` for two nodes of 4
+  GPUs; the multi-job GPU path (mpi=2 on 2 simulated GPUs, NCCL) gives the
+  kernel in 23 s on the c75 matrix. Two node names for this machine make
+  Open MPI start the second over ssh, which has no keys here (a CPU-only
+  run fails the same way), so a real multi-node run is still to be done.
 
 Tested on one machine: a c75 with `--server` and four clients posing as
 two nodes of 1 GPU each (`CADO_CLIENT_HOST`, `CADO_CLIENT_NGPU`, test
