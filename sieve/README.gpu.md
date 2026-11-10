@@ -289,3 +289,14 @@ lsg_resieve_large 20%, small tiles 13%, cofactor filter 6%.
   2.75 -> 2.73 s: the norms kernel has few threads, and the other
   subjobs' kernels already filled the GPU while it ran.
   CADO_LAS_GPU_NORMS_ROW=1 uses the row kernel.
+
+### Slab size from the factor base too (Nov 2026)
+
+Each slab reads and writes every lattice's walk state, so the slab that
+balances that traffic against the L2 grows with the number of
+bucket-sieved entries. c140 parameters (I=13, 1.63 million entries on the
+two sides): 2^21 10.43 s, 2^22 7.62 s, **2^23 6.75 s**, 2^24 8.08 s, 2^25
+11.38 s (25000 q, Machine,16,2, relations identical); c120 (426,000
+entries): 2^22 best. The default adds half a power of 2 per doubling of
+the entries over 426,000 (rounded) to the L2-based value: c120 2^22,
+c140 2^23. `CADO_LAS_GPU_SLAB_LOG` still sets it outright.

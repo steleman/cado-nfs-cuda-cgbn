@@ -697,6 +697,7 @@ struct lsg_ctx {
     int device = 0;
     int nsm = 1;
     int slab_log = SLAB_LOG;    /* positions sieved at a time, log2 */
+    bool slab_log_set = false;  /* by CADO_LAS_GPU_SLAB_LOG */
     cudaStream_t stream;
     /* waits on the stream sleep on this event instead of spinning in
      * cudaStreamSynchronize: with a dozen subjobs per GPU, the spinning
@@ -838,7 +839,7 @@ struct lsg_ctx * lsg_ctx_create(void)
         if (l2 > 0)
             sl += (int) lround(log2((double) l2 / (64.0 * 1024 * 1024)));
         if (const char * e = getenv("CADO_LAS_GPU_SLAB_LOG"))
-            if (atoi(e) > 0) sl = atoi(e);
+            if (atoi(e) > 0) { sl = atoi(e); c->slab_log_set = true; }
         c->slab_log = std::max(SLAB_LOG_MIN, std::min(SLAB_LOG_MAX, sl));
     }
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
@@ -895,8 +896,22 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
 
     int const logI = Qi->logI;
     size_t const area = (size_t) Qi->J << logI;
-    /* slabs of whole rows (logI <= 16 < slab_log), whole tiles */
-    size_t const slab = std::min(area, (size_t) 1 << c->slab_log);
+    /* slabs of whole rows (logI <= 16 < slab_log), whole tiles. Every
+     * lattice's walk state is read and written for each slab, so a larger
+     * factor base wants larger slabs, the L2 smaller ones: half a power
+     * of 2 per doubling of the bucket-sieved entries, from the 426,000 of
+     * the c120 where 2^22 was best (c140: 1.63 million, best 2^23, 11%
+     * faster than 2^22; 2^21 and 2^24 slower) */
+    int slab_log = c->slab_log;
+    if (!c->slab_log_set) {
+        size_t nt = 0;
+        for (int side = 0; side < nsides; side++)
+            nt += sides[side].table ? sides[side].table->n : 0;
+        if (nt)
+            slab_log += (int) lround(0.5 * log2((double) nt / 426000.0));
+        slab_log = std::max(SLAB_LOG_MIN, std::min(SLAB_LOG_MAX, slab_log));
+    }
+    size_t const slab = std::min(area, (size_t) 1 << slab_log);
 
     lfg_qinfo Q {};
     Q.a0 = Qi->a0; Q.b0 = Qi->b0; Q.a1 = Qi->a1; Q.b1 = Qi->b1;
