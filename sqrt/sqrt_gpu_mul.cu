@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "sqrt_gpu_mul.h"
 
@@ -267,6 +268,7 @@ int sgm_init(void)
         if (!e) e = getenv("SLURM_LOCALID");
         S.device = (e ? atoi(e) : (int) getpid()) % ndev;
         CK(cudaSetDevice(S.device));
+        if (!cado_cuda_can_run("sqrt GPU multiplication")) return;
         /* the three largest primes c 2^40 + 1 below 2^62 */
         int k = 0;
         for (uint64_t c = (((uint64_t) 1 << 62) - 1) >> LOG2_MAX; k < NP; c--) {

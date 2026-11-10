@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "ropt_gpu_kernels.h"
 
@@ -112,6 +113,7 @@ struct rsg_ctx * rsg_ctx_create(void)
     if (!e) e = getenv("SLURM_LOCALID");
     c->device = (e ? atoi(e) : (int) getpid()) % ndev;
     CK(cudaSetDevice(c->device));
+    if (!cado_cuda_can_run("polyselect GPU root optimization")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
     return c;
 }

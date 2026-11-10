@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "facul-gpu-data.h"
 #include "facul-gpu-kernels.h"
@@ -1068,9 +1069,10 @@ struct fgpu_ctx * fgpu_create(int device)
         }
     }
     device %= ndev;
+    CK(cudaSetDevice(device));
+    if (!cado_cuda_can_run("las GPU cofactorization")) return nullptr;
     auto * c = new fgpu_ctx;
     c->device = device;
-    CK(cudaSetDevice(device));
     /* the batch thread waits for the GPU: let it sleep (fails harmlessly
      * if the context exists already) */
     if (cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync) != cudaSuccess)

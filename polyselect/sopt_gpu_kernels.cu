@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "sopt_gpu_kernels.h"
 
@@ -668,6 +669,7 @@ struct ssg_ctx * ssg_ctx_create(void)
     if (!e) e = getenv("SLURM_LOCALID");
     c->device = (e ? atoi(e) : (int) getpid()) % ndev;
     CK(cudaSetDevice(c->device));
+    if (!cado_cuda_can_run("polyselect GPU size optimization")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
     return c;
 }

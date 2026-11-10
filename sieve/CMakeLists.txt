@@ -161,7 +161,7 @@ if(HAVE_CUDA)
     add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu
         las-sieve-gpu-kernels.cu las-sieve-gpu-cofilter.cu)
     # CGBN (the cofactor filter)
-    target_include_directories(las_gpu_kernels PRIVATE /usr/local/include)
+    target_include_directories(las_gpu_kernels PRIVATE ${CGBN_INCLUDE_DIR})
     # the lognorms must use the CPU's double operations (no FMA there)
     set_source_files_properties(las-sieve-gpu-kernels.cu las-sieve-gpu-cofilter.cu
         PROPERTIES COMPILE_OPTIONS "-fmad=false")

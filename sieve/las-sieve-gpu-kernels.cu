@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "las-sieve-gpu-kernels.h"
 #include "las-sieve-gpu-cofilter.h"
@@ -701,6 +702,7 @@ struct lsg_ctx * lsg_ctx_create(void)
     if (!e) e = getenv("SLURM_LOCALID");
     c->device = (e ? atoi(e) : 0) % ndev;
     CK(cudaSetDevice(c->device));
+    if (!cado_cuda_can_run("las GPU siever")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
     {
         char const * sp = getenv("CADO_LAS_GPU_SPIN");

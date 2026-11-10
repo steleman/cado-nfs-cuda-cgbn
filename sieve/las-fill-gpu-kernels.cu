@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 #include <cub/device/device_scan.cuh>
 
 #include "las-fill-gpu-kernels.h"
@@ -197,6 +198,7 @@ struct lfg_ctx * lfg_ctx_create(void)
     if (!e) e = getenv("SLURM_LOCALID");
     c->device = (e ? atoi(e) : 0) % ndev;
     CK(cudaSetDevice(c->device));
+    if (!cado_cuda_can_run("las GPU bucket fill")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
     CK(cudaMallocHost(&c->h_nspec, sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_nspec, sizeof(uint32_t)));

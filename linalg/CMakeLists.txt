@@ -25,7 +25,7 @@ if(HAVE_CUDA)
     set_target_properties(characters_gpu PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)
-    target_include_directories(characters_gpu PRIVATE /usr/local/include)
+    target_include_directories(characters_gpu PRIVATE ${CGBN_INCLUDE_DIR})
     target_compile_options(characters_gpu PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
     target_link_libraries(characters_gpu PUBLIC CUDA::cudart)

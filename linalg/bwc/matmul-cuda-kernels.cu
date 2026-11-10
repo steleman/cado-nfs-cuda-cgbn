@@ -31,6 +31,7 @@
 #include "matmul-cuda-kernels.h"
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include <atomic>
 #include <cstdio>
@@ -260,6 +261,12 @@ extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
     M->nminor = nminor;
     M->words = words;
     CUDA_CHECK(cudaSetDevice(M->dev));
+    /* bwc chose mm_impl=cuda: there is no CPU fallback from here */
+    if (!cado_cuda_can_run("bwc cuda matmul")) {
+        fprintf(stderr, "# bwc: mm_impl=cuda cannot run on this GPU; rebuild"
+                " for it, or use another mm_impl\n");
+        exit(EXIT_FAILURE);
+    }
     size_t const vmax = (size_t) (nmajor > nminor ? nmajor : nminor) * words;
     CUDA_CHECK(cudaMalloc(&M->q, (qsize ? qsize : 1) * sizeof(uint32_t)));
     M->nitems = items.size();

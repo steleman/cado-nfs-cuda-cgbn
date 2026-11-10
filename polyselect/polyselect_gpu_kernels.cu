@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+#include "cado_cuda_check.cuh"
 
 #include "polyselect_gpu_kernels.h"
 
@@ -269,6 +270,7 @@ struct psg_ctx * psg_ctx_create(void)
      * the GPUs */
     c->device = (e ? atoi(e) : (int) getpid()) % ndev;
     CK(cudaSetDevice(c->device));
+    if (!cado_cuda_can_run("polyselect GPU collisions")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
     CK(cudaMalloc(&c->d_overflow, sizeof(unsigned int)));
     return c;
