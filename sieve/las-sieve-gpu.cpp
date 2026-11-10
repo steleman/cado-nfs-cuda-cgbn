@@ -561,7 +561,11 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
     stats_wall += wct_seconds() - t0;
     stats_calls++;
     stats_survivors += out.nsurv;
+    /* the GPU drops the rejected survivors (out.nrejected); pad is set
+     * on the ones it sends only if that is turned off */
+    nrejected += out.nrejected;
     stats_cof_rejected += nrejected;
+
     return true;
 }
 

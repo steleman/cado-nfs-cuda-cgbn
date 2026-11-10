@@ -97,8 +97,56 @@ struct row_writer {
     }
 };
 
+/* A row_writer for a segment of a row that other threads write the rest
+ * of: whole 16-byte chunks inside [lo, ...) are stored at once, the
+ * partial ones at the segment's ends byte by byte, so that the segments
+ * of a row never overwrite each other. */
+struct seg_writer {
+    uint8_t * base;     /* the row, 16-byte aligned */
+    uint32_t pos;       /* next position in the row */
+    uint32_t lo;        /* the segment's first position */
+    uint32_t buf[4];
+    __device__ __forceinline__ void store_bytes(uint32_t from, uint32_t to)
+    {
+        for (uint32_t k = from; k < to; k++)
+            base[k] = (uint8_t) (buf[(k & 15) >> 2] >> (8 * (k & 3)));
+    }
+    __device__ __forceinline__ void flush()
+    {
+        uint32_t const c = pos & ~15u;
+        if (c >= lo)
+            *(uint4 *) (base + c) = make_uint4(buf[0], buf[1], buf[2], buf[3]);
+        else
+            store_bytes(lo, c + 16);
+    }
+    __device__ __forceinline__ void put(uint8_t y)
+    {
+        uint32_t const k = pos & 15;
+        uint32_t & w = buf[k >> 2];
+        uint32_t const sh = 8 * (k & 3);
+        w = (w & ~(0xffu << sh)) | ((uint32_t) y << sh);
+        if (k == 15) flush();
+        pos++;
+    }
+    __device__ __forceinline__ void fill(uint8_t y, size_t n)
+    {
+        for ( ; n && (pos & 15) ; n--) put(y);
+        uint32_t const r = 0x01010101u * y;
+        for ( ; n >= 16 ; n -= 16, pos += 16)
+            *(uint4 *) (base + pos) = make_uint4(r, r, r, r);
+        for ( ; n ; n--) put(y);
+    }
+    /* the partial chunk at the end */
+    __device__ __forceinline__ void finish()
+    {
+        uint32_t const c = pos & ~15u;
+        if (c != pos) store_bytes(c > lo ? c : lo, pos);
+    }
+};
+
 /* fill_rat_inner for one row j, positions i0 .. i1 (the writer is at i0) */
-__device__ void fill_rat_row(row_writer & W, int i0, int i1, unsigned int j,
+template<typename W_t>
+__device__ void fill_rat_row(W_t & W, int i0, int i1, unsigned int j,
         double u0, double u1, double c, lsg_norm const & N)
 {
     double const offset = N.offset, modscale = N.modscale;
@@ -220,6 +268,60 @@ __global__ void lsg_norms(uint8_t * S, lsg_norm N, const double * G_end,
             Gi0 = Gi1;
         }
     }
+}
+/* The algebraic side (degree > 1): its rows are made of segments (the G
+ * equations) that fill_rat_row does each from scratch, so a thread per
+ * (segment, row) gives the bytes of lsg_norms, with chains several times
+ * shorter (lsg_norms was the largest kernel: c140, I=13, 551 us a launch
+ * on this side against 276 on the rational one). Thread t is segment
+ * t / nrows of row t % nrows: a warp has the same segment of 32 rows. */
+__global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
+        const double * G_eq, int logI, uint32_t j_lo, uint32_t nrows)
+{
+    uint64_t const t = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t const k = (uint32_t) (t / nrows), drow = (uint32_t) (t % nrows);
+    if (k >= N.nseg) return;
+    uint32_t const j = j_lo + drow;
+    int const I = 1 << logI;
+    int const i0 = -I / 2, i1 = I / 2;
+    uint8_t * const row = S + ((size_t) drow << logI);
+    if (j == 0) {
+        if (k) return;
+        row_writer W;
+        W.base = row; W.pos = 0;
+        W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
+        W.fill(255, 1 - i0);
+        W.put(N.origin);
+        W.fill(255, I - (1 - i0) - 1);
+        return;
+    }
+    double const dj = 0.0, di = 0.0;
+    double const jr = j + dj;
+    double mj1 = jr;
+    for (int d = N.degree; --d > 1;)
+        mj1 *= jr;
+    /* where segment k starts: the loop of lsg_norms, without the fills */
+    int Gi0 = i0;
+    for (uint32_t k2 = 0; k2 < k; k2++) {
+        double const x1 = jr * G_end[k2 + 1] - di;
+        int const Gi1 = (int) (x1 + (x1 >= 0));
+        if (Gi0 >= i1) return;
+        if (Gi1 > Gi0) Gi0 = min(Gi1, i1);
+    }
+    if (Gi0 >= i1) return;
+    double const r1 = G_end[k + 1];
+    double const e0 = G_eq[2 * k], e1 = G_eq[2 * k + 1];
+    double const x1 = jr * r1 - di;
+    int Gi1 = (int) (x1 + (x1 >= 0));
+    if (Gi1 <= Gi0) return;
+    Gi1 = min(Gi1, i1);
+    seg_writer W;
+    W.base = row;
+    W.pos = W.lo = (uint32_t) (Gi0 - i0);
+    W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
+    fill_rat_row(W, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
+            (e0 * dj + e1 * di) * mj1, N);
+    W.finish();
 }
 /* }}} */
 
@@ -619,6 +721,7 @@ struct lsg_ctx {
     lsg_hit_large * d_hl2 = nullptr; size_t cap_hl2 = 0;
     lsg_hit_small * d_hs2 = nullptr; size_t cap_hs2 = 0;
     uint32_t * d_kcounts = nullptr, * h_kcounts = nullptr;
+    size_t last_rejected = 0;   /* by the cofactor filter, this call */
     void * d_cub = nullptr; size_t cap_cub = 0;
     uint32_t * d_td[2] = { nullptr, nullptr }; size_t cap_td[2] = { 0, 0 };
     uint64_t td_version = 0;
@@ -688,6 +791,13 @@ void lsg_table_free(struct lsg_table * t)
     if (!t) return;
     cudaFree(t->d);
     delete t;
+}
+
+/* the environment variable is set to something other than 0 */
+static bool getenv_flag(const char * name)
+{
+    const char * e = getenv(name);
+    return e && strcmp(e, "0") != 0;
 }
 
 /* everything queued on c->stream so far is done */
@@ -770,6 +880,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         const struct lsg_cofilter * cof)
 {
     CK(cudaSetDevice(c->device));
+    c->last_rejected = 0;
     if (accept && accept_version != c->accept_version) {
         if (!c->d_accept)
             CK(cudaMalloc(&c->d_accept, 65536 / 8));
@@ -852,8 +963,14 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             uint8_t * const norms = c->d_norms[side];
             uint32_t * const SS = c->d_SS[side];
             double * const G = c->d_Gs[side];
-            lsg_norms<<<(nrows + 63) / 64, 64, 0, c->stream>>>(norms, sd.norm,
-                    G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+            if (sd.norm.degree > 1 && sd.norm.nseg > 1 && !getenv_flag("CADO_LAS_GPU_NORMS_ROW")) {
+                size_t const nt = (size_t) sd.norm.nseg * nrows;
+                lsg_norms_alg<<<(unsigned) ((nt + 63) / 64), 64, 0, c->stream>>>(norms,
+                        sd.norm, G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+            } else {
+                lsg_norms<<<(nrows + 63) / 64, 64, 0, c->stream>>>(norms, sd.norm,
+                        G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+            }
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
             lfg_state * const sin = first ? nullptr : c->d_st[side][0];
             lfg_state * const sout = c->d_st[side][1];
@@ -1022,6 +1139,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         CK(cudaMemcpyAsync(c->h_kcounts, c->d_kcounts, 3 * sizeof(uint32_t),
                     cudaMemcpyDeviceToHost, c->stream));
         lsg_wait(c);
+        c->last_rejected = done[0] - c->h_kcounts[0];
         done[0] = c->h_kcounts[0];
         done[1] = c->h_kcounts[1];
         done[2] = c->h_kcounts[2];
@@ -1043,6 +1161,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         if (ns) CK(cudaMemcpyAsync(c->h_hs, c->d_hs, ns * sizeof(lsg_hit_small),
                     cudaMemcpyDeviceToHost, c->stream));
         out->surv = c->h_surv; out->nsurv = nsurv;
+        out->nrejected = c->last_rejected;
         out->large = c->h_hl; out->nlarge = nl;
         out->small = c->h_hs; out->nsmall = ns;
     }

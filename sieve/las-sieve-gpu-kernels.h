@@ -100,6 +100,7 @@ struct lsg_out {
     const struct lsg_survivor * surv; size_t nsurv;
     const struct lsg_hit_large * large; size_t nlarge;
     const struct lsg_hit_small * small; size_t nsmall;
+    size_t nrejected;   /* survivors dropped by the cofactor filter */
 };
 
 /* The cofactor filter (las-sieve-gpu-cofilter.cu): for each survivor and

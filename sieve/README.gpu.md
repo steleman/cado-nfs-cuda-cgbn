@@ -265,3 +265,27 @@ GPUs, not a measurement**; `CADO_LAS_GPU_SLAB_LOG=<k>` sets 2^k, to tune
 it there (relations do not depend on it: identical at 2^21, 2^22, 2^23).
 On the RTX PRO 4500 nothing changes (I=14, 4000 q: 3.47 s, previous
 build 3.42 s; 2^21 3.62 s, 2^23 3.59 s).
+
+### c140, and the algebraic norms by segment (Nov 2026)
+
+A c140 (two 70-digit primes, cado-nfs.py -t 32, RTX PRO 4500): 5725 s,
+of which sieving 4674 s (81.6%; c120: 62.7%), polynomial selection 529 s,
+filtering 239 s, linear algebra 223 s, sqrt 43 s. Sieving grows 17.7x
+from the c120, the other stages 5-9x. Its las is GPU-bound: 133% CPU
+(19.8 CPU-s in 14.9 s per workunit), 71 ms of GPU stream time per
+special-q; the cofactor filter rejects 97.3% of the survivors (so the CPU
+has little to do). Kernel time at I=13: norms 32%, lsg_large 23%,
+lsg_resieve_large 20%, small tiles 13%, cofactor filter 6%.
+
+- The "rejected by the GPU cofactor filter" count of the report was 0
+  since the GPU drops the rejected survivors itself (cf21ab9ba); it now
+  comes from the GPU (lsg_out.nrejected).
+- The algebraic side's norms (degree > 1) now run a thread per (segment
+  of the G approximation, row), lsg_norms_alg: fill_rat_row does each
+  segment from scratch, so the bytes are the same (GPU sieve check 0
+  mismatches at I=12, 13, 14; c140 relations identical). That launch
+  went 551 -> 292 us (the rational one: 276 us), all norms 3321 -> 2317
+  ms, but the GPU stream time only 36.33 -> 35.95 s and the wall time
+  2.75 -> 2.73 s: the norms kernel has few threads, and the other
+  subjobs' kernels already filled the GPU while it ran.
+  CADO_LAS_GPU_NORMS_ROW=1 uses the row kernel.
