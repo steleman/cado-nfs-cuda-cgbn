@@ -300,3 +300,21 @@ two sides): 2^21 10.43 s, 2^22 7.62 s, **2^23 6.75 s**, 2^24 8.08 s, 2^25
 entries): 2^22 best. The default adds half a power of 2 per doubling of
 the entries over 426,000 (rounded) to the L2-based value: c120 2^22,
 c140 2^23. `CADO_LAS_GPU_SLAB_LOG` still sets it outright.
+
+### The walk state split: positions and steps (Nov 2026)
+
+lsg_large and lsg_resieve_large read and wrote each lattice's whole
+32-byte walk state for every slab (with the lattice: about 136 bytes per
+lattice and slab over the two passes), although only the position
+changes, and a lattice often has no point in a slab (c140: 1.6 million
+lattices; the largest primes hit a 2^23-position slab about once). The
+steps (24 bytes) are now written once per special-q, the positions in
+two 8-byte arrays (this slab's, the next one's, swapped after each
+slab): a lattice with no point in the slab costs reading its position
+(sieving) and copying it (resieving), 24 bytes. The resieving pass
+writes the next slab's positions (from this slab's, so that a redo after
+an overflow starts from the same place); without it (check mode)
+lsg_large does. GPU sieve check 0 mismatches at I=12..15; relations
+identical. Machine,16,2: c140 (25000 q) 6.76 -> 5.84 s (-13.7%), c120
+I=12 (30000 q) 2.75 -> 2.65 s. The slab default (2^23 at c140, 2^22 at
+c120) is still the best or within 2%.

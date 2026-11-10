@@ -387,35 +387,62 @@ __device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & s
     return true;
 }
 
-/* The walk of each p-lattice over the slab [lo, hi) of the region: the
- * state comes from the previous slab (st_in), or from setup_walk for the
- * first one (st_in == NULL), and goes to st_out. lo is even. */
-__device__ __forceinline__ lfg_state load_state(lsg_lat const & E,
-        lfg_qinfo const & Q, const lfg_state * st_in, uint32_t t)
+/* The walk of each p-lattice over the slab [lo, hi) of the region. Its
+ * state is split: the steps (lsg_cst, fixed for the special-q, written
+ * once by setup_walk in the first slab) and the position x, in two
+ * arrays, x of the slab and x of the next one. Only x changes from slab
+ * to slab, and a lattice with no point in a slab (its x is past hi) costs
+ * reading x alone: 16 bytes instead of the 136 that reading and writing
+ * the whole 32-byte state cost in the sieving and resieving passes (c140:
+ * 1.6 million lattices, 4 slabs a special-q). lo is even. */
+struct lsg_cst {
+    uint64_t inc_warp, inc_step;
+    uint32_t bound_step, bound_warp;
+};
+
+__device__ __forceinline__ void load_walk(lfg_state & st, uint64_t x, lsg_cst const & C)
 {
-    lfg_state st;
-    if (st_in) return st_in[t];
-    if (!setup_walk(E, Q, st)) st.x = UINT64_MAX;
-    return st;
+    st.x = x;
+    st.inc_warp = C.inc_warp; st.inc_step = C.inc_step;
+    st.bound_step = C.bound_step; st.bound_warp = C.bound_warp;
 }
 
+/* first: compute the walk (cst, and x: the start); else x from x_cur.
+ * x_next (no resieving pass after this one): where the slab ends. */
 __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
-        const lfg_state * st_in, lfg_state * st_out, uint64_t lo, uint64_t hi,
-        uint32_t * SS)
+        bool first, uint64_t * x_cur, lsg_cst * cst, uint64_t * x_next,
+        uint64_t lo, uint64_t hi, uint32_t * SS)
 {
     uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
-    lsg_lat const E = lats[t];
-    lfg_state st = load_state(E, Q, st_in, t);
+    lfg_state st;
+    uint32_t add;
+    if (first) {
+        lsg_lat const E = lats[t];
+        if (!setup_walk(E, Q, st)) st.x = UINT64_MAX;
+        lsg_cst C;
+        C.inc_warp = st.inc_warp; C.inc_step = st.inc_step;
+        C.bound_step = st.bound_step; C.bound_warp = st.bound_warp;
+        cst[t] = C;
+        x_cur[t] = st.x;
+        add = E.logp;
+    } else {
+        uint64_t const x = x_cur[t];
+        if (x >= hi) {
+            if (x_next) x_next[t] = x;
+            return;
+        }
+        load_walk(st, x, cst[t]);
+        add = lats[t].logp;
+    }
     uint32_t const maskI = (1u << Q.logI) - 1;
     uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
-    uint32_t const add = E.logp;
     for (; st.x < hi; step(st, maskI))
         if (st.x & even_mask) {
             uint64_t const y = st.x - lo;
             atomicAdd(&SS[y >> 1], add << (16 * (y & 1)));
         }
-    st_out[t] = st;
+    if (x_next) x_next[t] = st.x;
 }
 /* }}} */
 
@@ -556,8 +583,10 @@ __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
     atomicOr(&summary[g >> 5], 1u << (g & 31));
 }
 
+/* from x_cur (which a redo of the slab reads again), to x_next */
 __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
-        const lfg_state * st_in, uint64_t lo, uint64_t hi,
+        const uint64_t * x_cur, const lsg_cst * cst, uint64_t * x_next,
+        uint64_t lo, uint64_t hi,
         const uint32_t * bitmap, const uint32_t * summary, int glog,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap)
@@ -571,8 +600,13 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     uint32_t const maskI = (1u << Q.logI) - 1;
     for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t < n;
             t += gridDim.x * blockDim.x) {
-    lsg_lat const E = lats[t];
-    lfg_state st = load_state(E, Q, st_in, t);
+    uint64_t const x = x_cur[t];
+    if (x >= hi) {
+        x_next[t] = x;
+        continue;
+    }
+    lfg_state st;
+    load_walk(st, x, cst[t]);
     for (; st.x < hi; step(st, maskI)) {
         uint64_t const y = st.x - lo;
         uint64_t const g = y >> glog;
@@ -580,12 +614,14 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1)) continue;
         uint32_t const k = atomicAdd(nhits, 1u);
         if (k < cap) {
+            lfg_lat const L = lats[t].L;
             lsg_hit_large h;
-            h.x = (uint32_t) st.x; h.slice = E.L.slice; h.hint = E.L.hint; h.side = side;
-            h.p = E.L.p;
+            h.x = (uint32_t) st.x; h.slice = L.slice; h.hint = L.hint; h.side = side;
+            h.p = L.p;
             hits[k] = h;
         }
     }
+    x_next[t] = st.x;
     }
 }
 
@@ -728,8 +764,9 @@ struct lsg_ctx {
     uint64_t td_version = 0;
     
     uint64_t accept_version = 0;
-    lfg_state * d_st[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
-    size_t cap_st[2][2] = { { 0, 0 }, { 0, 0 } };
+    uint64_t * d_x[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+    size_t cap_x[2][2] = { { 0, 0 }, { 0, 0 } };
+    lsg_cst * d_cst[2] = { nullptr, nullptr }; size_t cap_cst[2] = { 0, 0 };
     uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
     uint32_t * h_counts = nullptr;
     lsg_survivor * d_surv = nullptr; size_t cap_surv = 0;
@@ -857,7 +894,7 @@ void lsg_ctx_free(struct lsg_ctx * c)
     cudaSetDevice(c->device);
     for (int k = 0; k < 2; k++) {
         cudaFree(c->d_norms[k]); cudaFree(c->d_SS[k]); cudaFree(c->d_S[k]);
-        cudaFree(c->d_Gs[k]); cudaFree(c->d_st[k][0]); cudaFree(c->d_st[k][1]);
+        cudaFree(c->d_Gs[k]); cudaFree(c->d_x[k][0]); cudaFree(c->d_x[k][1]); cudaFree(c->d_cst[k]);
     }
     for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
@@ -950,7 +987,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         uint32_t const rowlen = logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << logI);
         while (nwe[side] < sd.nsmall && sd.small[nwe[side]].q * 64 <= rowlen) nwe[side]++;
         for (int k = 0; k < 2; k++)
-            grow(c->d_st[side][k], c->cap_st[side][k], ntab[side] + nlat[side] + 1);
+            grow(c->d_x[side][k], c->cap_x[side][k], ntab[side] + nlat[side] + 1);
+        grow(c->d_cst[side], c->cap_cst[side], ntab[side] + nlat[side] + 1);
     }
 
     bool const want_out = out && nsides == 2;
@@ -987,15 +1025,20 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
             }
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
-            lfg_state * const sin = first ? nullptr : c->d_st[side][0];
-            lfg_state * const sout = c->d_st[side][1];
+            /* the table's lattices, then this q's: x and cst in that order;
+             * without a resieving pass, lsg_large writes x_next itself */
+            uint64_t * const xc = c->d_x[side][0];
+            uint64_t * const xn = want_out ? nullptr : c->d_x[side][1];
+            lsg_cst * const cs = c->d_cst[side];
             if (ntab[side])
                 lsg_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
-                        sd.table->d, (uint32_t) ntab[side], Q, sin, sout, lo, hi, SS);
+                        sd.table->d, (uint32_t) ntab[side], Q, first, xc, cs, xn,
+                        lo, hi, SS);
             if (nlat[side])
                 lsg_large<<<(unsigned) ((nlat[side] + 127) / 128), 128, 0, c->stream>>>(
-                        c->d_lats[side], (uint32_t) nlat[side], Q,
-                        sin ? sin + ntab[side] : nullptr, sout + ntab[side], lo, hi, SS);
+                        c->d_lats[side], (uint32_t) nlat[side], Q, first,
+                        xc + ntab[side], cs + ntab[side], xn ? xn + ntab[side] : nullptr,
+                        lo, hi, SS);
             lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
                     c->d_small[side], (uint32_t) sd.nsmall, nwe[side], logI, lo, SS, norms,
                     c->d_S[side]);
@@ -1023,19 +1066,21 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                  * device, and every count is checked once, below */
                 for (int side = 0; side < 2; side++) {
                     lsg_side const & sd = sides[side];
-                    lfg_state * const sin = first ? nullptr : c->d_st[side][0];
+                    uint64_t * const xc = c->d_x[side][0];
+                    uint64_t * const xn = c->d_x[side][1];
+                    lsg_cst * const cs = c->d_cst[side];
                     auto const rl_blocks = [&](size_t nn) {
                         return (unsigned) std::min<size_t>((nn + 255) / 256, 8 * (size_t) c->nsm);
                     };
                     if (ntab[side])
                         lsg_resieve_large<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
-                                sd.table->d, (uint32_t) ntab[side], Q, sin, lo, hi,
+                                sd.table->d, (uint32_t) ntab[side], Q, xc, cs, xn, lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (nlat[side])
                         lsg_resieve_large<<<rl_blocks(nlat[side]), 256, 0, c->stream>>>(
                                 c->d_lats[side], (uint32_t) nlat[side], Q,
-                                sin ? sin + ntab[side] : nullptr, lo, hi,
+                                xc + ntab[side], cs + ntab[side], xn + ntab[side], lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (sd.nsmall && c->cap_surv > done[0])
@@ -1071,7 +1116,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         }
         /* the end states of this slab start the next one */
         for (int side = 0; side < nsides; side++)
-            std::swap(c->d_st[side][0], c->d_st[side][1]);
+            std::swap(c->d_x[side][0], c->d_x[side][1]);
     }
     /* the cofactor filter: marks (pad = 1) the survivors that
      * check_leftover_norm() rejects, so that the CPU skips them */
