@@ -207,3 +207,15 @@ the team could add the GPU's share (estimate: about 30% off this phase),
 but needs its own job-slot recycling and end-of-work handling; not done.
 On the B200 (fast FP64) the GPU path is the default and should be
 measured there.
+
+The helper-thread version was then tried too (one thread per process
+outside the teams, taking half of the waiting matches, at least 16, at
+most 4096, for a GPU batch; the team threads continuing on the CPU; same
+16 workunits): 29.5 s and 679 CPU-seconds against 25.8 s and 474 for the
+CPU alone, same polynomials. The batch path costs more CPU than the CPU
+path does for the whole job (GPU alone: 668 against 473 CPU-seconds),
+since it prepares and optimizes every candidate translation for the
+GPU, and the helper is one more thread per process (48 on 32 hardware
+threads). A faster GPU does not change that, so it was not kept. The c140
+size optimization (457 s here, CPU-bound) stays on the CPU; on the
+RTX PRO 6000 it would be about a quarter of the total (estimate).
