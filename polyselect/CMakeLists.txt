@@ -18,6 +18,8 @@ if(HAVE_CUDA)
     # GPU size optimization (size_optimization.cpp): the double
     # arithmetic must be the CPU's, hence no contraction into FMA
     add_library(sopt_gpu_kernels STATIC sopt_gpu_kernels.cu)
+    # cado_gpu_claim (utils/gpu_claim.cpp)
+    target_link_libraries(sopt_gpu_kernels PUBLIC utils)
     set_target_properties(sopt_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)
@@ -56,6 +58,8 @@ target_link_libraries(polyselect_middle PUBLIC polyselect_common ${pthread_libs}
 if(HAVE_CUDA)
     # GPU collision test (polyselect_collisions.cpp)
     add_library(polyselect_gpu_kernels STATIC polyselect_gpu_kernels.cu)
+    # cado_gpu_claim (utils/gpu_claim.cpp)
+    target_link_libraries(polyselect_gpu_kernels PUBLIC utils)
     set_target_properties(polyselect_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)
@@ -97,6 +101,8 @@ target_link_libraries (polyselect_ropt PRIVATE polyselect_common ${pthread_libs}
 if(HAVE_CUDA)
     # GPU root sieve (ropt_gpu.cpp)
     add_library(ropt_gpu_kernels STATIC ropt_gpu_kernels.cu)
+    # cado_gpu_claim (utils/gpu_claim.cpp)
+    target_link_libraries(ropt_gpu_kernels PUBLIC utils)
     set_target_properties(ropt_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)

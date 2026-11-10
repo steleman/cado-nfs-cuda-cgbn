@@ -160,6 +160,8 @@ if(HAVE_CUDA)
     # GPU bucket fill (las-fill-gpu.cpp); every las variant links facul
     add_library(las_gpu_kernels STATIC las-fill-gpu-kernels.cu
         las-sieve-gpu-kernels.cu las-sieve-gpu-cofilter.cu)
+    # cado_gpu_claim (utils/gpu_claim.cpp)
+    target_link_libraries(las_gpu_kernels PUBLIC utils)
     # CGBN (the cofactor filter)
     target_include_directories(las_gpu_kernels PRIVATE ${CGBN_INCLUDE_DIR})
     # the lognorms must use the CPU's double operations (no FMA there)

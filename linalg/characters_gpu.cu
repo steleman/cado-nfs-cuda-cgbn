@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 #include <gmp.h>                /* before cgbn.h: CGBN's host side wants it */
 #include <cgbn/cgbn.h>
 
@@ -160,7 +161,7 @@ int chg_available(void)
     const char * e = getenv("CADO_CHARACTERS_GPU_DEVICE");
     if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
     if (!e) e = getenv("SLURM_LOCALID");
-    int const d = (e ? atoi(e) : 0) % ndev;
+    int const d = (e ? atoi(e) : cado_gpu_claim("characters", ndev)) % ndev;
     static int unusable = 0;
     if (unusable) return 0;
     if (cudaSetDevice(d) != cudaSuccess || !cado_cuda_can_run("characters GPU")) {

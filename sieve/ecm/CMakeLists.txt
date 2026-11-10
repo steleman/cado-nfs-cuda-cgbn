@@ -75,6 +75,8 @@ target_link_libraries(facul_gpu PUBLIC utils ${gmp_libname})
 target_link_libraries(facul PUBLIC facul_gpu)
 if(HAVE_CUDA)
     add_library(facul_gpu_kernels STATIC facul-gpu-kernels.cu)
+    # cado_gpu_claim (utils/gpu_claim.cpp)
+    target_link_libraries(facul_gpu_kernels PUBLIC utils)
     set_target_properties(facul_gpu_kernels PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CUDA_RUNTIME_LIBRARY Shared)

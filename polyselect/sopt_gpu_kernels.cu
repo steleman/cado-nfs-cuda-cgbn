@@ -17,6 +17,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 
 #include "sopt_gpu_kernels.h"
 
@@ -667,7 +668,7 @@ struct ssg_ctx * ssg_ctx_create(void)
     const char * e = getenv("CADO_POLYSELECT_GPU_DEVICE");
     if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
     if (!e) e = getenv("SLURM_LOCALID");
-    c->device = (e ? atoi(e) : (int) getpid()) % ndev;
+    c->device = (e ? atoi(e) : cado_gpu_claim("polyselect", ndev)) % ndev;
     CK(cudaSetDevice(c->device));
     if (!cado_cuda_can_run("polyselect GPU size optimization")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));

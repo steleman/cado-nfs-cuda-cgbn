@@ -49,3 +49,23 @@ Run-time choices follow the device, not the development card: SM counts
 are read from the device (las persistent kernels, bwc), and the GPU size
 optimization of polyselect is used when the FP32/FP64 throughput ratio
 is at most 4 (B200: yes; RTX PRO 6000 and 4500, ratio 64: the CPU path).
+
+## Several GPUs on a node
+
+A B200 node has 8 GPUs. cado-nfs.py runs up to one sieving workunit per
+GPU at a time (sieve/README.gpu.md), and several polyselect clients. A
+GPU program that is not told which GPU to use (`CADO_LAS_GPU_DEVICE`,
+`CADO_POLYSELECT_GPU_DEVICE`, `CADO_SQRT_GPU_DEVICE`,
+`CADO_CHARACTERS_GPU_DEVICE`, or an MPI / Slurm local rank) claims one
+(utils/gpu_claim.cpp): the processes of a program take the GPUs in turn
+through lock files in `$TMPDIR/cado-gpu-<uid>` (or `/tmp`), slot 0 of
+each GPU first, then slot 1, and so on; a lock goes away with its
+process. Before this, every las used GPU 0 and polyselect / sqrt spread
+by pid. All the GPU contexts of one process use the GPU it claimed.
+`CUDA_VISIBLE_DEVICES` still restricts the GPUs seen.
+
+Tested on the single-GPU development box with `CADO_GPU_SIMULATE_NDEV=4`
+(`CADO_GPU_CLAIM_VERBOSE=1` prints each claim): 8 las at once took
+simulated GPUs 0, 1, 2, 3 twice each; a las started after they exited
+took GPU 0 again, one started while another ran took the next GPU. A
+real multi-GPU node has not been tested.

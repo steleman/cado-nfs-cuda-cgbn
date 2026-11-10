@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 
 #include "sqrt_gpu_mul.h"
 
@@ -266,7 +267,7 @@ int sgm_init(void)
         const char * e = getenv("CADO_SQRT_GPU_DEVICE");
         if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
         if (!e) e = getenv("SLURM_LOCALID");
-        S.device = (e ? atoi(e) : (int) getpid()) % ndev;
+        S.device = (e ? atoi(e) : cado_gpu_claim("sqrt", ndev)) % ndev;
         CK(cudaSetDevice(S.device));
         if (!cado_cuda_can_run("sqrt GPU multiplication")) return;
         /* the three largest primes c 2^40 + 1 below 2^62 */

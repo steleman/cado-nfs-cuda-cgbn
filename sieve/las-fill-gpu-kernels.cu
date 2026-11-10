@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 #include <cub/device/device_scan.cuh>
 
 #include "las-fill-gpu-kernels.h"
@@ -196,7 +197,7 @@ struct lfg_ctx * lfg_ctx_create(void)
     const char * e = getenv("CADO_LAS_GPU_DEVICE");
     if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
     if (!e) e = getenv("SLURM_LOCALID");
-    c->device = (e ? atoi(e) : 0) % ndev;
+    c->device = (e ? atoi(e) : cado_gpu_claim("las", ndev)) % ndev;
     CK(cudaSetDevice(c->device));
     if (!cado_cuda_can_run("las GPU bucket fill")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));

@@ -27,6 +27,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 
 #include "polyselect_gpu_kernels.h"
 
@@ -268,7 +269,7 @@ struct psg_ctx * psg_ctx_create(void)
     if (!e) e = getenv("SLURM_LOCALID");
     /* several polyselect processes (cado-nfs.py clients) spread over
      * the GPUs */
-    c->device = (e ? atoi(e) : (int) getpid()) % ndev;
+    c->device = (e ? atoi(e) : cado_gpu_claim("polyselect", ndev)) % ndev;
     CK(cudaSetDevice(c->device));
     if (!cado_cuda_can_run("polyselect GPU collisions")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));

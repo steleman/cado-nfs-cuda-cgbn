@@ -25,6 +25,7 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include "gpu_claim.h"
 
 #include "facul-gpu-data.h"
 #include "facul-gpu-kernels.h"
@@ -1065,7 +1066,7 @@ struct fgpu_ctx * fgpu_create(int device)
             const char * lr = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
             if (!lr) lr = getenv("MPI_LOCALRANKID");
             if (!lr) lr = getenv("SLURM_LOCALID");
-            device = lr ? atoi(lr) : 0;
+            device = lr ? atoi(lr) : cado_gpu_claim("las", ndev);
         }
     }
     device %= ndev;
