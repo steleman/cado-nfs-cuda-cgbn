@@ -242,10 +242,23 @@ _RHO_STEP = 0.001
 _RHO = None
 
 
+_RHO_MAX_U = 60
+
+
 def dickman_rho(u):
-    """
+    """ Dickman's rho, from u rho(u) = the integral of rho over [u-1, u]
+    (trapezoids of width 0.001). Only positive terms are added, so the
+    relative error stays small where rho is tiny (the form
+    rho'(u) = -rho(u-1)/u subtracts, and went negative from u = 9 on).
+    Known values: rho(10) = 2.77001e-11, rho(20) = 2.46176e-29.
     >>> round(dickman_rho(2), 6), round(dickman_rho(3), 6)
     (0.306853, 0.048608)
+    >>> abs(dickman_rho(10) / 2.77001e-11 - 1) < 1e-4
+    True
+    >>> abs(dickman_rho(20) / 2.46176e-29 - 1) < 1e-4
+    True
+    >>> 0 < dickman_rho(59) < dickman_rho(58)
+    True
     """
     global _RHO
     if u <= 1:
@@ -253,11 +266,16 @@ def dickman_rho(u):
     if _RHO is None:
         h = _RHO_STEP
         k = int(round(1 / h))
-        n = int(40 / h) + 2
+        n = int(_RHO_MAX_U / h) + 2
         r = [1.0] * n
+        # s: the sum of r[j] for i - k < j < i, kept up to date and
+        # recomputed exactly every 50 steps (its update subtracts).
+        s = math.fsum(r[2:k + 1])
         for i in range(k + 1, n):
-            v = i * h
-            r[i] = r[i - 1] - h * 0.5 * (r[i - 1 - k] / (v - h) + r[i - k] / v)
+            if i % 50 == 0:
+                s = math.fsum(r[i - k + 1:i])
+            r[i] = h * (0.5 * r[i - k] + s) / ((i - 0.5) * h)
+            s += r[i] - r[i - k + 1]
         _RHO = r
     x = u / _RHO_STEP
     i = int(x)
@@ -275,6 +293,8 @@ def ecm_probability(digits, b1, b2):
     of `digits` digits (of size 10^(digits - 1/2)).
     >>> round(ecm_probability(20.03, 10000, 500000), 4)
     0.0097
+    >>> 0 < ecm_probability(155, 4294967295, 4294967295) < 1e-20
+    True
     """
     lx = (digits - 0.5) * math.log(10) - SUYAMA_EXTRA_SMOOTHNESS
     lb1 = math.log(b1)
@@ -307,7 +327,15 @@ def default_b2(b1):
 
 
 def expected_curves(digits, b1, b2):
-    return int(math.ceil(1 / ecm_probability(digits, b1, b2)))
+    """
+    >>> expected_curves(45, 11000000, 550000000)
+    11199
+    """
+    p = ecm_probability(digits, b1, b2)
+    if p <= 0:
+        raise ValueError("ECM cannot be expected to find a %g-digit factor"
+                         " with B1 = %d" % (digits, b1))
+    return int(math.ceil(1 / p))
 
 
 # ----------------------------------------------------------------------

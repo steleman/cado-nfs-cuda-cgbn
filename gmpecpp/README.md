@@ -173,20 +173,30 @@ curves per level (B2 from the rule above):
 | 20 | 11000 | 1.1 10^6 | 76 |
 | 25 | 5 10^4 | 2.5 10^6 | 305 |
 | 30 | 2.5 10^5 | 1.25 10^7 | 728 |
-| 35 | 10^6 | 5 10^7 | 1823 |
-| 40 | 3 10^6 | 1.5 10^8 | 5289 |
-| 45 | 1.1 10^7 | 5.5 10^8 | 11207 |
-| 50 | 4.3 10^7 | 2.15 10^9 | 20310 |
-| 55 | 1.1 10^8 | 2^32 | 55031 |
-| 60 | 2.6 10^8 | 2^32 | 183096 |
-| 65 | 8.5 10^8 | 2^32 | 498259 |
-| 70 | 2.9 10^9 | 2^32 | 1635465 |
+| 35 | 10^6 | 5 10^7 | 1822 |
+| 40 | 3 10^6 | 1.5 10^8 | 5287 |
+| 45 | 1.1 10^7 | 5.5 10^8 | 11199 |
+| 50 | 4.3 10^7 | 2.15 10^9 | 20285 |
+| 55 | 1.1 10^8 | 2^32 | 54863 |
+| 60 | 2.6 10^8 | 2^32 | 181428 |
+| 65 | 8.5 10^8 | 2^32 | 487164 |
+| 70 | 2.9 10^9 | 2^32 | 1530771 |
 
 These are 2 to 4 times GMP-ECM's counts at the same B1 (904 at 35
 digits, 7553 at 50), whose stage 2 goes much further than B2 = 50 B1;
 from 55 digits B2 is held at 2^32 by the library and the counts grow
 faster. Up to 45 digits a level is at most one wave of the development
 GPU.
+
+Dickman's rho is computed from u rho(u) = the integral of rho over
+[u-1, u], which only adds positive terms. The earlier form,
+rho'(u) = -rho(u-1)/u, subtracted, and its rounding errors went over
+rho itself from u = 9 on: the counts above were up to 7% too high (t70
+1635465), and the chance of a curve came out negative for factors of 80
+digits and more at B1 = 2^32. The model now holds to u = 60: at
+B1 = B2 = 2^32 - 1 one curve finds an 80-digit prime with chance
+2.2 10^-8, a 155-digit one (RSA-1024's) 1.7 10^-21, a 309-digit one
+(RSA-2048's) 2.3 10^-54.
 
 ## Measured (RTX PRO 4500, i9-13900K)
 
