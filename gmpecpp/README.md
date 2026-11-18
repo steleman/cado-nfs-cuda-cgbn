@@ -20,7 +20,7 @@ It does **not** raise the size of the hardest numbers cado-nfs can
 factor. For an RSA-type N (two primes of the same size) the cost is NFS's,
 L_N[1/3, 1.923], and ECM's cost depends on the size of the factor it
 finds (a 2048-bit N has 308-digit factors; ECM's record is a factor of
-about 83 digits). gmpecmfft works mod any N (CGBN up to 16352 bits,
+about 83 digits). gmpecmfft works mod any N (CGBN up to 16384 bits,
 cuFFT above), so N's width is no limit; the factor's size is.
 
 It does widen what `cado-nfs.py` can finish: a number of any size whose
@@ -123,8 +123,11 @@ On the command line (`key=value`) or in a parameter file given with
 - One OpenMP thread per GPU of the rank (with several ranks on a node,
   they share its GPUs in turn).
 - Curves in batches of K, by default one wave of a GPU at N's width
-  (11808 curves at 512 bits on an RTX PRO 4500); C is rounded up to a
-  batch for every GPU, since on a GPU a smaller batch takes as long.
+  (11808 curves at 512 bits, 6560 at 1024 bits on an RTX PRO 4500); C
+  is rounded up to a batch for every GPU, since on a GPU a smaller
+  batch takes as long. The library has a kernel for every multiple of
+  128 bits from 512 to 16384 and takes the narrowest one that holds N
+  (N may fill it: its Montgomery products are fully reduced).
 - Batch i uses seed S + i: `gmpecmfft -s S+i -c K` replays it on one
   GPU. Worker w of W (all the GPUs of all the ranks) runs batches w,
   w + W, ...; `next_seed` in the output is where a later run should start
@@ -189,17 +192,25 @@ GPU.
 
 Development machine, not a production configuration (README.gpu.md).
 
-ECM, one wave (11808 curves) per level at 512 bits (N up to 480 bits),
+ECM, one wave (11808 curves) per level at 512 bits (N up to 512 bits),
 B2 from the rule above; the time is proportional to B1:
 
 | Level | 15 | 20 | 25 | 30 | 35 |
 | --- | --- | --- | --- | --- | --- |
-| seconds | 0.4 | 1.2 | 3.7 | 17.6 | 69.7 |
+| seconds | 0.4 | 1.3 | 4.1 | 19.6 | 77.5 |
 
-A c120 with no small factor (p60 x p60) and the old 0.31 ratio (t35): 93
-s of ECM, against 429 s for its NFS here (doc-gpu, c120 table): 22%.
-Hence 0.27 (t30, 23 s, about 5%). With 0.27, a c140 goes to t40 (about
-300 s, estimated from the times above, not measured, against 4552 s).
+A c120 with no small factor (p60 x p60) and the old 0.31 ratio (t35):
+103 s of ECM, against 429 s for its NFS here (doc-gpu, c120 table): 24%.
+Hence 0.27 (t30, 25 s, about 6%). With 0.27, a c140 goes to t40 (about
+340 s, estimated from the times above, not measured, against 4552 s).
+(gmp-ecpp's fully reduced Montgomery products cost about 10% at a given
+width: these were 0.4, 1.2, 3.7, 17.6 and 69.7 s before, with N up to
+480 bits.)
+
+RSA-1024 (309 digits), one wave at B1 = 10^6, B2 = 5 10^7: 6560 curves
+in 112 s (58 curves/s, the 1024-bit kernel). Before gmp-ecpp's kernels
+every 128 bits, N had to be 32 bits narrower than its kernel, so
+RSA-1024 ran in the 2048-bit one: 2952 curves in 179 s (16.5 curves/s).
 
 ECPP proofs (`ecpp_prove -t 4 -gpu`), one prime of each size:
 
@@ -221,7 +232,7 @@ Whole runs with `cado-nfs.py -t 32`:
 - 4952 digits (16448 bits; libgmpecmfft's cuFFT path) = p11 x p11 x p20
   x c4911, `gmpecpp.ecm_digits=20 gmpecpp.ecm_only=1`: all three primes
   found in 205 s (batches of 256 curves, 11 to 71 s each); once the
-  cofactor was below 16352 bits, the CGBN path (656 curves, 23 s). One
+  cofactor was below 16352 bits (the CGBN limit then), the CGBN path (656 curves, 23 s). One
   batch had returned the two p11 together (a composite 22-digit factor);
   they are then split by more curves.
 
@@ -239,6 +250,6 @@ splits; no NFS). The GPU tests are skipped without a GPU.
 - MPI over real nodes: tested with three ranks on one machine sharing
   its GPU (a factor found by one rank stops the others; the time limit;
   N through stdin), and the stage's ECM with `gmpecpp.ecm_hosts=localhost`.
-- The FFT path of libgmpecmfft (N above 16352 bits) is used by `ecm_gpu`
+- The FFT path of libgmpecmfft (N above 16384 bits) is used by `ecm_gpu`
   as is; it was not run here on such an N.
 - ECM is not checkpointed inside a level.

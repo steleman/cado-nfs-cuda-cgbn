@@ -5,7 +5,7 @@ proofs of the prime factors after it.
 Before NFS (GmpEcppStage.before_nfs, called by toplevel.py once N is
 known and before a parameter file is chosen for it): trial division,
 perfect powers, then ECM on the GPUs with gmpecpp/ecm_gpu (libgmpecmfft:
-CGBN up to 16352 bits, cuFFT above, so N may be of any size; MPI over
+CGBN up to 16384 bits, cuFFT above, so N may be of any size; MPI over
 several nodes in an MPI build). ECM runs the usual levels (B1 of
 GMP-ECM's table for 15, 20, ... digit factors) up to a target level,
 each with the number of curves that a model of ECM's success
