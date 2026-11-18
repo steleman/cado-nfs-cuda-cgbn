@@ -133,6 +133,7 @@ sys.path.append(pathdict["pylib"])
 
 
 from cadofactor import toplevel, cadologger, cadotask  # noqa: E402
+from cadofactor import gmpecpp_stage                   # noqa: E402
 from cadofactor.cadocommand import shellquote          # noqa: E402
 from cadofactor.cadoutils import Computation           # noqa: E402
 
@@ -151,7 +152,27 @@ if __name__ == '__main__':
     for key, value in pathdict.items():
         toplevel_params.setpath(key, value)
     logger = toplevel_params.logger
-    parameters, db = toplevel_params.get_cooked_parameters()
+
+    # ECM on N before NFS, ECPP proofs after (gmpecpp/README.md)
+    gmpecpp = gmpecpp_stage.GmpEcppStage(pathdict["bin"], pathdict["data"])
+    toplevel_params.prestage = gmpecpp.before_nfs
+    try:
+        parameters, db = toplevel_params.get_cooked_parameters()
+    except gmpecpp_stage.NoNFSNeeded as e:
+        settings = gmpecpp.read_settings(toplevel_params)
+        logger.info("No NFS: %s", e.reason)
+        if e.composite is None:
+            factors = gmpecpp.complete([], settings)
+            print(" ".join(factors))
+            sys.exit(0)
+        gmpecpp.certify(sorted(set(e.primes)), settings)
+        logger.warning("Not fully factored: a composite c%d is left"
+                       " (printed last)", len(str(e.composite)))
+        print(" ".join([str(x) for x in e.primes] + [str(e.composite)]))
+        sys.exit(0 if "ecm_only" in e.reason else 1)
+    except gmpecpp_stage.EcmError as e:
+        sys.exit("ECM failed: %s" % e)
+    gmpecpp.record(parameters)
 
     # We have to remove the credential info from the database which gets
     # stored in the parameter snapshot. We must also make sure that we
@@ -213,14 +234,18 @@ if __name__ == '__main__':
     except cadotask.EarlyStopException:
         sys.exit(0)
 
+    computation_param = parameters.myparams(keys=("computation",), path="")
+    computation = computation_param["computation"]
+
     if factors is None:
         toplevel_params.purge_temp_files(nopurge=True)
         sys.exit("Error occurred, terminating")
     else:
+        if computation == Computation.FACT:
+            # with what ECM found, each prime proven (ECPP), before the
+            # work directory goes away
+            factors = gmpecpp.complete(factors, parameters, wdir, name)
         toplevel_params.purge_temp_files()
-
-    computation_param = parameters.myparams(keys=("computation",), path="")
-    computation = computation_param["computation"]
     target_param = parameters.myparams({"target": ""}, "")
     target = target_param["target"]
 

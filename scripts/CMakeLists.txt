@@ -6,6 +6,7 @@ set(cadofactor_scripts
     cadoprograms.py
     cadotask.py
     cadoutils.py
+    gmpecpp_stage.py
     patterns.py
     workunit.py
     toplevel.py

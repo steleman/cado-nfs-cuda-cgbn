@@ -7,6 +7,7 @@ set(PYTHON_DOCTEST_SOURCES
     scripts/cadofactor/cadoprograms.py
     scripts/cadofactor/cadotask.py
     scripts/cadofactor/cadoutils.py
+    scripts/cadofactor/gmpecpp_stage.py
     scripts/cadofactor/workunit.py
     scripts/cadofactor/toplevel.py
     scripts/cadofactor/database/misc.py

@@ -1391,6 +1391,10 @@ class Cado_NFS_toplevel(object):
         set_N_paramfile_workdir, in particular.
         '''
         self.using_default_parameter_file = False
+        # called with this object once N is known, before the parameter
+        # file is chosen from its size: the gmp-ecpp stage
+        # (gmpecpp_stage.py) runs ECM there and may lower self.args.N
+        self.prestage = None
         self.parser = self.default_parser()
         self.args = self.parser.parse_args(args)
 
@@ -1464,6 +1468,8 @@ class Cado_NFS_toplevel(object):
         >>> del os.environ["NCPUS_FAKE"]
         '''
         self.filter_out_N_paramfile_workdir()
+        if self.prestage is not None:
+            self.prestage(self)
         self.parameters = cadoparams.Parameters(self.args.verboseparam)
         self.parameters.set_simple("tasks.execpath", self.pathdict["lib"])
         # find out which parameter file to use, and read it

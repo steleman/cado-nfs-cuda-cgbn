@@ -52,6 +52,17 @@ follows the L2 size (an estimate for the production GPUs,
 optimization of polyselect is used when the FP32/FP64 throughput ratio
 is at most 4 (B200: yes; RTX PRO 6000 and 4500, ratio 64: the CPU path).
 
+## ECM before NFS, ECPP after it
+
+With gmp-ecpp-cuda's libraries installed (`/usr/local` or
+`$GMPECPP_HOME`), `cado-nfs.py` runs ECM on N on the GPUs before NFS
+(numbers of 100 digits or more by default; any size of N, every GPU of
+the node, every node of an MPI job) and proves each factor prime with an
+ECPP certificate that it checks itself. NFS then factors only what ECM
+leaves. This does not make larger RSA-type numbers factorable; it lets
+numbers with smaller factors be finished, whatever N's size. See
+`gmpecpp/README.md`.
+
 ## Several GPUs on a node
 
 A B200 node has 8 GPUs. cado-nfs.py runs up to one sieving workunit per

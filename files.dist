@@ -411,6 +411,10 @@ gf2x/toom-gpl.c
 gf2x/toom.c
 gf2x/toom128.c
 gf2x/version.sh.in
+gmpecpp/CMakeLists.txt
+gmpecpp/README.md
+gmpecpp/ecm_gpu.cpp
+gmpecpp/ecpp_prove.cpp
 internal.nix
 linalg/CMakeLists.txt
 linalg/Makefile
@@ -921,6 +925,7 @@ scripts/cadofactor/cadoparams.py
 scripts/cadofactor/cadoprograms.py
 scripts/cadofactor/cadotask.py
 scripts/cadofactor/cadoutils.py
+scripts/cadofactor/gmpecpp_stage.py
 scripts/cadofactor/database/__init__.py
 scripts/cadofactor/database/access.py
 scripts/cadofactor/database/base.py
@@ -1252,6 +1257,8 @@ tests/filter/testsm.p59.purged.gz
 tests/filter/testsm.sh
 tests/gf2x/CMakeLists.txt
 tests/gf2x/test_cantor.c
+tests/gmpecpp/CMakeLists.txt
+tests/gmpecpp/test-gmpecpp.sh
 tests/guess_mpi_configs.sh
 tests/hwloc_cado_helper.c
 tests/linalg/CMakeLists.txt

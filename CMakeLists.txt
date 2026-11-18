@@ -641,6 +641,14 @@ add_subdirectory (linalg)
 add_subdirectory (filter)
 add_subdirectory (linalg/bwc)
 add_subdirectory (misc)
+# ECM on N before NFS, and ECPP certificates of the factors, with
+# libgmpecmfft and libgmpecpp (gmp-ecpp-cuda, GPL-3.0-or-later; see
+# gmpecpp/README.md). Built when the libraries are found;
+# -DENABLE_GMPECPP=OFF turns it off.
+option(ENABLE_GMPECPP "Build the gmp-ecpp ECM and ECPP stage" ON)
+if(ENABLE_GMPECPP)
+    add_subdirectory (gmpecpp)
+endif()
 add_subdirectory (scripts)
 add_subdirectory (tests EXCLUDE_FROM_ALL)
 add_subdirectory (benches EXCLUDE_FROM_ALL)
