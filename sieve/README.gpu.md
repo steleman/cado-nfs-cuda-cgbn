@@ -399,3 +399,30 @@ bytes at a time with __vcmpleu4), lsg_resieve_small runs a fixed grid
 remainder when r j + I/2 fits. Relations and survivors entering
 cofactoring identical. The weighting overstated them (most of those
 threads ended at once): c120 2.35 -> 2.28 s, c140 5.46 -> 5.44 s.
+
+### Slab size at c160: a quarter of a power of 2 per doubling (Nov 2026)
+
+Profile of a c160 workunit (I=14, lim 38M/50M, Machine,16,2, nsys and
+Nsight Compute): lsg_resieve_sieve 43% of the kernel time, the norms 33%,
+the small tiles and small resieving 14%; the walk kernel DRAM-bound (43%
+of the bandwidth, 7% of the SMs). The slab size rule (2^22, plus half a
+power of 2 per doubling of the bucket-sieved entries over 426,000) was
+fitted before the fused resieving pass and the split walk state, which
+made the per-slab work per lattice cheap; it gave 2^24 at c160. Measured
+again, with the current kernels (relations identical in every run):
+
+| | entries | 2^21 | 2^22 | 2^23 | 2^24 | old default | new default |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| c120, I=12, 30000 q | 426,000 | **2.16 s** | 2.30 | 2.51 | 2.54 | 2^22 | 2^21 |
+| c140, I=13, 25000 q | 1.63 M | **4.63 s** | **4.64** | 5.45 | 7.5 | 2^23 | 2^21 |
+| c160, I=14, 12000 q | ~5.3 M | 13.57 s | **10.92** | 11.46 | 17.15 | 2^24 | 2^22 |
+
+The default is now 2^21 plus a quarter of a power of 2 per doubling
+(and still one more per doubling of the L2 over 64 MB): c120 -6%, c140
+-15%, c160 -36% wall. A 30000-q c160 range: 42.04 s -> 26.38 s,
+222,968 relations, identical. The c160 run of the scaling measurements
+(sieving 15 h 48 min) used 2^24. 160/160 las, sieve and F9 tests.
+
+For much larger factor bases (RSA-1024: lim around 2^31 or more) this
+rule is an extrapolation from three points; `CADO_LAS_GPU_SLAB_LOG`
+sets the size to tune it there.

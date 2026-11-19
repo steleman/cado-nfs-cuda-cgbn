@@ -50,7 +50,8 @@
  * compete for its L2 cache (64 MB on an RTX PRO 4500): 2^22 positions,
  * 64 MB per subjob, against 2^25 before. 16 subjobs: 4% faster at I=12
  * (one slab -> 2), 2.1x at I=14, 2.0x at I=15; 2^21 and 2^23 slower. */
-#define SLAB_LOG 22     /* for a 64 MB L2; see slab_log() */
+#define SLAB_LOG 21     /* for a 64 MB L2 and the c120's factor base;
+                           see slab_log() */
 #define SLAB_LOG_MIN 17         /* whole rows (logI <= 16), whole tiles */
 #define SLAB_LOG_MAX 26
 static_assert(SLAB_LOG_MIN > 16 && SLAB_LOG_MIN >= TILE_LOG, "slabs of whole rows, whole tiles");
@@ -971,9 +972,9 @@ struct lsg_ctx * lsg_ctx_create(void)
     CK(cudaDeviceGetAttribute(&c->nsm, cudaDevAttrMultiProcessorCount, c->device));
     {
         /* SLAB_LOG was best with the 64 MB L2 of the RTX PRO 4500 (16
-         * subjobs: 2^22 against 2^21 and 2^23); other GPUs get one more
+         * subjobs, c120: 2^21 against 2^22 and 2^23); other GPUs get one more
          * for each doubling of the L2 (rounded: RTX PRO 6000 and B200, 
-         * 128 and 126 MB, get 2^23). That is an estimate, not measured
+         * 128 and 126 MB, get one more). That is an estimate, not measured
          * on them; CADO_LAS_GPU_SLAB_LOG sets it. */
         int l2 = 0;
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, c->device);
@@ -1039,18 +1040,22 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     int const logI = Qi->logI;
     size_t const area = (size_t) Qi->J << logI;
     /* slabs of whole rows (logI <= 16 < slab_log), whole tiles. Every
-     * lattice's walk state is read and written for each slab, so a larger
-     * factor base wants larger slabs, the L2 smaller ones: half a power
-     * of 2 per doubling of the bucket-sieved entries, from the 426,000 of
-     * the c120 where 2^22 was best (c140: 1.63 million, best 2^23, 11%
-     * faster than 2^22; 2^21 and 2^24 slower) */
+     * lattice's position is read and written for each slab, so a larger
+     * factor base wants larger slabs, the L2 smaller ones: a quarter of a
+     * power of 2 per doubling of the bucket-sieved entries, from the
+     * 426,000 of the c120. Measured best with the fused resieving pass and
+     * the split walk state (Machine,16,2, RTX PRO 4500): c120 (I=12,
+     * 426,000 entries) 2^21; c140 (I=13, 1.63 million) 2^21 = 2^22; c160
+     * (I=14, ~5.3 million) 2^22, 2^23 5% and 2^24 57% slower. (The half
+     * power of 2 used before, fitted before those two changes, gave 2^22,
+     * 2^23, 2^24: 6%, 17%, 57% slower.) */
     int slab_log = c->slab_log;
     if (!c->slab_log_set) {
         size_t nt = 0;
         for (int side = 0; side < nsides; side++)
             nt += sides[side].table ? sides[side].table->n : 0;
         if (nt)
-            slab_log += (int) lround(0.5 * log2((double) nt / 426000.0));
+            slab_log += (int) lround(0.25 * log2((double) nt / 426000.0));
         slab_log = std::max(SLAB_LOG_MIN, std::min(SLAB_LOG_MAX, slab_log));
     }
     size_t const slab = std::min(area, (size_t) 1 << slab_log);
