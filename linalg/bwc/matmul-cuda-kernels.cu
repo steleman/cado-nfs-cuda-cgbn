@@ -16,6 +16,16 @@
  * L2. A read fetches a 32-byte sector, so wider elements cost little
  * more: b128 the same as b64, b256 1.3 times.
  *
+ * Column bands: when the source vector of the gather is larger than
+ * half the L2 cache (c160 block: 5.2 million 16-byte elements, 84 MB,
+ * against 64 MB on the RTX PRO 4500), the gathers miss L2. The indices
+ * are then regrouped by column band at upload (each band's part of each
+ * row: the same entries, in the same order within a row), and the
+ * gather runs one band after the other, each XORing its partial sums
+ * into dst (cleared first), so that each band reads only a slice of the
+ * source that fits in L2. CADO_BWC_CUDA_BANDS=<n> sets the number of
+ * bands (1: none).
+ *
  * Scatter: same walk, but each lane XORs src[i] into dst[j] atomically.
  * bwc only uses it outside the iterations (the matrix is stored for the
  * gather direction).
@@ -57,12 +67,18 @@ struct item {
 };
 #define ITEM_ATOMIC 0x80000000u
 
+#define MAX_BANDS 64
+
 struct bwc_cuda_mat {
     int dev;
     unsigned int nmajor, nminor, words;
-    uint32_t * q;           /* device copy of the matrix_u32 data */
+    uint32_t * q;           /* device copy of the matrix_u32 data, or of
+                               its indices regrouped by band */
     item * items;
     unsigned int nitems;
+    unsigned int nbands;    /* 1: no bands */
+    unsigned int band_items[MAX_BANDS + 1];     /* items of band b:
+                               [band_items[b], band_items[b + 1]) */
     int has_split;          /* some row has several items */
     uint64_t * vin;         /* device vectors, max(nmajor,nminor) elts */
     uint64_t * vout;
@@ -128,7 +144,8 @@ template<> struct vload<4> {
     }
 };
 
-template<int W>
+/* ACC: XOR the result into dst (bands after the first), else store it */
+template<int W, bool ACC>
 static __global__ void __launch_bounds__(256)
 gather_kernel(const uint32_t * __restrict__ q,
         const item * __restrict__ items, unsigned int nitems,
@@ -161,6 +178,9 @@ gather_kernel(const uint32_t * __restrict__ q,
             for (int u = 0 ; u < W ; u++)
                 atomicXor((unsigned long long *) dst + r + u,
                         (unsigned long long) acc[u]);
+        } else if (ACC) {
+#pragma unroll
+            for (int u = 0 ; u < W ; u++) dst[r + u] ^= acc[u];
         } else {
 #pragma unroll
             for (int u = 0 ; u < W ; u++) dst[r + u] = acc[u];
@@ -172,7 +192,7 @@ gather_kernel(const uint32_t * __restrict__ q,
 static __global__ void __launch_bounds__(256)
 gather_kernel_any(const uint32_t * __restrict__ q,
         const item * __restrict__ items, unsigned int nitems,
-        unsigned int words,
+        unsigned int words, bool accumulate,
         const uint64_t * __restrict__ src, uint64_t * __restrict__ dst)
 {
     unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -190,6 +210,8 @@ gather_kernel_any(const uint32_t * __restrict__ q,
             if (it.row & ITEM_ATOMIC)
                 atomicXor((unsigned long long *) dst + r + u,
                         (unsigned long long) acc);
+            else if (accumulate)
+                dst[r + u] ^= acc;
             else
                 dst[r + u] = acc;
         }
@@ -217,46 +239,111 @@ scatter_kernel(const uint32_t * __restrict__ q,
     }
 }
 
-extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
-        size_t qsize, unsigned int nmajor, unsigned int nminor,
+/* the number of column bands: CADO_BWC_CUDA_BANDS, else enough for each
+ * band's slice of the source vector to take at most 3/4 of the L2. c160
+ * block (84 MB vector, 64 MB L2), ms per 128-bit product: 1 band 30.8,
+ * 2 bands 15.8, 3 18.0, 4 20.8, 6 26.0 (each band rewrites dst) */
+static unsigned int choose_bands(int dev, unsigned int nminor,
         unsigned int words)
 {
-    /* work items, the pieces of split rows first */
-    std::vector<item> items, light;
+    const char * e = getenv("CADO_BWC_CUDA_BANDS");
+    long nb = 0;
+    if (e && *e) {
+        nb = atol(e);
+    } else {
+        int l2 = 0;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+        size_t const vbytes = (size_t) nminor * words * sizeof(uint64_t);
+        size_t const slice = (size_t) l2 / 4 * 3;
+        nb = slice ? (long) ((vbytes + slice - 1) / slice) : 1;
+    }
+    if (nb < 1) nb = 1;
+    if (nb > MAX_BANDS) nb = MAX_BANDS;
+    if ((unsigned long) nb > nminor) nb = nminor ? nminor : 1;
+    return (unsigned int) nb;
+}
+
+/* items of one band (columns [c0, c1)), the pieces of split rows first,
+ * appended to items; the band's indices appended to qb (nullptr: no
+ * bands, the items point into q itself) */
+static int make_items(const uint32_t * q, size_t qsize, unsigned int nmajor,
+        uint32_t c0, uint32_t c1, std::vector<item> & items,
+        std::vector<uint32_t> * qb, int & has_split)
+{
+    std::vector<item> heavy, light;
     light.reserve(nmajor);
     size_t pos = 0;
     for (unsigned int i = 0 ; i < nmajor ; i++) {
         if (pos >= qsize || pos + 1 + (size_t) q[pos] > qsize) {
             fprintf(stderr, "bwc cuda: matrix data too short\n");
-            return nullptr;
+            return 0;
         }
-        size_t const len = q[pos];
-        size_t const b = pos + 1;
+        size_t len = q[pos];
+        size_t b = pos + 1;
+        pos = b + len;
+        if (qb) {
+            size_t const b2 = qb->size();
+            for (size_t k = b ; k < pos ; k++)
+                if (q[k] >= c0 && q[k] < c1) qb->push_back(q[k]);
+            len = qb->size() - b2;
+            b = b2;
+            /* a row without entries in a band adds nothing to it */
+            if (!len) continue;
+        }
         if (len <= CHUNK) {
             light.push_back(item { b, (uint32_t) len, i });
         } else {
             for (size_t c = 0 ; c < len ; c += CHUNK)
-                items.push_back(item { b + c,
+                heavy.push_back(item { b + c,
                         (uint32_t) (len - c < CHUNK ? len - c : CHUNK),
                         i | ITEM_ATOMIC });
         }
-        pos = b + len;
     }
     if (pos != qsize) {
         fprintf(stderr, "bwc cuda: matrix data has %zu words, expected %zu\n",
                 qsize, pos);
-        return nullptr;
+        return 0;
     }
+    has_split |= !heavy.empty();
+    items.insert(items.end(), heavy.begin(), heavy.end());
+    items.insert(items.end(), light.begin(), light.end());
+    return 1;
+}
+
+extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
+        size_t qsize, unsigned int nmajor, unsigned int nminor,
+        unsigned int words)
+{
     if (nmajor & ITEM_ATOMIC) {
         fprintf(stderr, "bwc cuda: too many rows (%u)\n", nmajor);
         return nullptr;
     }
-    int const has_split = !items.empty();
-    items.insert(items.end(), light.begin(), light.end());
-    std::vector<item>().swap(light);
+    int const dev = pick_device();
+    unsigned int const nbands = choose_bands(dev, nminor, words);
+    std::vector<item> items;
+    std::vector<uint32_t> qb;
+    unsigned int band_items[MAX_BANDS + 1];
+    int has_split = 0;
+    if (nbands > 1)
+        qb.reserve(qsize > nmajor ? qsize - nmajor : 0);
+    for (unsigned int b = 0 ; b < nbands ; b++) {
+        band_items[b] = items.size();
+        uint32_t const c0 = (uint32_t) ((uint64_t) nminor * b / nbands);
+        uint32_t const c1 = (uint32_t) ((uint64_t) nminor * (b + 1) / nbands);
+        if (!make_items(q, qsize, nmajor, c0, c1, items,
+                    nbands > 1 ? &qb : nullptr, has_split))
+            return nullptr;
+    }
+    band_items[nbands] = items.size();
+    if (nbands > 1) {
+        q = qb.data();
+        qsize = qb.size();
+    }
 
     auto * M = new bwc_cuda_mat();
-    M->dev = pick_device();
+    M->dev = dev;
+    M->nbands = nbands;
+    for (unsigned int b = 0 ; b <= nbands ; b++) M->band_items[b] = band_items[b];
     M->nmajor = nmajor;
     M->nminor = nminor;
     M->words = words;
@@ -307,21 +394,34 @@ static void launch_mul(struct bwc_cuda_mat * M, uint64_t * dst,
     unsigned int const blocks = (unsigned int)
         (((size_t) M->nitems * 32 + threads - 1) / threads);
     cudaStream_t const s = M->stream;
-    /* split rows and the scatter accumulate; rows without entries are
-     * items too, so the plain gather writes every element */
-    if (!gather || M->has_split || !M->nitems)
+    /* split rows, bands and the scatter accumulate; without bands, rows
+     * without entries are items too, so the plain gather writes every
+     * element */
+    if (!gather || M->has_split || M->nbands > 1 || !M->nitems)
         CUDA_CHECK(cudaMemsetAsync(dst, 0, nout, s));
     if (!blocks) return;
     if (gather) {
-        switch (W) {
-        case 1: gather_kernel<1><<<blocks, threads, 0, s>>>(M->q,
-                        M->items, M->nitems, src, dst); break;
-        case 2: gather_kernel<2><<<blocks, threads, 0, s>>>(M->q,
-                        M->items, M->nitems, src, dst); break;
-        case 4: gather_kernel<4><<<blocks, threads, 0, s>>>(M->q,
-                        M->items, M->nitems, src, dst); break;
-        default: gather_kernel_any<<<blocks, threads, 0, s>>>(M->q,
-                        M->items, M->nitems, M->words, src, dst);
+        /* the bands one after the other, each XORing into dst (the
+         * first can store: dst is cleared and the band's rows are
+         * distinct) */
+        for (unsigned int b = 0 ; b < M->nbands ; b++) {
+            unsigned int const i0 = M->band_items[b];
+            unsigned int const ni = M->band_items[b + 1] - i0;
+            if (!ni) continue;
+            unsigned int const bl = (unsigned int)
+                (((size_t) ni * 32 + threads - 1) / threads);
+            item const * const it = M->items + i0;
+            bool const acc = b > 0;
+            switch (W) {
+#define GK(w) (acc ? gather_kernel<w, true><<<bl, threads, 0, s>>>(M->q, it, ni, src, dst) \
+                   : gather_kernel<w, false><<<bl, threads, 0, s>>>(M->q, it, ni, src, dst))
+            case 1: GK(1); break;
+            case 2: GK(2); break;
+            case 4: GK(4); break;
+#undef GK
+            default: gather_kernel_any<<<bl, threads, 0, s>>>(M->q,
+                            it, ni, M->words, acc, src, dst);
+            }
         }
     } else {
         scatter_kernel<<<blocks, threads, 0, s>>>(M->q, M->items,

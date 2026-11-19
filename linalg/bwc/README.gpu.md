@@ -44,6 +44,7 @@ Environment switches:
 | `CADO_BWC_CUDA_RESIDENT=0` | vectors on the host (copies around each product) |
 | `CADO_BWC_GPU_COMM=nccl\|mpi` | multi-GPU transport (default NCCL if built in) |
 | `CADO_BWC_CUDA_VERBOSE=1` | per-process product count and kernel/copy times |
+| `CADO_BWC_CUDA_BANDS=<n>` | column bands of the gather product (default: from the L2 size, see below) |
 | `CADO_BWC_SIMULATE_GPUS=<n>` | testing: pretend there are n GPUs (they share the real ones; pass it to the ranks with `mpi_extra_args="-x CADO_BWC_SIMULATE_GPUS"`) |
 
 ## How it works
@@ -139,3 +140,36 @@ and mksol 48.3 s of the 221 s of linear algebra.
 
 On a PRO 6000 (128 MB L2, more bandwidth: untested estimate) the vector
 of matrices up to twice this size still fits in L2.
+
+## Column bands: the source vector larger than L2 (c160, Nov 2026)
+
+c160 matrix: 5,226,374 rows, 790.5 M entries (151 per row), m = n = 128:
+the source vector is 84 MB, more than the 64 MB L2, and a product took
+30.8 ms (39 ns per thousand entries, against 16 at c140, whose 27 MB
+vector stays in L2). Linear algebra was 4357 s of the c160 run (krylov
+2648 s, mksol 1296 s).
+
+The indices are now regrouped by column band when the matrix is
+uploaded (each band's part of each row, in the original order; a row
+with nothing in a band has no item there), and the gather runs band
+after band: the first stores, the others XOR into the result (cleared
+first; pieces of split rows stay atomic). Each band reads only its slice
+of the source vector. The scatter (secure) walks all the bands' items.
+The default is the fewest bands whose slice takes at most 3/4 of the L2;
+`CADO_BWC_CUDA_BANDS` sets it. krylov, 1000 iterations, A files
+identical in every case:
+
+| | 1 band | 2 | 3 | 4 | 6 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| c160, ms per product | 30.8 | **15.8** | 18.0 | 20.8 | 26.0 |
+| c140, ms per product | **3.41** | 4.24 | | | |
+
+(more bands rewrite the result vector more often). Defaults: c160 2
+bands, c140 1. 70/70 bwc and matmul tests, also with
+`CADO_BWC_CUDA_BANDS=3` forced on their small matrices.
+
+Full bwc.pl on the c160 matrix (same command as cado-nfs.py's), before
+-> after: krylov 2648 -> 1427 s, mksol 1296 -> 701 s, secure 234 -> 240
+s, lingen 129 s, gather 6 -> 19 s; total 4360 -> 2524 s (prep 48 -> 5 s
+only because the matrix cache existed). 2 x 64 kernel vectors found
+(rank 64 each), as before.
