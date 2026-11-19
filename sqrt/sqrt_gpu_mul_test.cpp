@@ -39,7 +39,10 @@ int main(int argc, char ** argv)
         mpz_mul(r, a, b);
         std::vector<uint64_t> out(na + nb);
         const uint64_t * pa = (const uint64_t *) mpz_limbs_read(a);
-        sgm_mul(out.data(), pa, na, sq ? pa : (const uint64_t *) mpz_limbs_read(b), nb);
+        if (!sgm_mul(out.data(), pa, na, sq ? pa : (const uint64_t *) mpz_limbs_read(b), nb)) {
+            fprintf(stderr, "GPU product refused (no memory)\n");
+            bad++;
+        }
         for (size_t i = 0; i < na + nb; i++)
             if (out[i] != (i < mpz_size(r) ? mpz_getlimbn(r, i) : 0)) { bad++; break; }
         mpz_clears(a, b, r, NULL);

@@ -22,12 +22,16 @@ extern "C" {
 int sgm_init(void);
 
 /* r[0 .. na+nb) = a[0 .. na) * b[0 .. nb), 64-bit limbs, least
- * significant first (na, nb >= 1). Thread-safe (one product at a time on
- * the GPU). */
-void sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
+ * significant first (na, nb >= 1). Thread-safe: the products of several
+ * threads run at the same time, the large ones as the GPU's memory allows
+ * (they wait for each other). Returns 1, or 0 if the GPU has no memory
+ * for this product (r not written: the caller multiplies on the CPU). */
+int sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
         const uint64_t * b, size_t nb);
 
-void sgm_stats(double * seconds, unsigned long * calls);
+/* time and number of the GPU products, number of products refused */
+void sgm_stats(double * seconds, unsigned long * calls,
+        unsigned long * cpu_calls);
 /* the number of GPUs used (logical ones with CADO_GPU_SIMULATE_NDEV) */
 int sgm_ngpu(void);
 

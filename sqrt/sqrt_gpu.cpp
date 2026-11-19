@@ -23,7 +23,11 @@ static void sqrt_gpu_mpz_mul (mpz_ptr r, mpz_srcptr a, mpz_srcptr b)
     std::vector<uint64_t> out (na + nb);
     const uint64_t * pa = (const uint64_t *) mpz_limbs_read (a);
     const uint64_t * pb = (a == b) ? pa : (const uint64_t *) mpz_limbs_read (b);
-    sgm_mul (out.data (), pa, na, pb, nb);
+    if (!sgm_mul (out.data (), pa, na, pb, nb)) {
+        /* no GPU memory for it: GMP */
+        mpz_mul (r, a, b);
+        return;
+    }
     size_t n = na + nb;
     while (n && out[n - 1] == 0)
         n--;
@@ -64,11 +68,11 @@ void sqrt_gpu_report ()
     if (!cado_mpz_mul_hook || !getenv ("CADO_SQRT_GPU_VERBOSE"))
         return;
     double sec;
-    unsigned long calls;
-    sgm_stats (&sec, &calls);
+    unsigned long calls, cpu_calls;
+    sgm_stats (&sec, &calls, &cpu_calls);
     fprintf (stderr, "# sqrt GPU: %lu products of >= %zu limbs in %.2f s"
-             " on %d GPU(s)\n",
-             calls, cado_mpz_mul_hook_threshold, sec, sgm_ngpu ());
+             " on %d GPU(s), %lu on the CPU (no GPU memory)\n",
+             calls, cado_mpz_mul_hook_threshold, sec, sgm_ngpu (), cpu_calls);
 }
 
 #else
