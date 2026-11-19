@@ -42,8 +42,10 @@
 
 #include <cuda_runtime.h>
 #include "cado_cuda_check.cuh"
+#include <cub/cub.cuh>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -69,17 +71,34 @@ struct item {
 
 #define MAX_BANDS 64
 
+/* the matrix on the device, for the gather in one direction */
+struct layout {
+    uint32_t * q = nullptr; /* device copy of the matrix_u32 data, or of
+                               its indices regrouped by band */
+    item * items = nullptr;
+    unsigned int nitems = 0;
+    unsigned int nbands = 1;    /* 1: no bands */
+    unsigned int band_items[MAX_BANDS + 1] = { 0 };  /* items of band b:
+                               [band_items[b], band_items[b + 1]) */
+    int has_split = 0;      /* some row has several items */
+    size_t qsize = 0;
+};
+
+/* the other direction (the scatter, which secure and the bwc gather
+ * program use) is an atomic XOR per entry: c160, 64 bits, 45 ms a
+ * product, against 16 ms for a gather of 128 bits. After this many
+ * scatter products, the transposed matrix is built (once, if the GPU
+ * has the memory for it) and they become gathers. */
+#define TRANSPOSE_AFTER 8
+
 struct bwc_cuda_mat {
     int dev;
     unsigned int nmajor, nminor, words;
-    uint32_t * q;           /* device copy of the matrix_u32 data, or of
-                               its indices regrouped by band */
-    item * items;
-    unsigned int nitems;
-    unsigned int nbands;    /* 1: no bands */
-    unsigned int band_items[MAX_BANDS + 1];     /* items of band b:
-                               [band_items[b], band_items[b + 1]) */
-    int has_split;          /* some row has several items */
+    layout L[2];            /* [0]: as stored (gather: dst indexed by the
+                               stored rows); [1]: transposed, built when
+                               scatter products repeat */
+    int tr_state;           /* L[1]: 0 not tried, 1 built, -1 not built */
+    unsigned long nscatter;
     uint64_t * vin;         /* device vectors, max(nmajor,nminor) elts */
     uint64_t * vout;
     cudaStream_t stream;
@@ -310,6 +329,177 @@ static int make_items(const uint32_t * q, size_t qsize, unsigned int nmajor,
     return 1;
 }
 
+static double wct_seconds()
+{
+    return std::chrono::duration<double>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static void free_layout(layout & L)
+{
+    cudaFree(L.q);
+    cudaFree(L.items);
+    L = layout();
+}
+
+/* the items (and bands) of a matrix_u32 block of nmajor rows, uploaded
+ * to L. need_room: fail (0, L empty) rather than abort if the device
+ * lacks the memory, keeping 256 MB free */
+static int build_layout(int dev, const uint32_t * q, size_t qsize,
+        unsigned int nmajor, unsigned int nminor, unsigned int words,
+        layout & L, int need_room)
+{
+    if (nmajor & ITEM_ATOMIC) {
+        fprintf(stderr, "bwc cuda: too many rows (%u)\n", nmajor);
+        return 0;
+    }
+    unsigned int const nbands = choose_bands(dev, nminor, words);
+    std::vector<item> items;
+    std::vector<uint32_t> qb;
+    if (nbands > 1)
+        qb.reserve(qsize > nmajor ? qsize - nmajor : 0);
+    L.nbands = nbands;
+    for (unsigned int b = 0 ; b < nbands ; b++) {
+        L.band_items[b] = items.size();
+        uint32_t const c0 = (uint32_t) ((uint64_t) nminor * b / nbands);
+        uint32_t const c1 = (uint32_t) ((uint64_t) nminor * (b + 1) / nbands);
+        if (!make_items(q, qsize, nmajor, c0, c1, items,
+                    nbands > 1 ? &qb : nullptr, L.has_split))
+            return 0;
+    }
+    L.band_items[nbands] = items.size();
+    if (nbands > 1) {
+        q = qb.data();
+        qsize = qb.size();
+    }
+    size_t const bytes = (qsize ? qsize : 1) * sizeof(uint32_t)
+        + (items.empty() ? 1 : items.size()) * sizeof(item);
+    if (need_room) {
+        size_t fr = 0, tot = 0;
+        CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+        if (fr < bytes + ((size_t) 256 << 20)) return 0;
+    }
+    CUDA_CHECK(cudaMalloc(&L.q, (qsize ? qsize : 1) * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&L.items, (items.empty() ? 1 : items.size()) * sizeof(item)));
+    L.nitems = items.size();
+    L.qsize = qsize;
+    CUDA_CHECK(cudaMemcpy(L.q, q, qsize * sizeof(uint32_t),
+                cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(L.items, items.data(),
+                items.size() * sizeof(item), cudaMemcpyHostToDevice));
+    return 1;
+}
+
+/* the transposition on the device: entries per column, then each entry
+ * at its column's next free place (an atomic counter per column: the
+ * order of the rows within a column varies, the products do not) */
+static __global__ void tr_count(const uint32_t * __restrict__ q,
+        const item * __restrict__ items, unsigned int nitems,
+        unsigned int * cnt)
+{
+    unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int const lane = threadIdx.x & 31;
+    if (w >= nitems) return;
+    item const it = items[w];
+    for (unsigned int k = lane ; k < it.len ; k += 32)
+        atomicAdd(cnt + q[it.begin + k], 1u);
+}
+
+/* hdr: exclusive prefix sum of (cnt + 1): where column j's length goes */
+static __global__ void tr_heads(const unsigned int * cnt,
+        const unsigned long long * hdr, unsigned int n, uint32_t * qt,
+        unsigned long long * pos)
+{
+    unsigned int const j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    qt[hdr[j]] = cnt[j];
+    pos[j] = hdr[j] + 1;
+}
+
+static __global__ void tr_fill(const uint32_t * __restrict__ q,
+        const item * __restrict__ items, unsigned int nitems,
+        unsigned long long * pos, uint32_t * qt)
+{
+    unsigned int const w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    unsigned int const lane = threadIdx.x & 31;
+    if (w >= nitems) return;
+    item const it = items[w];
+    uint32_t const r = it.row & ~ITEM_ATOMIC;
+    for (unsigned int k = lane ; k < it.len ; k += 32)
+        qt[atomicAdd(pos + q[it.begin + k], 1ull)] = r;
+}
+
+static __global__ void tr_plus_one(const unsigned int * cnt,
+        unsigned long long * out, unsigned int n)
+{
+    unsigned int const j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < n) out[j] = (unsigned long long) cnt[j] + 1;
+}
+
+/* M->L[1] from M->L[0]: column j of the stored block becomes row j,
+ * transposed on the device, then its items made on the host as for
+ * L[0]. 1 if built. */
+static int build_transpose(struct bwc_cuda_mat * M)
+{
+    layout const & A = M->L[0];
+    unsigned int const n = M->nminor;
+    cudaStream_t const s = M->stream;
+    double const t0 = wct_seconds();
+    size_t nent = 0;    /* A.q may hold the row lengths too (no bands) */
+    {
+        std::vector<item> items(A.nitems);
+        CUDA_CHECK(cudaMemcpyAsync(items.data(), A.items,
+                    A.nitems * sizeof(item), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        for (auto const & it : items) nent += it.len;
+    }
+    size_t const total = nent + n;
+    size_t tmp_bytes = 0;
+    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tmp_bytes,
+                (const unsigned long long *) nullptr,
+                (unsigned long long *) nullptr, (int) n, s));
+    /* room for the work arrays now, and for L[1] (about L[0]'s size)
+     * once they are freed */
+    size_t const work = total * sizeof(uint32_t) + (size_t) n * 20 + tmp_bytes;
+    size_t fr = 0, tot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    if (fr < work + ((size_t) 256 << 20)
+            || fr < total * sizeof(uint32_t) + (size_t) n * sizeof(item)
+                    + A.nitems * sizeof(item) + ((size_t) 256 << 20))
+        return 0;
+    uint32_t * qt;
+    unsigned int * cnt;
+    unsigned long long * hdr, * pos;
+    void * tmp;
+    CUDA_CHECK(cudaMalloc(&qt, total * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&cnt, (size_t) n * sizeof(unsigned int) + 1));
+    CUDA_CHECK(cudaMalloc(&hdr, (size_t) n * sizeof(unsigned long long) + 1));
+    CUDA_CHECK(cudaMalloc(&pos, (size_t) n * sizeof(unsigned long long) + 1));
+    CUDA_CHECK(cudaMalloc(&tmp, tmp_bytes + 1));
+    CUDA_CHECK(cudaMemsetAsync(cnt, 0, (size_t) n * sizeof(unsigned int), s));
+    unsigned int const bl = (unsigned int) (((size_t) A.nitems * 32 + 255) / 256);
+    if (bl) tr_count<<<bl, 256, 0, s>>>(A.q, A.items, A.nitems, cnt);
+    /* pos holds cnt + 1 for the scan, then the next free places */
+    if (n) tr_plus_one<<<(n + 255) / 256, 256, 0, s>>>(cnt, pos, n);
+    CUDA_CHECK(cub::DeviceScan::ExclusiveSum(tmp, tmp_bytes,
+                (const unsigned long long *) pos, hdr, (int) n, s));
+    if (n) tr_heads<<<(n + 255) / 256, 256, 0, s>>>(cnt, hdr, n, qt, pos);
+    if (bl) tr_fill<<<bl, 256, 0, s>>>(A.q, A.items, A.nitems, pos, qt);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<uint32_t> h(total);
+    CUDA_CHECK(cudaMemcpyAsync(h.data(), qt, total * sizeof(uint32_t),
+                cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+    cudaFree(qt); cudaFree(cnt); cudaFree(hdr); cudaFree(pos); cudaFree(tmp);
+    double const t1 = wct_seconds();
+    int const ok = build_layout(M->dev, h.data(), h.size(), n, M->nmajor,
+            M->words, M->L[1], 1);
+    if (getenv("CADO_BWC_CUDA_VERBOSE"))
+        fprintf(stderr, "mm_impl=cuda: transpose %.2f s on the GPU,"
+                " items and upload %.2f s\n", t1 - t0, wct_seconds() - t1);
+    return ok;
+}
+
 extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
         size_t qsize, unsigned int nmajor, unsigned int nminor,
         unsigned int words)
@@ -319,52 +509,25 @@ extern "C" struct bwc_cuda_mat * bwc_cuda_mat_create(const uint32_t * q,
         return nullptr;
     }
     int const dev = pick_device();
-    unsigned int const nbands = choose_bands(dev, nminor, words);
-    std::vector<item> items;
-    std::vector<uint32_t> qb;
-    unsigned int band_items[MAX_BANDS + 1];
-    int has_split = 0;
-    if (nbands > 1)
-        qb.reserve(qsize > nmajor ? qsize - nmajor : 0);
-    for (unsigned int b = 0 ; b < nbands ; b++) {
-        band_items[b] = items.size();
-        uint32_t const c0 = (uint32_t) ((uint64_t) nminor * b / nbands);
-        uint32_t const c1 = (uint32_t) ((uint64_t) nminor * (b + 1) / nbands);
-        if (!make_items(q, qsize, nmajor, c0, c1, items,
-                    nbands > 1 ? &qb : nullptr, has_split))
-            return nullptr;
-    }
-    band_items[nbands] = items.size();
-    if (nbands > 1) {
-        q = qb.data();
-        qsize = qb.size();
-    }
-
-    auto * M = new bwc_cuda_mat();
-    M->dev = dev;
-    M->nbands = nbands;
-    for (unsigned int b = 0 ; b <= nbands ; b++) M->band_items[b] = band_items[b];
-    M->nmajor = nmajor;
-    M->nminor = nminor;
-    M->words = words;
-    CUDA_CHECK(cudaSetDevice(M->dev));
+    CUDA_CHECK(cudaSetDevice(dev));
     /* bwc chose mm_impl=cuda: there is no CPU fallback from here */
     if (!cado_cuda_can_run("bwc cuda matmul")) {
         fprintf(stderr, "# bwc: mm_impl=cuda cannot run on this GPU; rebuild"
                 " for it, or use another mm_impl\n");
         exit(EXIT_FAILURE);
     }
+    auto * M = new bwc_cuda_mat();
+    M->dev = dev;
+    M->nmajor = nmajor;
+    M->nminor = nminor;
+    M->words = words;
+    if (!build_layout(dev, q, qsize, nmajor, nminor, words, M->L[0], 0)) {
+        delete M;
+        return nullptr;
+    }
     size_t const vmax = (size_t) (nmajor > nminor ? nmajor : nminor) * words;
-    CUDA_CHECK(cudaMalloc(&M->q, (qsize ? qsize : 1) * sizeof(uint32_t)));
-    M->nitems = items.size();
-    M->has_split = has_split;
-    CUDA_CHECK(cudaMalloc(&M->items, (items.empty() ? 1 : items.size()) * sizeof(item)));
     CUDA_CHECK(cudaMalloc(&M->vin, (vmax ? vmax : 1) * sizeof(uint64_t)));
     CUDA_CHECK(cudaMalloc(&M->vout, (vmax ? vmax : 1) * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMemcpy(M->q, q, qsize * sizeof(uint32_t),
-                cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(M->items, items.data(),
-                items.size() * sizeof(item), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaStreamCreateWithFlags(&M->stream, cudaStreamNonBlocking));
     for (auto & e : M->ev) CUDA_CHECK(cudaEventCreate(&e));
     return M;
@@ -377,11 +540,44 @@ extern "C" void bwc_cuda_mat_free(struct bwc_cuda_mat * M)
     cudaStreamSynchronize(M->stream);
     for (auto & e : M->ev) cudaEventDestroy(e);
     cudaStreamDestroy(M->stream);
-    cudaFree(M->q);
-    cudaFree(M->items);
+    free_layout(M->L[0]);
+    free_layout(M->L[1]);
     cudaFree(M->vin);
     cudaFree(M->vout);
     delete M;
+}
+
+/* the gather of layout L (nout bytes of dst), queued on stream s */
+static void launch_gather(layout const & L, size_t W, size_t nout,
+        uint64_t * dst, const uint64_t * src, cudaStream_t s)
+{
+    unsigned int const threads = 256;
+    /* split rows and bands accumulate; without bands, rows without
+     * entries are items too, so the plain gather writes every element */
+    if (L.has_split || L.nbands > 1 || !L.nitems)
+        CUDA_CHECK(cudaMemsetAsync(dst, 0, nout, s));
+    /* the bands one after the other, each XORing into dst (the first can
+     * store: dst is cleared and the band's rows are distinct) */
+    for (unsigned int b = 0 ; b < L.nbands ; b++) {
+        unsigned int const i0 = L.band_items[b];
+        unsigned int const ni = L.band_items[b + 1] - i0;
+        if (!ni) continue;
+        unsigned int const bl = (unsigned int)
+            (((size_t) ni * 32 + threads - 1) / threads);
+        item const * const it = L.items + i0;
+        bool const acc = b > 0;
+        switch (W) {
+#define GK(w) (acc ? gather_kernel<w, true><<<bl, threads, 0, s>>>(L.q, it, ni, src, dst) \
+               : gather_kernel<w, false><<<bl, threads, 0, s>>>(L.q, it, ni, src, dst))
+        case 1: GK(1); break;
+        case 2: GK(2); break;
+        case 4: GK(4); break;
+#undef GK
+        default: gather_kernel_any<<<bl, threads, 0, s>>>(L.q,
+                        it, ni, (unsigned int) W, acc, src, dst);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 /* the product on the device buffers, queued on M's stream */
@@ -390,43 +586,31 @@ static void launch_mul(struct bwc_cuda_mat * M, uint64_t * dst,
 {
     size_t const W = M->words;
     size_t const nout = (gather ? M->nmajor : M->nminor) * W * sizeof(uint64_t);
+    cudaStream_t const s = M->stream;
+    if (gather) {
+        launch_gather(M->L[0], W, nout, dst, src, s);
+        return;
+    }
+    if (!M->tr_state && ++M->nscatter >= TRANSPOSE_AFTER) {
+        const char * e = getenv("CADO_BWC_CUDA_TRANSPOSE");
+        M->tr_state = (e && *e == '0') ? -1 : build_transpose(M) ? 1 : -1;
+        if (getenv("CADO_BWC_CUDA_VERBOSE"))
+            fprintf(stderr, "mm_impl=cuda: GPU %d, transposed matrix %s\n",
+                    M->dev, M->tr_state > 0 ? "built" : "not built");
+    }
+    if (M->tr_state > 0) {
+        launch_gather(M->L[1], W, nout, dst, src, s);
+        return;
+    }
+    /* the scatter accumulates */
+    layout const & L = M->L[0];
+    CUDA_CHECK(cudaMemsetAsync(dst, 0, nout, s));
     unsigned int const threads = 256;
     unsigned int const blocks = (unsigned int)
-        (((size_t) M->nitems * 32 + threads - 1) / threads);
-    cudaStream_t const s = M->stream;
-    /* split rows, bands and the scatter accumulate; without bands, rows
-     * without entries are items too, so the plain gather writes every
-     * element */
-    if (!gather || M->has_split || M->nbands > 1 || !M->nitems)
-        CUDA_CHECK(cudaMemsetAsync(dst, 0, nout, s));
+        (((size_t) L.nitems * 32 + threads - 1) / threads);
     if (!blocks) return;
-    if (gather) {
-        /* the bands one after the other, each XORing into dst (the
-         * first can store: dst is cleared and the band's rows are
-         * distinct) */
-        for (unsigned int b = 0 ; b < M->nbands ; b++) {
-            unsigned int const i0 = M->band_items[b];
-            unsigned int const ni = M->band_items[b + 1] - i0;
-            if (!ni) continue;
-            unsigned int const bl = (unsigned int)
-                (((size_t) ni * 32 + threads - 1) / threads);
-            item const * const it = M->items + i0;
-            bool const acc = b > 0;
-            switch (W) {
-#define GK(w) (acc ? gather_kernel<w, true><<<bl, threads, 0, s>>>(M->q, it, ni, src, dst) \
-                   : gather_kernel<w, false><<<bl, threads, 0, s>>>(M->q, it, ni, src, dst))
-            case 1: GK(1); break;
-            case 2: GK(2); break;
-            case 4: GK(4); break;
-#undef GK
-            default: gather_kernel_any<<<bl, threads, 0, s>>>(M->q,
-                            it, ni, M->words, acc, src, dst);
-            }
-        }
-    } else {
-        scatter_kernel<<<blocks, threads, 0, s>>>(M->q, M->items,
-                M->nitems, M->words, src, dst);
-    }
+    scatter_kernel<<<blocks, threads, 0, s>>>(L.q, L.items, L.nitems,
+            M->words, src, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 

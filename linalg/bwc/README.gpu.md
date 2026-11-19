@@ -45,6 +45,7 @@ Environment switches:
 | `CADO_BWC_GPU_COMM=nccl\|mpi` | multi-GPU transport (default NCCL if built in) |
 | `CADO_BWC_CUDA_VERBOSE=1` | per-process product count and kernel/copy times |
 | `CADO_BWC_CUDA_BANDS=<n>` | column bands of the gather product (default: from the L2 size, see below) |
+| `CADO_BWC_CUDA_TRANSPOSE=0` | keep the atomic scatter for the other direction (default: a transposed copy, see below) |
 | `CADO_BWC_SIMULATE_GPUS=<n>` | testing: pretend there are n GPUs (they share the real ones; pass it to the ranks with `mpi_extra_args="-x CADO_BWC_SIMULATE_GPUS"`) |
 
 ## How it works
@@ -173,3 +174,32 @@ Full bwc.pl on the c160 matrix (same command as cado-nfs.py's), before
 s, lingen 129 s, gather 6 -> 19 s; total 4360 -> 2524 s (prep 48 -> 5 s
 only because the matrix cache existed). 2 x 64 kernel vectors found
 (rank 64 each), as before.
+
+## The other direction: a transposed copy instead of the scatter (Nov 2026)
+
+secure (and the bwc gather program) multiply in the direction the matrix
+is not stored for: an atomic XOR per entry. On the c160 matrix, at 64
+bits, 45 ms per product; secure does interval + 16 of them (5016: 240 s
+of the 2524 s above). After 8 such products the matrix is now
+transposed on the GPU (entries counted per column with atomics, a CUB
+prefix sum, each entry put at its column's next place with a 64-bit
+atomic counter, so the order within a column varies from run to run but
+the products do not), the items made on the host as for the stored
+matrix (bands included), and the products are gathers. Only if the GPU
+has room for the second copy (it keeps 256 MB free); otherwise, and with
+`CADO_BWC_CUDA_TRANSPOSE=0`, the scatter.
+
+secure on the c160 matrix with interval=500 (516 products): 27.1 s ->
+11.4 s (transposition 2.2 s on the GPU, items and upload 0.7 s; then
+about 10 ms per product); check vectors Cd0-64.500 and Cv0-64.516
+identical. A host transposition was tried first: 35 s on one thread,
+28 s on 32 threads by item range (each column's rows from all threads
+side by side: false sharing), 15 s by column range (every thread reads
+every entry). 70/70 bwc and matmul tests, also with 3 bands forced and
+with the transposition off.
+
+Full bwc.pl on the c160 matrix, with bands and the transposed copy:
+krylov 1402 s, mksol 714 s, secure 240 -> 55 s, lingen 128 s, gather
+21 s (its K files written at 48 MB/s against 446 MB/s in the original
+run: the disk, not the products); total 2337 s, against 4360 s before
+the bands. 2 x 64 kernel vectors found (rank 64 each).
