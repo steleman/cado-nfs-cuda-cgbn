@@ -426,3 +426,16 @@ The default is now 2^21 plus a quarter of a power of 2 per doubling
 For much larger factor bases (RSA-1024: lim around 2^31 or more) this
 rule is an extrapolation from three points; `CADO_LAS_GPU_SLAB_LOG`
 sets the size to tune it there.
+
+Tried at c160 and dropped (12000 q, Machine,16,2, 2^22 slabs, 10.9 s):
+- The norms are not on the critical path: computed for the first slab
+  only and reused for the others, the run took 11.0 s. They are 43% of
+  the summed kernel time, but run on a few SMs next to the other
+  subjobs' kernels.
+- Walk positions updated in place, only for the lattices with a point in
+  the slab (instead of copying all ~5.3 million positions per slab):
+  10.5 s without the copy needed for an exact overflow redo, 13 s with
+  it (the old value written, scattered, before each change). The copy
+  is not the cost the slab size measurements suggested.
+- Subjob layouts with 2^22 slabs: Machine,8,4 10.55 s, 12,2 10.72 s,
+  16,2 10.9 s, 20,1 10.97 s, 24,1 11.08 s, 32,1 11.03 s: within 4%.
