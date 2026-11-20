@@ -804,7 +804,110 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
  * lsg_bucket_resieve scans a slab's buckets for the survivors. A bucket
  * holds bkcap updates; more (bkcnt past it, ovf) restarts the special-q
  * with larger buckets. */
-__global__ void lsg_bucket_fill(const lsg_lat * lats, uint32_t t0, uint32_t t1,
+/* A block walks its lattices (blockDim at a time) through windows of
+ * FILL_WT tiles, staging their points per tile in shared memory (a shared
+ * atomic each) and flushing each tile's points at the end of the window
+ * with one global atomic and contiguous writes: with a global atomic per
+ * point (its result needed for the address) and two scattered 4-byte
+ * writes, the fill of all the bucket-sieved primes took 9.2 s of kernel
+ * time at c160, more than the walk with atomic sums it replaced. Windows
+ * where no lattice of the block has a point are skipped (but with the
+ * lattices of q >= the window, about every window has a point of one of
+ * the block's lattices: those go through lsg_bucket_fill_direct; with
+ * all in this kernel the c160 took 22 s). A tile's staging that is full
+ * sends the point directly. */
+#define FILL_WT 32
+#define FILL_S 128
+__global__ void __launch_bounds__(256) lsg_bucket_fill(const lsg_lat * lats, uint32_t t0, uint32_t t1,
+        lfg_qinfo Q, bool first, uint32_t * X, lsg_cst * cst,
+        uint64_t ulo, uint64_t uhi, uint32_t * bk, uint32_t * bkl, uint32_t bkcap,
+        uint32_t * bkcnt, uint32_t * ovf)
+{
+    __shared__ uint32_t s_val[FILL_WT][FILL_S];
+    __shared__ uint32_t s_lat[FILL_WT][FILL_S];
+    __shared__ uint32_t s_cnt[FILL_WT];
+    __shared__ unsigned long long s_min;
+    uint32_t const maskI = (1u << Q.logI) - 1;
+    uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
+    uint64_t const W = (uint64_t) FILL_WT << TILE_LOG;
+    for (uint32_t k = threadIdx.x; k < FILL_WT; k += blockDim.x) s_cnt[k] = 0;
+    auto const direct = [&](uint32_t tile, uint32_t v, uint32_t t) {
+        uint32_t const k = atomicAdd(&bkcnt[tile], 1u);
+        if (k < bkcap) {
+            size_t const o = (size_t) tile * bkcap + k;
+            bk[o] = v; bkl[o] = t;
+        } else atomicMax(ovf, k + 1);
+    };
+    for (uint64_t g0 = t0 + (uint64_t) blockIdx.x * blockDim.x; g0 < t1;
+            g0 += (uint64_t) gridDim.x * blockDim.x) {
+        uint32_t const t = (uint32_t) (g0 + threadIdx.x);
+        lfg_state st;
+        st.x = UINT64_MAX;
+        uint32_t add = 0;
+        if (t < t1) {
+            if (first) {
+                lsg_lat const E = lats[t];
+                pli_t L {};
+                if (!setup_walk(E, Q, st, L)) st.x = UINT64_MAX;
+                cst[t] = make_cst(L, Q.logI, E.logp);
+                add = E.logp;
+            } else {
+                uint64_t const x = X[t];
+                if (x < uhi) {
+                    lsg_cst const C = cst[t];
+                    load_walk(st, x, C, Q.logI);
+                    add = cst_logp(C);
+                }
+            }
+        }
+        for (;;) {
+            /* the window of the block's first point */
+            if (threadIdx.x == 0) s_min = UINT64_MAX;
+            __syncthreads();
+            if (st.x < uhi) atomicMin(&s_min, (unsigned long long) st.x);
+            __syncthreads();
+            uint64_t const m = s_min;
+            if (m >= uhi) break;
+            uint64_t const wlo = ulo + ((m - ulo) / W) * W;
+            uint64_t const whi = min(uhi, wlo + W);
+            for (; st.x < whi; step(st, maskI))
+                if (st.x & even_mask) {
+                    uint32_t const y = (uint32_t) (st.x - ulo);
+                    uint32_t const v = ((y & ((1u << TILE_LOG) - 1)) << 8) | add;
+                    uint32_t const tl = (uint32_t) ((st.x - wlo) >> TILE_LOG);
+                    uint32_t const k = atomicAdd(&s_cnt[tl], 1u);
+                    if (k < FILL_S) { s_val[tl][k] = v; s_lat[tl][k] = t; }
+                    else direct(y >> TILE_LOG, v, t);
+                }
+            __syncthreads();
+            /* a warp per tile of the window */
+            uint32_t const lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+            uint32_t const tile0 = (uint32_t) ((wlo - ulo) >> TILE_LOG);
+            for (uint32_t tl = warp; tl < FILL_WT; tl += blockDim.x >> 5) {
+                uint32_t const n = min(s_cnt[tl], (uint32_t) FILL_S);
+                if (!n) continue;
+                uint32_t base = 0;
+                if (lane == 0) base = atomicAdd(&bkcnt[tile0 + tl], n);
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (lane == 0 && base + n > bkcap) atomicMax(ovf, base + n);
+                size_t const o = (size_t) (tile0 + tl) * bkcap;
+                for (uint32_t k = lane; k < n; k += 32)
+                    if (base + k < bkcap) {
+                        bk[o + base + k] = s_val[tl][k];
+                        bkl[o + base + k] = s_lat[tl][k];
+                    }
+            }
+            __syncthreads();
+            for (uint32_t k = threadIdx.x; k < FILL_WT; k += blockDim.x) s_cnt[k] = 0;
+            __syncthreads();
+        }
+        if (t < t1 && (first || st.x != UINT64_MAX)) X[t] = pos32(st.x);
+    }
+}
+
+/* the lattices of q >= the fill window (FILL_WT tiles): a few points a
+ * window, each sent directly (a global atomic, two writes) */
+__global__ void lsg_bucket_fill_direct(const lsg_lat * lats, uint32_t t0, uint32_t t1,
         lfg_qinfo Q, bool first, uint32_t * X, lsg_cst * cst,
         uint64_t ulo, uint64_t uhi, uint32_t * bk, uint32_t * bkl, uint32_t bkcap,
         uint32_t * bkcnt, uint32_t * ovf)
@@ -1035,6 +1138,7 @@ struct lsg_ctx {
      * superslab's tiles (bkcap updates each) and their counts */
     int buckets = -1;           /* CADO_LAS_GPU_BUCKETS: 0 off, 1 on, -1 auto */
     int bucket_shift = 0;
+    int fill_wlog = 5;          /* log2 FILL_WT: staged fill below 2^(TILE_LOG + this) */
     int super_shift = -1;       /* CADO_LAS_GPU_SUPER_SHIFT; -1: from the budget */
     size_t bucket_budget = 0;   /* bytes of buckets for this subjob */
     bool bucket_budget_set = false;     /* 40% of the GPU's memory, shared */
@@ -1463,11 +1567,21 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 if (!bucket[side]) continue;
                 CK(cudaMemsetAsync(c->d_bkcnt[side], 0, ntiles_super * sizeof(uint32_t), c->stream));
                 uint32_t const t0 = (uint32_t) ndense[side], t1 = (uint32_t) ntab[side];
-                lsg_bucket_fill<<<(t1 - t0 + 255) / 256, 256, 0, c->stream>>>(
-                        sides[side].table->d, t0, t1, Q, first, c->d_x[side][0],
-                        c->d_cst[side], ulo, std::min(area, ulo + super),
-                        c->d_bk[side], c->d_bkl[side], c->bkcap[side],
-                        c->d_bkcnt[side], c->d_counts + 3);
+                /* staged below the window size, direct above */
+                uint32_t const tm = (uint32_t) std::max(ndense[side],
+                        sides[side].table->first_ge[std::min(32, TILE_LOG + c->fill_wlog)]);
+                if (tm > t0)
+                    lsg_bucket_fill<<<(unsigned) std::min<size_t>((tm - t0 + 255) / 256, 4 * (size_t) c->nsm), 256, 0, c->stream>>>(
+                            sides[side].table->d, t0, tm, Q, first, c->d_x[side][0],
+                            c->d_cst[side], ulo, std::min(area, ulo + super),
+                            c->d_bk[side], c->d_bkl[side], c->bkcap[side],
+                            c->d_bkcnt[side], c->d_counts + 3);
+                if (t1 > tm)
+                    lsg_bucket_fill_direct<<<(t1 - tm + 255) / 256, 256, 0, c->stream>>>(
+                            sides[side].table->d, tm, t1, Q, first, c->d_x[side][0],
+                            c->d_cst[side], ulo, std::min(area, ulo + super),
+                            c->d_bk[side], c->d_bkl[side], c->bkcap[side],
+                            c->d_bkcnt[side], c->d_counts + 3);
             }
             CK(cudaMemcpyAsync(c->h_counts + 3, c->d_counts + 3, sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, c->stream));

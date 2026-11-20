@@ -559,3 +559,37 @@ subjobs on this 32 GB GPU, and the gain is limited by the superslab
 size: the RTX PRO 6000 (96 GB) and the B200 (180 GB) hold larger ones.
 The medium primes (2^14 to the slab size), most of the points, are still
 walked per slab with global atomics.
+
+### The medium primes in buckets: measured, not the default (Nov 2026)
+
+The primes from 2^14 to the slab size make most of the points and are
+still walked per slab with global atomics into the sums. Putting them in
+the buckets too (CADO_LAS_GPU_BUCKET_SHIFT=-8 or lower):
+
+- with lsg_bucket_fill as it was (a global atomic per point, whose
+  result gives the address, and two scattered writes) the fill alone
+  took 9.2 s of kernel time at c160 (the dense walk, resieving included,
+  ~10 s): c160 8.1 -> 9.6 s;
+- lsg_bucket_fill now stages the points of the lattices of q below its
+  window (32 tiles, 2^19 positions) per tile in shared memory and sends
+  each tile's points with one atomic and contiguous writes; the larger q
+  (few points a window: a block would visit nearly every window for a
+  few points; 22 s at c160 when all went through it) keep the direct
+  fill (lsg_bucket_fill_direct). c160 9.4 s, still slower than the
+  atomics: writing and reading a 4-byte update (plus the lattice for the
+  resieving) costs about what an L2 atomic does on this GPU.
+- I=16 (Machine,4,8, 57 special-q): lim 2^28 17.6 -> 19.7 s, lim 2^30
+  33.9 -> 32.2 s. On the 32 GB GPU the larger buckets force smaller
+  superslabs (the large primes are then walked more often); the RTX PRO
+  6000 and the B200 should be measured again.
+
+Default unchanged (the slab size as the threshold). Relations identical
+with all the primes in buckets (c160, I=16 lim 2^30), GPU sieve check 0
+mismatches at I=11..15, 160/160 las, sieve and F9 tests with
+CADO_LAS_GPU_BUCKETS=1 CADO_LAS_GPU_BUCKET_SHIFT=-12.
+
+Also tried: the fused walk's next-slab sieving in windows of 2^17..2^20
+positions, the block's lattices going through each window together, so
+that the atomics of the running blocks fall in a part of the sums the L2
+holds: no gain (c160 8.69 s without windows; 9.09, 9.79, 8.84 and 11.18 s
+with windows of 2^19, 2^18, 2^20 and 2^17 positions).
