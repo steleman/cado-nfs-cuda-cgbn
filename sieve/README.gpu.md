@@ -593,3 +593,37 @@ positions, the block's lattices going through each window together, so
 that the atomics of the running blocks fall in a part of the sums the L2
 holds: no gain (c160 8.69 s without windows; 9.09, 9.79, 8.84 and 11.18 s
 with windows of 2^19, 2^18, 2^20 and 2^17 positions).
+
+### The small sieve's end: 4 positions a thread, and 3 and 5 summed (Nov 2026)
+
+lsg_small_tiles' last pass (the tile's sums plus the slab's, minus the
+norms) now takes 4 consecutive positions per thread: the 16-bit sums are
+read 2 words at a time, added with __vadd2 and their low bytes packed
+(the value is modulo 256, as before), the powers of 2 (pattern_word) and
+the odd entries below added bytewise (__vadd4), and S = norm - sum
+clamped at 0 is one __vsubus4 on 4 bytes read and written as a word.
+
+The odd entries of q < 16 (3, 5, 7, 9, 11, 13) took 0.64 s of kernel
+time at c160 (13% of lsg_small_tiles: skipping them, a wrong result,
+gave 8.12 -> 7.75 s). They can be summed per thread too, per group of 4
+positions: the offset of the first hit in the group, (r j + I/2 - i) mod
+q, by a multiplication by 2^32/q rounded up (exact for the values below
+2^24), then moved by 2048 mod q from one group of the row to the next.
+That is cheaper than the atomics for q = 3 and 5 only (small tiles
+kernel time at c160, 12000 q: 4.10 s with none, 3.83 s with q < 6, 3.88,
+3.94 and 4.04 s with q < 8, 10, 16), and only when a tile is one row (I
+>= 2^14): with several rows a tile, a row's start costs more than the
+atomics it saves (+8% at c120, +4% at c140). The sums are bytewise
+(__vadd4): (0,0) has every entry, and plain additions carried into
+(1,0) (the GPU sieve check found it with all odd q < 256).
+
+c160 (12000 q, Machine,16,2) 8.16 -> 7.72 s, c140 3.95 -> 3.74 s, c120
+2.16 -> 2.08 s; I=16 lim 2^28 (57 special-q) 16.7 -> 16.0 s, lim 2^30
+within its noise (31.8..37.9 s for both). Relations identical; GPU sieve
+check, by default and with CADO_LAS_GPU_PATTERN_ODD=256, 0 mismatches at
+I=10..13 and 1 at I=14 and I=15 on 400 special-q of the c140 (a position
+with CPU 0 and GPU 25x, the same with the 0088 and older binaries, and
+no relation there: GPU and CPU relations identical on that range);
+160/160 las, sieve and F9 tests, also with CADO_LAS_GPU_PATTERN_ODD=256.
+CADO_LAS_GPU_PATTERN_ODD=n sums the odd q < n (at most 256) for every
+I; 0 turns it off.

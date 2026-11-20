@@ -483,10 +483,11 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
 
 /* {{{ small primes, and the final values */
 
-/* the sum of the logp of the entries P (q a power of 2, <= 256) that hit
- * position i of row j: i == r j + I/2 (mod q), with j / g for the
- * projective ones (kind 1) on the rows j == 0 (mod g) */
-__device__ __forceinline__ uint32_t pattern_sum(const lsg_small * P, uint32_t n,
+/* The logp of the entries P (q a power of 2, <= 256) that hit positions
+ * i..i+3 of row j, one byte each: i == r j + I/2 (mod q), with j / g for
+ * the projective ones (kind 1) on the rows j == 0 (mod g); bytewise sums,
+ * modulo 256 */
+__device__ __forceinline__ uint32_t pattern_word(const lsg_small * P, uint32_t n,
         uint32_t j, uint32_t i, uint32_t hI)
 {
     uint32_t sum = 0;
@@ -499,12 +500,17 @@ __device__ __forceinline__ uint32_t pattern_sum(const lsg_small * P, uint32_t n,
             jj = j / s.g;
         }
         uint64_t const v = (uint64_t) s.r * jj + hI;
-        if (!(((uint64_t) i - v) & (q - 1))) sum += s.logp;
+        for (uint32_t o = (uint32_t) (v - i) & (q - 1); o < 4; o += q)
+            sum = __vadd4(sum, (uint32_t) s.logp << (8 * o));
     }
     return sum;
 }
-__global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, uint32_t n,
-        uint32_t nwarp_entries, const lsg_small * P, uint32_t npat, int logI, uint64_t lo,
+/* threads of lsg_small_tiles, and the groups of 4 positions per thread */
+#define SMALL_THREADS 512
+#define SMALL_GROUPS ((1u << TILE_LOG) / (4 * SMALL_THREADS))
+__global__ void __launch_bounds__(SMALL_THREADS, 3) lsg_small_tiles(const lsg_small * E, uint32_t n,
+        uint32_t nwarp_entries, const lsg_small * P, uint32_t npat, uint32_t nodd,
+        uint32_t qodd, int logI, uint64_t lo,
         const uint32_t * SSl, const uint8_t * norms, uint8_t * S,
         const uint32_t * bk, uint32_t bkcap, const uint32_t * bkcnt)
 {
@@ -527,9 +533,13 @@ __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, u
      * projective, every position of their rows) are not sieved with atomics:
      * their hits fall in few shared memory banks (all in one for q >= 64),
      * and they were half the tiny primes' cost at c160. A thread's positions
-     * in a row (k = threadIdx.x + 512 m) all have the same residue mod 256
+     * in a row (4 (threadIdx.x + 512 m) + b, byte b of a word) have one
+     * residue mod 256 per b
      * when the rows have 256 positions or more, so each thread sums those
-     * entries once per row, at the end (pattern_sum). */
+     * entries once per row, at the end (pattern_word). The odd entries of
+     * q < qodd (P + npat, nodd of them: 3 and 5 by default, I >= 2^14)
+     * are summed per thread too, per group of 4 positions (the atomics of
+     * q < 16 were 13% of this kernel at c160). */
     bool const pat = P != nullptr;
     /* the bucket of the tile (lsg_bucket_fill) */
     if (bk) {
@@ -553,7 +563,8 @@ __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, u
         uint32_t const e = pr / nrows, dr = pr - e * nrows;
         lsg_small const s = E[e];
         uint32_t const q = s.q;
-        if (pat && !(q & (q - 1))) continue;
+        if (npat && !(q & (q - 1))) continue;
+        if ((q & 1) && q > 1 && q < qodd) continue;
         uint32_t const j = j0 + dr;
         uint32_t jj = j;
         if (s.kind != 0) {
@@ -579,6 +590,7 @@ __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, u
         uint32_t const e = pr / nrows, dr = pr - e * nrows;
         lsg_small const s = E[e];
         uint32_t const q = s.q;
+        if ((q & 1) && q > 1 && q < qodd) continue;
         uint32_t const j = j0 + dr;
         uint32_t jj = j;
         if (s.kind != 0) {
@@ -596,23 +608,72 @@ __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, u
             atomicAdd(&sh[x >> 1], add << (16 * (x & 1)));
         }
     }
-    __syncthreads();
-    uint32_t prow = UINT32_MAX, psum = 0;
-    for (uint32_t k = threadIdx.x; k < npos; k += blockDim.x) {
-        uint64_t const x = rel + k;
-        if (pat) {
-            uint32_t const dr = k / rowlen;
+    /* the odd pattern entries: w[m], the bytes of group m of the thread
+     * (positions 4 (threadIdx.x + SMALL_THREADS m) .. + 3 of the tile) */
+    uint32_t w[SMALL_GROUPS];
+#pragma unroll
+    for (uint32_t m = 0; m < SMALL_GROUPS; m++) w[m] = 0;
+    uint32_t const logrow = logI >= TILE_LOG ? TILE_LOG : logI;
+    for (uint32_t e = 0; e < nodd; e++) {
+        lsg_small const s = P[npat + e];
+        uint32_t const q = s.q;
+        /* n mod q for n < 2^24 (q < 256) */
+        uint32_t const mg = 0xffffffffu / q + 1;
+#define MODQ(n) ((n) - q * __umulhi((n), mg))
+        uint32_t const hq = MODQ(hI), rq = MODQ(s.r);
+        /* o: the first hit at or after the group, minus its first position;
+         * the next group of the row is SMALL_THREADS * 4 further */
+        uint32_t const d = MODQ(SMALL_THREADS * 4);
+        uint32_t prow = UINT32_MAX, o = 0;
+        bool skip = false;
+#pragma unroll
+        for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
+            uint32_t const k = 4 * (threadIdx.x + SMALL_THREADS * m);
+            uint32_t const dr = k >> logrow;
             if (dr != prow) {
                 prow = dr;
-                psum = pattern_sum(P, npat, j0 + dr,
-                        ilo + (k & (rowlen - 1)), hI);
+                uint32_t const j = j0 + dr;
+                uint32_t jj = j;
+                skip = false;
+                if (s.kind != 0) {
+                    skip = j % s.g;
+                    jj = j / s.g;
+                }
+                o = MODQ(rq * MODQ(jj) + hq) + q - MODQ(ilo + (k & (rowlen - 1)));
+                if (o >= q) o -= q;
+            } else {
+                o = o >= d ? o - d : o + q - d;
+            }
+            if (skip) continue;
+            /* bytewise: no carry into the next position ((0,0) has
+             * all the entries) */
+            if (o < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * o));
+            if (o + q < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * (o + q)));
+        }
+#undef MODQ
+    }
+    __syncthreads();
+    /* 4 positions per thread at a time: the low bytes of the 16-bit sums
+     * (the final value is modulo 256, as the CPU's), and S = norm - sum
+     * clamped at 0, 4 bytes at a time */
+    uint32_t prow = UINT32_MAX, psum = 0;
+#pragma unroll
+    for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
+        uint32_t const k = 4 * (threadIdx.x + SMALL_THREADS * m);
+        uint64_t const x = rel + k;
+        if (pat) {
+            uint32_t const dr = k >> logrow;
+            if (dr != prow) {
+                prow = dr;
+                psum = pattern_word(P, npat, j0 + dr, ilo + (k & (rowlen - 1)), hI);
             }
         }
-        uint32_t const sl = (SSl[x >> 1] >> (16 * (x & 1))) & 0xffff;
-        uint32_t const ss = (sh[k >> 1] >> (16 * (k & 1))) & 0xffff;
-        uint8_t const sum = (uint8_t) (sl + ss + psum);
-        uint8_t const nv = norms[x];
-        S[x] = nv > sum ? nv - sum : 0;
+        uint2 const a = *(const uint2 *) (SSl + (x >> 1));
+        uint2 const b = *(const uint2 *) (sh + (k >> 1));
+        uint32_t sum = __byte_perm(__vadd2(a.x, b.x), __vadd2(a.y, b.y), 0x6420);
+        sum = __vadd4(__vadd4(sum, psum), w[m]);
+        uint32_t const nv = *(const uint32_t *) (norms + x);
+        *(uint32_t *) (S + x) = __vsubus4(nv, sum);
     }
 }
 /* }}} */
@@ -1421,7 +1482,17 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
 
     /* per side: inputs of this q, buffers, walk states (table, then the
      * extra lattices) */
-    uint32_t nwe[2] = { 0, 0 }, npat[2] = { 0, 0 };
+    uint32_t nwe[2] = { 0, 0 }, npat[2] = { 0, 0 }, nodd[2] = { 0, 0 };
+    /* odd q below this are summed per thread in lsg_small_tiles (at most
+     * 256: its MODQ). By default 3 and 5, when a tile is in one row (I >=
+     * 2^TILE_LOG): with several rows per tile, each row's start costs more
+     * than the atomics saved (small tiles +8% at c120, +4% at c140; -6%
+     * at c160). */
+    static long const qodd_env = [] {
+        char const * e = getenv("CADO_LAS_GPU_PATTERN_ODD");
+        return e ? std::min(256L, std::max(0L, atol(e))) : -1L;
+    }();
+    uint32_t const qodd = qodd_env >= 0 ? (uint32_t) qodd_env : logI >= TILE_LOG ? 6u : 0u;
     size_t ntab[2] = { 0, 0 }, nlat[2] = { 0, 0 };
     for (int side = 0; side < nsides; side++) {
         lsg_side const & sd = sides[side];
@@ -1449,13 +1520,20 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
          * thread's positions in a row then have one residue mod 256) */
         static thread_local std::vector<lsg_small> pv;
         pv.assign(sd.small, sd.small + sd.nsmall);
-        npat[side] = 0;
-        if (logI >= 8 && !getenv_flag_off("CADO_LAS_GPU_PATTERN"))
+        npat[side] = nodd[side] = 0;
+        if (logI >= 8 && !getenv_flag_off("CADO_LAS_GPU_PATTERN")) {
             for (uint32_t e = 0; e < nwe[side]; e++)
                 if (!(sd.small[e].q & (sd.small[e].q - 1))) {
                     pv.push_back(sd.small[e]);
                     npat[side]++;
                 }
+            /* then the odd entries of q < qodd (sorted by q) */
+            for (uint32_t e = 0; e < sd.nsmall && sd.small[e].q < qodd; e++)
+                if ((sd.small[e].q & 1) && sd.small[e].q > 1) {
+                    pv.push_back(sd.small[e]);
+                    nodd[side]++;
+                }
+        }
         grow(c->d_small[side], c->cap_small[side], pv.size() + 1);
         if (!pv.empty())
             CK(cudaMemcpyAsync(c->d_small[side], pv.data(), pv.size() * sizeof(lsg_small),
@@ -1635,9 +1713,10 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         xc + ntab[side], cs + ntab[side], xn ? xn + ntab[side] : nullptr,
                         lo, hi, SS);
             }
-            lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
+            lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), SMALL_THREADS, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
                     c->d_small[side], (uint32_t) sd.nsmall, nwe[side],
-                    npat[side] ? c->d_small[side] + sd.nsmall : nullptr, npat[side],
+                    npat[side] + nodd[side] ? c->d_small[side] + sd.nsmall : nullptr, npat[side],
+                    nodd[side], nodd[side] ? qodd : 0,
                     logI, lo, SS, norms,
                     c->d_S[side],
                     bucket[side] ? c->d_bk[side] + (size_t) tile_off * c->bkcap[side] : nullptr,
