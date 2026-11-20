@@ -439,3 +439,44 @@ Tried at c160 and dropped (12000 q, Machine,16,2, 2^22 slabs, 10.9 s):
   is not the cost the slab size measurements suggested.
 - Subjob layouts with 2^22 slabs: Machine,8,4 10.55 s, 12,2 10.72 s,
   16,2 10.9 s, 20,1 10.97 s, 24,1 11.08 s, 32,1 11.03 s: within 4%.
+
+### The walk state: 4-byte positions in place, 16-byte steps (Nov 2026)
+
+At c160 the GPU is bound by DRAM traffic, not by any one kernel: kernels
+run 98% of the wall time (2 to 8 at once), and a special-q moved about
+10 GB. The largest streaming part was the walk state of the ~5.3
+million bucket-sieved lattices, read (and copied forward) in each of the
+32 slabs. Three changes, relations identical:
+
+- Positions in 32 bits (the area is at most 2^31; past it, saturated):
+  c160 12000 q, Machine,16,2, 10.9 -> 9.66 s.
+- Positions updated in place, written only when they move (instead of
+  copied to a second array every slab): 9.66 -> 9.5 s. A slab can then
+  not be redone from its start, so a survivor or hit list overflow now
+  restarts the special-q with room for the whole of it (extrapolated
+  from the slab reached; kept for the next special-q). Tested with
+  16-entry initial lists: dozens of restarts, relations identical.
+- The steps as the reduced basis (mi0, j0, j1, i1 and logp: 16 bytes,
+  one aligned load) instead of the 64-bit increments (24 bytes, across
+  two 32-byte sectors); load_walk derives the increments as setup_walk
+  did: 9.5 -> 8.85 s.
+
+c160 -19%, c140 (25000 q) 4.63 -> 4.06 s (-12%), c120 (30000 q) 2.13 ->
+2.15 s (unchanged). GPU sieve check 0 mismatches at I=12..15 (c120
+polynomial) and on the c160; 160/160 las, sieve and F9 tests. The slab
+default (2^22 at c160) is still the best (2^21 9.81 s, 2^23 9.80 s).
+`CADO_LAS_GPU_SIEVE_CHECK=1` printed its summary only with
+`CADO_LAS_GPU_SIEVE=0`; it now prints it in any case.
+
+Tried and dropped:
+- Per-slab lists for the lattices of q >= the slab size (an entry
+  (lattice, position) in the list of the slab of its next point, so
+  that a slab only touches the lattices with a point in it): relations
+  identical, but 10.9 -> 12.3 s at 2^22 slabs, slower at every
+  threshold and slab size; the appends cost more than the visits saved.
+  Without the sums' atomics (a timing experiment) the walks alone took
+  8.55 s: the atomics are at most a fifth of the time.
+- Software pipelining of lsg_resieve_sieve (the next lattices' position
+  and steps loaded one and two iterations ahead): Nsight Compute had
+  shown its warps waiting on loads 71% of the time, alone; with 16
+  subjobs other warps hide that, and the time did not change (10.92 s).

@@ -661,7 +661,7 @@ void las_sieve_gpu_check_region(nfs_work const & ws, int side, unsigned int N,
 
 void las_sieve_gpu_report()
 {
-    if (real_mode() && stats_calls) {
+    if (real_mode() && !check_mode() && stats_calls) {
         verbose_fmt_print(0, 1, "# GPU siever: {} special-q, {:.2f} s"
                 " (GPU and copies), {} survivors, {} rejected by the GPU"
                 " cofactor filter\n", stats_calls, stats_wall,

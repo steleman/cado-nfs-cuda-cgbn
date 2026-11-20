@@ -329,7 +329,8 @@ __global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
 /* {{{ large primes */
 /* setup_lattice of las-gpu-lattice.cuh, but every lattice is walked
  * (the CPU's special cases enumerate the same points) */
-__device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & st)
+__device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & st,
+        pli_t & Lout)
 {
     lfg_lat const & lat = E.L;
     for (int k = 0; k < Q.nqfac; k++)
@@ -384,36 +385,68 @@ __device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & s
         if (i >= st.bound_warp) st.x += st.inc_warp;
         if (i < st.bound_step) st.x += st.inc_step;
     }
+    Lout = L;
     if (L.mi0 == 0 && L.j0 == 0) return false;
     return true;
 }
 
 /* The walk of each p-lattice over the slab [lo, hi) of the region. Its
  * state is split: the steps (lsg_cst, fixed for the special-q, written
- * once by setup_walk in the first slab) and the position x, in two
- * arrays, x of the slab and x of the next one. Only x changes from slab
- * to slab, and a lattice with no point in a slab (its x is past hi) costs
- * reading x alone: 16 bytes instead of the 136 that reading and writing
- * the whole 32-byte state cost in the sieving and resieving passes (c140:
- * 1.6 million lattices, 4 slabs a special-q). lo is even. */
-struct lsg_cst {
-    uint64_t inc_warp, inc_step;
-    uint32_t bound_step;
-    uint32_t bound_warp;    /* <= I <= 2^16; bits 24..31: logp (lsg_large
-                               then need not read the lattice) */
+ * once by setup_walk in the first slab) and the position x (32 bits, see
+ * pos32). Only x changes from slab to slab; a lattice with no point in a
+ * slab (its x is past hi) costs reading x alone, 4 bytes. The host passes
+ * the same array as x_cur and x_next: the positions are updated in place,
+ * and written only when they change (a slab is not redone: lsg_sieve
+ * starts the special-q again after an overflow). The kernels still allow
+ * two arrays (then every position is copied). lo is even. */
+/* The steps are kept as the reduced basis, in 16 bytes (one aligned load,
+ * half a 32-byte sector; they were the 64-bit increments, 24 bytes across
+ * two sectors), and load_walk derives the increments as setup_walk did.
+ * i1: bits 0..23 i1, or 0xffffff when i1 >= I (no such step: i1 < I <=
+ * 2^16 otherwise); bits 24..31 logp (lsg_large then need not read the
+ * lattice). */
+struct __align__(16) lsg_cst {
+    uint32_t mi0, j0, j1, i1;
 };
 
-__device__ __forceinline__ void load_walk(lfg_state & st, uint64_t x, lsg_cst const & C)
+__device__ __forceinline__ lsg_cst make_cst(pli_t const & L, int logI, uint32_t logp)
+{
+    lsg_cst C;
+    C.mi0 = L.mi0; C.j0 = L.j0; C.j1 = L.j1;
+    C.i1 = ((L.i1 >> logI) ? 0xffffffu : L.i1) | (logp << 24);
+    return C;
+}
+
+__device__ __forceinline__ uint32_t cst_logp(lsg_cst const & C) { return C.i1 >> 24; }
+
+/* positions are stored in 32 bits: below the area (at most 2^31) exactly,
+ * past it (the walk is over for this q) as at least 2^31; at c160 the
+ * positions were the largest part of the walk kernels' DRAM traffic */
+__device__ __forceinline__ uint32_t pos32(uint64_t x)
+{
+    return x > UINT32_MAX ? UINT32_MAX : (uint32_t) x;
+}
+
+__device__ __forceinline__ void load_walk(lfg_state & st, uint64_t x, lsg_cst const & C,
+        int logI)
 {
     st.x = x;
-    st.inc_warp = C.inc_warp; st.inc_step = C.inc_step;
-    st.bound_step = C.bound_step; st.bound_warp = C.bound_warp & 0xffffffu;
+    st.inc_warp = ((uint64_t) C.j0 << logI) + (int64_t) (-(int32_t) C.mi0);
+    uint32_t const i1 = C.i1 & 0xffffffu;
+    if (i1 == 0xffffffu) {
+        st.inc_step = UINT64_MAX;
+        st.bound_warp = 0;
+    } else {
+        st.inc_step = ((uint64_t) C.j1 << logI) + (int64_t) i1;
+        st.bound_warp = (1u << logI) - i1;
+    }
+    st.bound_step = C.mi0;
 }
 
 /* first: compute the walk (cst, and x: the start); else x from x_cur.
  * x_next (no resieving pass after this one): where the slab ends. */
 __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
-        bool first, uint64_t * x_cur, lsg_cst * cst, uint64_t * x_next,
+        bool first, uint32_t * x_cur, lsg_cst * cst, uint32_t * x_next,
         uint64_t lo, uint64_t hi, uint32_t * SS)
 {
     uint32_t const t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -422,23 +455,20 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     uint32_t add;
     if (first) {
         lsg_lat const E = lats[t];
-        if (!setup_walk(E, Q, st)) st.x = UINT64_MAX;
-        lsg_cst C;
-        C.inc_warp = st.inc_warp; C.inc_step = st.inc_step;
-        C.bound_step = st.bound_step;
-        C.bound_warp = st.bound_warp | ((uint32_t) E.logp << 24);
-        cst[t] = C;
-        x_cur[t] = st.x;
+        pli_t L {};
+        if (!setup_walk(E, Q, st, L)) st.x = UINT64_MAX;
+        cst[t] = make_cst(L, Q.logI, E.logp);
+        x_cur[t] = pos32(st.x);
         add = E.logp;
     } else {
         uint64_t const x = x_cur[t];
         if (x >= hi) {
-            if (x_next) x_next[t] = x;
+            if (x_next && x_next != x_cur) x_next[t] = x;
             return;
         }
         lsg_cst const C = cst[t];
-        load_walk(st, x, C);
-        add = C.bound_warp >> 24;
+        load_walk(st, x, C, Q.logI);
+        add = cst_logp(C);
     }
     uint32_t const maskI = (1u << Q.logI) - 1;
     uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
@@ -447,7 +477,7 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             uint64_t const y = st.x - lo;
             atomicAdd(&SS[y >> 1], add << (16 * (y & 1)));
         }
-    if (x_next) x_next[t] = st.x;
+    if (x_next) x_next[t] = pos32(st.x);
 }
 /* }}} */
 
@@ -615,9 +645,9 @@ __global__ void lsg_survivors(const uint8_t * S0, const uint8_t * S1,
                         bitmap, summary, glog, accept);
 }
 
-/* from x_cur (which a redo of the slab reads again), to x_next */
+/* from x_cur to x_next (the same array: in place) */
 __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
-        const uint64_t * x_cur, const lsg_cst * cst, uint64_t * x_next,
+        const uint32_t * x_cur, const lsg_cst * cst, uint32_t * x_next,
         uint64_t lo, uint64_t hi,
         const uint32_t * bitmap, const uint32_t * summary, int glog,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
@@ -634,11 +664,11 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             t += gridDim.x * blockDim.x) {
     uint64_t const x = x_cur[t];
     if (x >= hi) {
-        x_next[t] = x;
+        if (x_next != x_cur) x_next[t] = x;
         continue;
     }
     lfg_state st;
-    load_walk(st, x, cst[t]);
+    load_walk(st, x, cst[t], Q.logI);
     for (; st.x < hi; step(st, maskI)) {
         uint64_t const y = st.x - lo;
         uint64_t const g = y >> glog;
@@ -653,7 +683,7 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             hits[k] = h;
         }
     }
-    x_next[t] = st.x;
+    x_next[t] = pos32(st.x);
     }
 }
 
@@ -662,10 +692,9 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
  * points a slab, so both passes were mostly the work per lattice (its
  * position and steps); this pays it once a slab instead of twice. x_next
  * gets the position at hi: the start of the next slab, which the next
- * pass resieves from. x_cur is not written, so the pass can be redone
- * (after an overflow, with SS2 cleared again). */
+ * pass resieves from (written only if it changed, when x_next is x_cur). */
 __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
-        const uint64_t * x_cur, const lsg_cst * cst, uint64_t * x_next,
+        const uint32_t * x_cur, const lsg_cst * cst, uint32_t * x_next,
         uint64_t lo, uint64_t hi, uint64_t hi2,
         const uint32_t * bitmap, const uint32_t * summary, int glog,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
@@ -680,12 +709,12 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             t += gridDim.x * blockDim.x) {
         uint64_t const x = x_cur[t];
         if (x >= hi2) {
-            x_next[t] = x;
+            if (x_next != x_cur) x_next[t] = x;
             continue;
         }
         lsg_cst const C = cst[t];
         lfg_state st;
-        load_walk(st, x, C);
+        load_walk(st, x, C, Q.logI);
         for (; st.x < hi; step(st, maskI)) {
             uint64_t const y = st.x - lo;
             uint64_t const g = y >> glog;
@@ -700,8 +729,8 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
                 hits[k] = h;
             }
         }
-        x_next[t] = st.x;
-        uint32_t const add = C.bound_warp >> 24;
+        if (st.x != x || x_next != x_cur) x_next[t] = pos32(st.x);
+        uint32_t const add = cst_logp(C);
         for (; st.x < hi2; step(st, maskI))
             if (st.x & even_mask) {
                 uint64_t const y = st.x - hi;
@@ -856,7 +885,7 @@ struct lsg_ctx {
     uint64_t td_version = 0;
     
     uint64_t accept_version = 0;
-    uint64_t * d_x[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+    uint32_t * d_x[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
     size_t cap_x[2][2] = { { 0, 0 }, { 0, 0 } };
     lsg_cst * d_cst[2] = { nullptr, nullptr }; size_t cap_cst[2] = { 0, 0 };
     uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
@@ -1096,8 +1125,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         cudaMemcpyHostToDevice, c->stream));
         uint32_t const rowlen = logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << logI);
         while (nwe[side] < sd.nsmall && sd.small[nwe[side]].q * 64 <= rowlen) nwe[side]++;
-        for (int k = 0; k < 2; k++)
-            grow(c->d_x[side][k], c->cap_x[side][k], ntab[side] + nlat[side] + 1);
+        grow(c->d_x[side][0], c->cap_x[side][0], ntab[side] + nlat[side] + 1);
         grow(c->d_cst[side], c->cap_cst[side], ntab[side] + nlat[side] + 1);
     }
 
@@ -1118,6 +1146,14 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     /* the resieving of a slab and the sieving of the next in one pass
      * (lsg_resieve_sieve); CADO_LAS_GPU_FUSE=0: separately */
     bool const fuse = want_out && !getenv_flag_off("CADO_LAS_GPU_FUSE");
+    /* The walk positions are updated in place, and only those that move
+     * (at c160 a lattice of the largest primes has a point in about one
+     * slab in five): a slab cannot be redone from its start, so when a
+     * list overflows, the special-q starts again with more room (the
+     * room is kept for the next ones; this is rare). */
+    for (bool restart = true; restart; ) {
+    restart = false;
+    for (int k = 0; k < 3; k++) done[k] = 0;
     for (size_t lo = 0; lo < area; lo += slab) {
         size_t const hi = std::min(area, lo + slab);
         size_t const hi2 = std::min(area, hi + slab);   /* the next slab's end */
@@ -1144,8 +1180,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
             /* the table's lattices, then this q's: x and cst in that order;
              * without a resieving pass, lsg_large writes x_next itself */
-            uint64_t * const xc = c->d_x[side][0];
-            uint64_t * const xn = want_out ? nullptr : c->d_x[side][1];
+            uint32_t * const xc = c->d_x[side][0];
+            uint32_t * const xn = want_out ? nullptr : xc;
             lsg_cst * const cs = c->d_cst[side];
             if (ntab[side])
                 lsg_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
@@ -1168,9 +1204,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         }
 
         if (want_out) {
-            /* survivors of the slab, and their resieving; redone with
-             * more room if a list overflows */
-            for (;;) {
+            /* survivors of the slab, and their resieving */
+            {
                 CK(cudaMemsetAsync(c->d_bitmap, 0, nwords * sizeof(uint32_t), c->stream));
                 CK(cudaMemsetAsync(c->d_summary, 0, SUMMARY_WORDS * sizeof(uint32_t), c->stream));
                 CK(cudaMemcpyAsync(c->d_counts, done, 3 * sizeof(uint32_t),
@@ -1184,8 +1219,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                  * device, and every count is checked once, below */
                 for (int side = 0; side < 2; side++) {
                     lsg_side const & sd = sides[side];
-                    uint64_t * const xc = c->d_x[side][0];
-                    uint64_t * const xn = c->d_x[side][1];
+                    uint32_t * const xc = c->d_x[side][0];
+                    uint32_t * const xn = xc;
                     lsg_cst * const cs = c->d_cst[side];
                     auto const rl_blocks = [&](size_t nn) {
                         return (unsigned) std::min<size_t>((nn + 255) / 256, 8 * (size_t) c->nsm);
@@ -1229,30 +1264,27 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
                             cudaMemcpyDeviceToHost, c->stream));
                 lsg_wait(c);
-                bool redo = false;
+                /* room for the whole special-q at this slab's rate */
+                auto const need = [&](uint32_t n) {
+                    return (size_t) ((double) n * (double) area / (double) hi) + 1;
+                };
                 if (c->h_counts[0] > c->cap_surv) {
-                    size_t cap = c->h_counts[0];
-                    grow_keep(c->d_surv, c->cap_surv, cap, done[0], c->stream);
-                    redo = true;
+                    grow_keep(c->d_surv, c->cap_surv, need(c->h_counts[0]), 0, c->stream);
+                    restart = true;
                 }
                 if (c->h_counts[1] > c->cap_hl) {
-                    size_t cap = c->h_counts[1];
-                    grow_keep(c->d_hl, c->cap_hl, cap, done[1], c->stream);
-                    redo = true;
+                    grow_keep(c->d_hl, c->cap_hl, need(c->h_counts[1]), 0, c->stream);
+                    restart = true;
                 }
                 if (c->h_counts[2] > c->cap_hs) {
-                    size_t cap = c->h_counts[2];
-                    grow_keep(c->d_hs, c->cap_hs, cap, done[2], c->stream);
-                    redo = true;
+                    grow_keep(c->d_hs, c->cap_hs, need(c->h_counts[2]), 0, c->stream);
+                    restart = true;
                 }
-                if (redo) continue;
                 for (int k = 0; k < 3; k++) done[k] = c->h_counts[k];
-                break;
             }
+            if (restart) break;
         }
-        /* the end states of this slab start the next one */
-        for (int side = 0; side < nsides; side++)
-            std::swap(c->d_x[side][0], c->d_x[side][1]);
+    }
     }
     /* the cofactor filter: marks (pad = 1) the survivors that
      * check_leftover_norm() rejects, so that the CPU skips them */
