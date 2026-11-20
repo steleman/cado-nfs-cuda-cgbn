@@ -1062,13 +1062,21 @@ class Cado_NFS_toplevel(object):
             if not las_gpu_auto:
                 tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
                 per_gpu = max(4, tt // ngpu)
-                # 2-thread subjobs, one per 2 threads: each subjob sieves
-                # a special-q on the GPU while its threads cofactor the
-                # previous one, and many subjobs keep the GPU busy (c120,
-                # 32 threads: Machine,16,2 2.45 s, 16,4 2.60, 8,4 2.71;
-                # 32,1 and 20,2 the same as 16,2)
+                # each subjob sieves a special-q on the GPU while its
+                # threads cofactor the previous one; many subjobs keep the
+                # GPU busy (c120, 32 threads: Machine,16,2 2.45 s, 16,4
+                # 2.60, 8,4 2.71; 32,1 and 20,2 the same as 16,2). With a
+                # larger sieve region (more GPU time per special-q) fewer
+                # subjobs of more threads do better: 2 threads a subjob
+                # up to I=13, 4 at I=14 and 15 (c160: 8,4 -4%), 8 from
+                # I=16 (as las -t gpu-auto, sieve/las-parallel.cpp)
+                logA = int(pa.get_or_set_default("tasks.sieve.las.A", 0) or 0)
+                logI = (logA + 1) // 2 if logA else \
+                    int(pa.get_or_set_default("tasks.sieve.las.I", 0) or 0)
+                tps = 8 if logI >= 16 else 4 if logI >= 14 else 2
+                tps = min(tps, per_gpu)
                 pa.set_simple("tasks.sieve.las.threads",
-                              "Machine,%d,2" % max(1, per_gpu // 2))
+                              "Machine,%d,%d" % (per_gpu // tps, tps))
             os.environ["CADO_SIEVE_WU_LIMIT"] = str(ngpu)
             self.las_gpu_layout = True
             # each las pays about 0.3 s to start (CUDA context, factor

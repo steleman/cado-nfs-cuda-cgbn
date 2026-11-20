@@ -211,7 +211,15 @@ struct las_parallel_desc::helper {
         }
         return tokens;
     }/*}}}*/
-    void replace_aliases(std::string & desc) const {/*{{{*/
+    /* threads per subjob of las with the GPU siever, by the size of
+     * the sieve region: with larger special-q (more GPU time each), fewer
+     * subjobs of more threads do better (32 threads, one GPU: I=12 and 13
+     * Machine,16,2; I=14 and 15 Machine,8,4, -4% and -6%; I=16
+     * Machine,4,8, -20% against 16,2; see sieve/README.gpu.md). */
+    static int gpu_subjob_threads(int logI) {
+        return logI >= 16 ? 8 : logI >= 14 ? 4 : 2;
+    }
+    void replace_aliases(std::string & desc, int logI = 0) const {/*{{{*/
         int k = 0;
         if (parse_number(desc, k)) {
             std::ostringstream os;
@@ -223,8 +231,8 @@ struct las_parallel_desc::helper {
         if (desc == "gpu-auto") {
             /* las with the GPU siever, one per GPU of the node (as
              * cado-nfs.py runs them): this process's share of the CPUs
-             * that it may use, in subjobs of 2 threads (one subjob per 2
-             * threads was best, see sieve/README.gpu.md). Each node
+             * that it may use, in subjobs of 2 to 8 threads by the size
+             * of the sieve region (gpu_subjob_threads). Each node
              * decides for itself, so that the nodes of a cluster need
              * not be alike. Without a GPU: "auto". */
             int ngpu = 0;
@@ -245,8 +253,9 @@ struct las_parallel_desc::helper {
             if (ncpu <= 0)
                 ncpu = (int) std::thread::hardware_concurrency();
             int const per_gpu = std::max(4, ncpu / ngpu);
+            int const tps = std::min(per_gpu, gpu_subjob_threads(logI));
             std::ostringstream os;
-            os << "Machine," << std::max(1, per_gpu / 2) << ",2";
+            os << "Machine," << per_gpu / tps << "," << tps;
             desc = os.str();
             return;
         }
@@ -1034,7 +1043,13 @@ las_parallel_desc::las_parallel_desc(cxx_param_list & pl, double jobram_arg)
         exit(EXIT_SUCCESS);
     }/*}}}*/
 
-    help->replace_aliases(description_string);
+    /* the sieve region (for gpu-auto): -A, or -I */
+    int logI = 0;
+    if (const char * a = pl.lookup_old("A"))
+        logI = (atoi(a) + 1) / 2;
+    else if (const char * i = pl.lookup_old("I"))
+        logI = atoi(i);
+    help->replace_aliases(description_string, logI);
 
 #ifdef HAVE_HWLOC
     pl.parse("memory-margin", help->total_ram_margin);

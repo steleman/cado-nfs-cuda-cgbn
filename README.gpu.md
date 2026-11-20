@@ -111,9 +111,10 @@ server, done by cado-nfs-client.py processes on any number of nodes:
   kind. For mixed nodes, give `tasks.sieve.las.threads=gpu-auto`: each
   las then works out its share of its own node (the CPUs it may use,
   from its affinity mask, so taskset and Slurm limits count, divided by
-  the GPUs it sees, in subjobs of 2 threads: `Machine,16,2` for 32 CPUs
-  and 1 GPU, `Machine,4,2` under `taskset -c 0-7`; plain `auto` without
-  a GPU). The rest of the GPU layout (one sieving workunit per GPU of a
+  the GPUs it sees, in subjobs of 2 threads up to I=13, 4 at I=14 and
+  15, 8 from I=16: `Machine,16,2` for 32 CPUs and 1 GPU at c140,
+  `Machine,8,4` at c160, `Machine,4,2` under `taskset -c 0-7` at c140;
+  plain `auto` without a GPU). The rest of the GPU layout (one sieving workunit per GPU of a
   node, the larger q-ranges) applies as with the fixed one. Checked: the
   same relations with gpu-auto and a fixed layout, and a c60 with
   `tasks.sieve.las.threads=gpu-auto` (every las got `-t gpu-auto`,

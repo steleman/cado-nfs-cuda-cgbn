@@ -61,8 +61,9 @@ it (16 x `las -t 2` on the c120: 4.9 s, one `-t Machine,8,4`: 2.5 s).
 NVIDIA MPS should let separate processes share it too (not tested here).
 
 `cado-nfs.py` does this by itself when `linalg/bwc/cuda_devices` finds a
-GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,2`
-with J x 2 = the threads per GPU, and the server hands out at most one
+GPU and nothing else is asked: `tasks.sieve.las.threads=Machine,J,t`
+with J x t = the threads per GPU, t = 2 threads a subjob up to I=13, 4
+at I=14 and 15, 8 from I=16 (below), and the server hands out at most one
 sieving workunit per GPU at a time (`CADO_SIEVE_WU_LIMIT`, in
 `scripts/cadofactor/wudb.py`); polynomial selection and the other tasks
 keep their clients. With several GPUs, each las claims a GPU at start
@@ -73,9 +74,10 @@ the siever, the bucket fill and the cofactorization all read;
 (Until Nov 2026 las used its own lock, `/tmp/cado-las-gpu-<uid>-<dev>.lock`,
 on multi-GPU hosts only, and its parts read the ranks differently.)
 Setting `tasks.sieve.las.threads` yourself turns the layout off, except
-`gpu-auto`: then each las chooses `Machine,J,2` itself from the CPUs it
-may use (its affinity mask) and the GPUs it sees, J = CPUs / GPUs / 2
-(at least 2), or `auto` without a GPU, and the rest of the layout stays.
+`gpu-auto`: then each las chooses `Machine,J,t` itself from the CPUs it
+may use (its affinity mask), the GPUs it sees and its -I or -A, J x t =
+CPUs / GPUs (at least 4), or `auto` without a GPU, and the rest of the
+layout stays.
 For clusters whose nodes differ (see the top-level README.gpu.md).
 `las -t gpu-auto` works outside cado-nfs.py too.
 
@@ -627,3 +629,24 @@ no relation there: GPU and CPU relations identical on that range);
 160/160 las, sieve and F9 tests, also with CADO_LAS_GPU_PATTERN_ODD=256.
 CADO_LAS_GPU_PATTERN_ODD=n sums the odd q < n (at most 256) for every
 I; 0 turns it off.
+
+### Subjobs of more threads for larger sieve regions (Nov 2026)
+
+The layout was Machine,J,2 at every size. Measured with the current
+code (32 threads, one GPU, the same q-ranges as above; I=15: the c160
+with -I 15, 4000 q; I=16: lim 2^28, 57 special-q):
+
+| | Machine,16,2 | Machine,8,4 | Machine,4,8 |
+| --- | ---: | ---: | ---: |
+| c120, I=12 | **2.12 s** | 2.33 s | 3.2 s |
+| c140, I=13 | **3.75 s** | 4.19 s | 5.63 s |
+| c160, I=14 | 7.72 s | **7.40 s** | 8.53 s |
+| I=15 | 9.94 s | **9.32 s** | 10.86 s |
+| I=16 | 20.7 s | 17.0 s | **16.6 s** (2,16: 18.9 s) |
+
+A special-q takes longer on the GPU as I grows, so fewer of them in
+flight keep it busy, and each subjob's cofactorization gets more threads.
+cado-nfs.py (toplevel.py) and las -t gpu-auto (las-parallel.cpp) now
+take 2 threads a subjob up to I=13, 4 at I=14 and 15, 8 from I=16 (at
+most the threads per GPU): c160 Machine,8,4, c180 and c200 (I=15)
+Machine,8,4. Same relations as with Machine,16,2 (c120, c140, c160).
