@@ -502,3 +502,60 @@ c160 (12000 q, Machine,16,2) 8.9 -> 8.43 s, c140 4.07 -> 3.94 s, c120
 unchanged; relations identical; GPU sieve check 0 mismatches at I=10..15
 and on the c160; 160/160 las, sieve and F9 tests.
 `CADO_LAS_GPU_PATTERN=0` sieves them with atomics as before.
+
+### Bucket sieving of the largest primes (Nov 2026)
+
+The walk kernels visit every bucket-sieved lattice in every slab. For the
+RSA-1024 range (I=16, lim 2^30 or more) that is the dominating cost: per
+special-q, ~54 million lattices a side times 256 slabs, most of them with
+no point in the slab. Measured with the c160 polynomial at I=16 (lpb 34,
+mfb 68, special-q near 3e8, 57 special-q after start-up, GPU
+Machine,4,8 against the CPU siever with 32 threads, same relations):
+
+| lim | GPU (dense walk) | CPU | GPU lead |
+| --- | ---: | ---: | ---: |
+| 2^26 | 0.207 s/q | 1.12 s/q | 5.4x |
+| 2^28 | 0.279 s/q | 1.36 s/q | 4.9x |
+| 2^30 | 0.50 s/q | 1.88 s/q | 3.6x |
+
+The lattices of q >= 2^(slab log) are now bucket sieved, as the CPU
+does: lsg_bucket_fill walks each once per superslab (a power of 2 of
+slabs, the whole region when it fits) and appends each point that does
+not have both coordinates even to the bucket of its 2^14-position tile
+(position << 8 | logp, and the lattice in a second array);
+lsg_small_tiles adds its tile's bucket in shared memory, so those points
+never touch the global sums; lsg_bucket_resieve scans a slab's buckets
+for the survivors (the lattice gives the prime, slice and hint, as
+lsg_resieve_large's walk did). Buckets that overflow restart the
+special-q with larger ones (their size is estimated from the factor
+base, the sum of 1/q of the bucket-sieved entries, times 1.4); a side
+without the free GPU memory for them is walked as before. The superslab
+is the largest that fits the subjob's budget (40% of the GPU's memory
+divided among the subjobs; CADO_LAS_GPU_BUCKET_MB).
+
+For the split, the GPU's copy of a large table (2^21 entries or more) is
+grouped by the bit length of q (a stable counting sort): the factor
+base's order has a few sorted runs, and a small q late in side 1's table
+had kept 96% of that side out of the buckets. A full sort by q made the
+c160 slower (the dense walk: 8.35 -> 9.1 s, though its kernels were
+faster) and took 0.45 s a table under get_table's lock; the grouping
+takes ~14 ms and is skipped for the smaller tables (c120, c140).
+
+Measured (relations identical; GPU sieve check 0 mismatches at I=10..15
+with buckets forced on, on the c160, and at I=16 lim 2^28; 160/160 las,
+sieve and F9 tests by default and with CADO_LAS_GPU_BUCKETS=1):
+
+| | dense walk | buckets |
+| --- | ---: | ---: |
+| c160, 12000 q, Machine,16,2 | 8.35 s | 8.1 s |
+| I=16, lim 2^28, per special-q | 0.279 s | 0.239 s |
+| I=16, lim 2^30, per special-q | 0.50 s | 0.45 s (0.42 with superslabs of 16 slabs) |
+| c140, 25000 q (off by default) | 3.96 s | 4.22 s |
+
+They are on from 32 slabs a special-q (c160 and up; CADO_LAS_GPU_BUCKETS
+0/1 forces), with CADO_LAS_GPU_BUCKET_SHIFT and _SUPER_SHIFT for tuning.
+At lim 2^30 the buckets of a whole region (~1.4 GB a side) do not fit 4
+subjobs on this 32 GB GPU, and the gain is limited by the superslab
+size: the RTX PRO 6000 (96 GB) and the B200 (180 GB) hold larger ones.
+The medium primes (2^14 to the slab size), most of the points, are still
+walked per slab with global atomics.

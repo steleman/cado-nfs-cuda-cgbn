@@ -131,6 +131,9 @@ struct lsg_cofilter {
 struct lsg_ctx;
 
 struct lsg_ctx * lsg_ctx_create(void);
+/* n subjobs share the GPU: the bucket memory budget (40% of the GPU's
+ * memory, or CADO_LAS_GPU_BUCKET_MB per subjob) is divided among them */
+void lsg_ctx_set_subjobs(struct lsg_ctx *, int n);
 /* the CUDA devices this process can see (0 if none) */
 int lsg_device_count(void);
 void lsg_ctx_free(struct lsg_ctx *);

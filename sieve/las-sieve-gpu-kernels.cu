@@ -505,7 +505,8 @@ __device__ __forceinline__ uint32_t pattern_sum(const lsg_small * P, uint32_t n,
 }
 __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, uint32_t n,
         uint32_t nwarp_entries, const lsg_small * P, uint32_t npat, int logI, uint64_t lo,
-        const uint32_t * SSl, const uint8_t * norms, uint8_t * S)
+        const uint32_t * SSl, const uint8_t * norms, uint8_t * S,
+        const uint32_t * bk, uint32_t bkcap, const uint32_t * bkcnt)
 {
     extern __shared__ uint32_t sh[];     /* 2^TILE_LOG 16-bit sums */
     uint32_t const npos = 1u << TILE_LOG;
@@ -530,6 +531,16 @@ __global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, u
      * when the rows have 256 positions or more, so each thread sums those
      * entries once per row, at the end (pattern_sum). */
     bool const pat = P != nullptr;
+    /* the bucket of the tile (lsg_bucket_fill) */
+    if (bk) {
+        uint32_t const nb = min(bkcnt[blockIdx.x], bkcap);
+        uint32_t const * const b = bk + (size_t) blockIdx.x * bkcap;
+        for (uint32_t k = threadIdx.x; k < nb; k += blockDim.x) {
+            uint32_t const v = b[k];
+            uint32_t const x = v >> 8;
+            atomicAdd(&sh[x >> 1], (v & 0xffu) << (16 * (x & 1)));
+        }
+    }
     /* a warp per (entry, row), the lanes along the row */
     unsigned const lane = threadIdx.x & 31;
     uint32_t const warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
@@ -778,6 +789,97 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
     }
 }
 
+/* {{{ bucket sieving of the largest primes
+ *
+ * The walks above visit every lattice in every slab: with lim 2^30 at I=16
+ * (54 million lattices a side, 256 slabs) reading the positions alone is
+ * ~55 GB a side and special-q, most of it for lattices with no point in
+ * the slab, and the GPU's lead over the CPU fell from 5.4x (lim 2^26) to
+ * 3.6x. The lattices of q >= 2^bucket_log are walked instead once per
+ * superslab (a few slabs), and each point (not both coordinates even) is
+ * appended to the bucket of its tile (2^TILE_LOG positions): position in
+ * the tile << 8 | logp in bk, the lattice in bkl (lsg_small_tiles reads
+ * bk only). lsg_small_tiles adds a tile's bucket in
+ * shared memory (those points never touch the global sums), and
+ * lsg_bucket_resieve scans a slab's buckets for the survivors. A bucket
+ * holds bkcap updates; more (bkcnt past it, ovf) restarts the special-q
+ * with larger buckets. */
+__global__ void lsg_bucket_fill(const lsg_lat * lats, uint32_t t0, uint32_t t1,
+        lfg_qinfo Q, bool first, uint32_t * X, lsg_cst * cst,
+        uint64_t ulo, uint64_t uhi, uint32_t * bk, uint32_t * bkl, uint32_t bkcap,
+        uint32_t * bkcnt, uint32_t * ovf)
+{
+    uint32_t const t = t0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= t1) return;
+    lfg_state st;
+    uint32_t add;
+    if (first) {
+        lsg_lat const E = lats[t];
+        pli_t L {};
+        if (!setup_walk(E, Q, st, L)) st.x = UINT64_MAX;
+        lsg_cst const C = make_cst(L, Q.logI, E.logp);
+        cst[t] = C;
+        add = E.logp;
+        if (st.x >= uhi) {
+            X[t] = pos32(st.x);
+            return;
+        }
+    } else {
+        uint64_t const x = X[t];
+        if (x >= uhi) return;
+        lsg_cst const C = cst[t];
+        load_walk(st, x, C, Q.logI);
+        add = cst_logp(C);
+    }
+    uint32_t const maskI = (1u << Q.logI) - 1;
+    uint64_t const even_mask = ((uint64_t) 1 << Q.logI) | 1;
+    for (; st.x < uhi; step(st, maskI))
+        if (st.x & even_mask) {
+            uint32_t const y = (uint32_t) (st.x - ulo);
+            uint32_t const tile = y >> TILE_LOG;
+            uint32_t const k = atomicAdd(&bkcnt[tile], 1u);
+            if (k < bkcap) {
+                size_t const o = (size_t) tile * bkcap + k;
+                bk[o] = ((y & ((1u << TILE_LOG) - 1)) << 8) | add;
+                bkl[o] = t;
+            } else
+                atomicMax(ovf, k + 1);
+        }
+    X[t] = pos32(st.x);
+}
+
+/* the survivors among the bucket points of ntiles tiles from position lo
+ * (as lsg_resieve_large finds them on its walks) */
+__global__ void lsg_bucket_resieve(const lsg_lat * lats, const uint32_t * bk,
+        const uint32_t * bkl, uint32_t bkcap, const uint32_t * bkcnt, uint32_t ntiles, uint64_t lo,
+        const uint32_t * bitmap, const uint32_t * summary, int glog,
+        uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
+        uint32_t * nhits, uint32_t cap)
+{
+    __shared__ uint32_t sum_sh[SUMMARY_WORDS];
+    for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
+    __syncthreads();
+    uint64_t const n = (uint64_t) ntiles * bkcap;
+    for (uint64_t u = blockIdx.x * blockDim.x + threadIdx.x; u < n;
+            u += (uint64_t) gridDim.x * blockDim.x) {
+        uint32_t const tile = (uint32_t) (u / bkcap), k = (uint32_t) (u - (uint64_t) tile * bkcap);
+        if (k >= min(bkcnt[tile], bkcap)) continue;
+        uint32_t const y = (tile << TILE_LOG) | (bk[u] >> 8);
+        uint32_t const g = y >> glog;
+        if (!((sum_sh[g >> 5] >> (g & 31)) & 1)) continue;
+        if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1)) continue;
+        uint32_t const kk = atomicAdd(nhits, 1u);
+        if (kk < cap) {
+            lfg_lat const L = lats[bkl[u]].L;
+            lsg_hit_large h;
+            h.x = (uint32_t) (lo + y); h.slice = L.slice; h.hint = L.hint; h.side = side;
+            h.p = L.p;
+            hits[kk] = h;
+        }
+    }
+}
+/* }}} */
+
 /* the primes of the hits, keyed by position and side, for the cofactor
  * filter: (x << 33) | (side << 32) | p */
 __global__ void lsg_hit_keys(const lsg_hit_large * hl, uint32_t nl,
@@ -927,6 +1029,20 @@ struct lsg_ctx {
     uint32_t * d_x[2][2] = { { nullptr, nullptr }, { nullptr, nullptr } };
     size_t cap_x[2][2] = { { 0, 0 }, { 0, 0 } };
     lsg_cst * d_cst[2] = { nullptr, nullptr }; size_t cap_cst[2] = { 0, 0 };
+    /* bucket sieving (lsg_bucket_fill): the table's lattices of q >=
+     * 2^(slab_log + bucket_shift), walked once per superslab of
+     * 2^(slab_log + super_shift) positions; per side, the buckets of a
+     * superslab's tiles (bkcap updates each) and their counts */
+    int buckets = -1;           /* CADO_LAS_GPU_BUCKETS: 0 off, 1 on, -1 auto */
+    int bucket_shift = 0;
+    int super_shift = -1;       /* CADO_LAS_GPU_SUPER_SHIFT; -1: from the budget */
+    size_t bucket_budget = 0;   /* bytes of buckets for this subjob */
+    bool bucket_budget_set = false;     /* 40% of the GPU's memory, shared */
+    int nsubjobs = 1;
+    uint32_t * d_bk[2] = { nullptr, nullptr }, * d_bkl[2] = { nullptr, nullptr };
+    size_t cap_bk[2] = { 0, 0 }, cap_bkl[2] = { 0, 0 };
+    uint32_t bkcap[2] = { 256, 256 };
+    uint32_t * d_bkcnt[2] = { nullptr, nullptr }; size_t cap_bkcnt[2] = { 0, 0 };
     uint32_t * d_counts = nullptr;      /* survivors, large hits, small hits */
     uint32_t * h_counts = nullptr;
     lsg_survivor * d_surv = nullptr; size_t cap_surv = 0;
@@ -971,12 +1087,62 @@ template<typename T> static void grow_host(T *& p, size_t & cap, size_t n)
 struct lsg_table {
     lsg_lat * d = nullptr;
     size_t n = 0;
+    /* first_ge[b]: the first index from which every entry's q is at
+     * least 2^b (the table is sorted by q) */
+    size_t first_ge[33];
+    /* inv_ge[b]: the sum of 1/q over the entries from first_ge[b] (the
+     * points a position gets from them, on average) */
+    double inv_ge[33];
 };
 
-struct lsg_table * lsg_table_create(const struct lsg_lat * lats, size_t n)
+struct lsg_table * lsg_table_create(const struct lsg_lat * lats0, size_t n)
 {
     auto * t = new lsg_table;
     t->n = n;
+    /* grouped by the bit length of q, in the factor base's order within
+     * a group (a stable counting sort): first_ge then splits the table at
+     * any power of 2 (the factor base's order has a few runs: one small q
+     * late in a side's table kept most of it out of the buckets). A full
+     * sort by q was slower: the CPU then gets the hits of a survivor out
+     * of the slices' order (c160 dense +0.5 s), and the sort took 0.45 s
+     * a table under get_table's lock. */
+    std::vector<lsg_lat> sorted;
+    const lsg_lat * lats = lats0;
+    {
+        auto const bits = [](uint32_t q) { return q ? 32 - __builtin_clz(q) : 0; };
+        /* only the tables large enough for buckets (from 2^21 entries:
+         * the c160's have 2.3 and 3 million, the c140's 0.7 and 0.9): the
+         * grouping took ~14 ms a table, under get_table's lock */
+        bool grouped = true;
+        if (n >= ((size_t) 1 << 21))
+            for (size_t i = 1; grouped && i < n; i++)
+                grouped = bits(lats0[i].L.q) >= bits(lats0[i - 1].L.q);
+        if (!grouped) {
+            sorted.resize(n);
+            size_t cnt[34] = { 0 };
+            for (size_t i = 0; i < n; i++) cnt[bits(lats0[i].L.q) + 1]++;
+            for (int b = 1; b < 34; b++) cnt[b] += cnt[b - 1];
+            for (size_t i = 0; i < n; i++) sorted[cnt[bits(lats0[i].L.q)]++] = lats0[i];
+            lats = sorted.data();
+        }
+    }
+    {
+        /* from the end: the smallest q of each suffix */
+        size_t i = n;
+        uint32_t qmin = UINT32_MAX;
+        for (int b = 32; b >= 0; b--) {
+            uint64_t const lim = (uint64_t) 1 << b;
+            while (i > 0 && std::min(qmin, lats[i - 1].L.q) >= lim)
+                qmin = std::min(qmin, lats[--i].L.q);
+            t->first_ge[b] = i;
+        }
+        double sinv = 0;
+        size_t k = n;
+        for (int b = 32; b >= 0; b--) {
+            while (k > t->first_ge[b]) sinv += 1.0 / lats[--k].L.q;
+            t->inv_ge[b] = sinv;
+        }
+    }
     if (n) {
         CK(cudaMalloc(&t->d, n * sizeof(lsg_lat)));
         CK(cudaMemcpy(t->d, lats, n * sizeof(lsg_lat), cudaMemcpyHostToDevice));
@@ -1053,6 +1219,13 @@ struct lsg_ctx * lsg_ctx_create(void)
             if (atoi(e) > 0) { sl = atoi(e); c->slab_log_set = true; }
         c->slab_log = std::max(SLAB_LOG_MIN, std::min(SLAB_LOG_MAX, sl));
     }
+    if (const char * e = getenv("CADO_LAS_GPU_BUCKETS")) c->buckets = atoi(e) != 0;
+    if (const char * e = getenv("CADO_LAS_GPU_BUCKET_SHIFT")) c->bucket_shift = atoi(e);
+    if (const char * e = getenv("CADO_LAS_GPU_SUPER_SHIFT")) c->super_shift = std::max(0, atoi(e));
+    if (const char * e = getenv("CADO_LAS_GPU_BUCKET_MB")) {
+        c->bucket_budget = (size_t) atol(e) << 20;
+        c->bucket_budget_set = true;
+    }
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
     CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
@@ -1062,6 +1235,12 @@ struct lsg_ctx * lsg_ctx_create(void)
     return c;
 }
 
+/* the subjobs that share the GPU: each gets its part of the bucket budget */
+void lsg_ctx_set_subjobs(struct lsg_ctx * c, int n)
+{
+    if (c) c->nsubjobs = std::max(1, n);
+}
+
 void lsg_ctx_free(struct lsg_ctx * c)
 {
     if (!c) return;
@@ -1069,6 +1248,7 @@ void lsg_ctx_free(struct lsg_ctx * c)
     for (int k = 0; k < 2; k++) {
         cudaFree(c->d_norms[k]); cudaFree(c->d_SS[k]); cudaFree(c->d_S[k]);
         cudaFree(c->d_Gs[k]); cudaFree(c->d_x[k][0]); cudaFree(c->d_x[k][1]); cudaFree(c->d_cst[k]);
+        cudaFree(c->d_bk[k]); cudaFree(c->d_bkl[k]); cudaFree(c->d_bkcnt[k]);
     }
     for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
@@ -1197,6 +1377,68 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     /* the resieving of a slab and the sieving of the next in one pass
      * (lsg_resieve_sieve); CADO_LAS_GPU_FUSE=0: separately */
     bool const fuse = want_out && !getenv_flag_off("CADO_LAS_GPU_FUSE");
+
+    /* bucket sieving (see lsg_bucket_fill): by default from 32 slabs a
+     * special-q, over superslabs as large as the subjob's bucket budget
+     * allows (the whole region if it can), in the memory the GPU has free.
+     * Measured (relations identical): c160 (I=14, 32 slabs, Machine,16,2)
+     * 8.49 -> 8.27 s with the whole region, 8.4 s with superslabs of 16
+     * slabs, 9.07 s of 4; c140 (16 slabs) 3.96 -> 4.22 s (off there); I=16
+     * (256 slabs, Machine,4,8, superslabs of 16 slabs), per special-q:
+     * lim 2^28 0.279 -> 0.251 s, lim 2^30 0.50 -> 0.42 s. */
+    bool const auto_buckets = c->buckets < 0 ? (area >> slab_log) >= 32 : c->buckets > 0;
+    size_t ndense[2] = { ntab[0], ntab[1] };
+    bool bucket[2] = { false, false };
+    int const bshift = std::max(0, std::min(32, slab_log + c->bucket_shift));
+    size_t super = 0;
+    if (auto_buckets && !c->bucket_budget_set) {
+        size_t fr = 0, tot = 0;
+        cudaMemGetInfo(&fr, &tot);
+        c->bucket_budget = tot / 10 * 4 / (size_t) c->nsubjobs;
+        c->bucket_budget_set = true;
+    }
+    if (auto_buckets) {
+        /* a bucket's expected size: 3/4 (not both coordinates even) of the
+         * points of a tile; some tiles get a third more (lim 2^28, I=16:
+         * 3453 where 2628 were expected) */
+        for (int side = 0; side < nsides; side++) {
+            if (!ntab[side] || sides[side].table->first_ge[bshift] == ntab[side]) continue;
+            double const e = 0.75 * (double) (1u << TILE_LOG) * sides[side].table->inv_ge[bshift];
+            c->bkcap[side] = std::max(c->bkcap[side], (uint32_t) (1.4 * e + 64));
+        }
+        int k = 0;
+        while ((slab << k) < area) k++;
+        if (c->super_shift >= 0) k = std::min(k, c->super_shift);
+        else
+            for (; k >= 2; k--) {
+                size_t const nt = std::min(area, slab << k) >> TILE_LOG;
+                size_t need = 0;
+                for (int side = 0; side < nsides; side++)
+                    if (ntab[side] && sides[side].table->first_ge[bshift] < ntab[side])
+                        need += nt * c->bkcap[side] * 2 * sizeof(uint32_t);
+                if (need <= c->bucket_budget) break;
+            }
+        if (k >= 2 || c->super_shift >= 0) super = std::min(area, slab << k);
+    }
+    uint32_t const ntiles_super = super ? (uint32_t) ((super + (1u << TILE_LOG) - 1) >> TILE_LOG) : 0;
+    auto const bucket_room = [&](int side, uint32_t bkcap) {
+        size_t const want = (size_t) ntiles_super * bkcap;
+        if (want <= c->cap_bk[side] && want <= c->cap_bkl[side]) return true;
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return false;
+        size_t const need = 2 * (want + want / 8 + 16) * sizeof(uint32_t);
+        return need + need / 4 + ((size_t) 256 << 20) < fr;
+    };
+    for (int side = 0; side < nsides; side++) {
+        if (!super || !ntab[side]) continue;
+        if (sides[side].table->first_ge[bshift] == ntab[side]) continue;
+        if (!bucket_room(side, c->bkcap[side])) continue;
+        ndense[side] = sides[side].table->first_ge[bshift];
+        bucket[side] = true;
+        grow(c->d_bkcnt[side], c->cap_bkcnt[side], ntiles_super + 1);
+        grow(c->d_bk[side], c->cap_bk[side], (size_t) ntiles_super * c->bkcap[side]);
+        grow(c->d_bkl[side], c->cap_bkl[side], (size_t) ntiles_super * c->bkcap[side]);
+    }
     /* The walk positions are updated in place, and only those that move
      * (at c160 a lattice of the largest primes has a point in about one
      * slab in five): a slab cannot be redone from its start, so when a
@@ -1212,6 +1454,41 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         uint32_t const j_lo = (uint32_t) (lo >> logI);
         uint32_t const nrows = (uint32_t) (npos >> logI);
         bool const first = lo == 0;
+        /* the buckets of the superslab [ulo, ulo + super) */
+        size_t const ulo = super ? lo - lo % super : 0;
+        uint32_t const tile_off = (uint32_t) ((lo - ulo) >> TILE_LOG);
+        if (lo == ulo && (bucket[0] || bucket[1])) {
+            CK(cudaMemsetAsync(c->d_counts + 3, 0, sizeof(uint32_t), c->stream));
+            for (int side = 0; side < nsides; side++) {
+                if (!bucket[side]) continue;
+                CK(cudaMemsetAsync(c->d_bkcnt[side], 0, ntiles_super * sizeof(uint32_t), c->stream));
+                uint32_t const t0 = (uint32_t) ndense[side], t1 = (uint32_t) ntab[side];
+                lsg_bucket_fill<<<(t1 - t0 + 255) / 256, 256, 0, c->stream>>>(
+                        sides[side].table->d, t0, t1, Q, first, c->d_x[side][0],
+                        c->d_cst[side], ulo, std::min(area, ulo + super),
+                        c->d_bk[side], c->d_bkl[side], c->bkcap[side],
+                        c->d_bkcnt[side], c->d_counts + 3);
+            }
+            CK(cudaMemcpyAsync(c->h_counts + 3, c->d_counts + 3, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, c->stream));
+            lsg_wait(c);
+            for (int side = 0; side < nsides; side++)
+                if (bucket[side] && c->h_counts[3] > c->bkcap[side]) {
+                    /* larger buckets, and the special-q again; without
+                     * the memory, the dense walk */
+                    uint32_t const nc = c->h_counts[3] + c->h_counts[3] / 4 + 64;
+                    if (bucket_room(side, nc)) {
+                        c->bkcap[side] = nc;
+                        grow(c->d_bk[side], c->cap_bk[side], (size_t) ntiles_super * nc);
+                        grow(c->d_bkl[side], c->cap_bkl[side], (size_t) ntiles_super * nc);
+                    } else {
+                        bucket[side] = false;
+                        ndense[side] = ntab[side];
+                    }
+                    restart = true;
+                }
+            if (restart) break;
+        }
         for (int side = 0; side < nsides; side++) {
             lsg_side const & sd = sides[side];
             uint8_t * const norms = c->d_norms[side];
@@ -1234,9 +1511,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             uint32_t * const xc = c->d_x[side][0];
             uint32_t * const xn = want_out ? nullptr : xc;
             lsg_cst * const cs = c->d_cst[side];
-            if (ntab[side])
-                lsg_large<<<(unsigned) ((ntab[side] + 127) / 128), 128, 0, c->stream>>>(
-                        sd.table->d, (uint32_t) ntab[side], Q, first, xc, cs, xn,
+            if (ndense[side])
+                lsg_large<<<(unsigned) ((ndense[side] + 127) / 128), 128, 0, c->stream>>>(
+                        sd.table->d, (uint32_t) ndense[side], Q, first, xc, cs, xn,
                         lo, hi, SS);
             if (nlat[side])
                 lsg_large<<<(unsigned) ((nlat[side] + 127) / 128), 128, 0, c->stream>>>(
@@ -1248,7 +1525,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                     c->d_small[side], (uint32_t) sd.nsmall, nwe[side],
                     npat[side] ? c->d_small[side] + sd.nsmall : nullptr, npat[side],
                     logI, lo, SS, norms,
-                    c->d_S[side]);
+                    c->d_S[side],
+                    bucket[side] ? c->d_bk[side] + (size_t) tile_off * c->bkcap[side] : nullptr,
+                    c->bkcap[side], bucket[side] ? c->d_bkcnt[side] + tile_off : nullptr);
             CK(cudaGetLastError());
             if (S && S[side])
                 CK(cudaMemcpyAsync(S[side] + lo, getenv("CADO_LAS_GPU_SIEVE_NORMS") ?
@@ -1282,9 +1561,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         /* and the next slab's sieving, into its cleared sums */
                         uint32_t * const SS2 = c->d_SS[side];
                         CK(cudaMemsetAsync(SS2, 0, (hi2 - hi) / 2 * sizeof(uint32_t), c->stream));
-                        if (ntab[side])
-                            lsg_resieve_sieve<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
-                                    sd.table->d, (uint32_t) ntab[side], Q, xc, cs, xn,
+                        if (ndense[side])
+                            lsg_resieve_sieve<<<rl_blocks(ndense[side]), 256, 0, c->stream>>>(
+                                    sd.table->d, (uint32_t) ndense[side], Q, xc, cs, xn,
                                     lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
                                     side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
                         if (nlat[side])
@@ -1294,9 +1573,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                                     lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
                                     side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
                     } else {
-                    if (ntab[side])
-                        lsg_resieve_large<<<rl_blocks(ntab[side]), 256, 0, c->stream>>>(
-                                sd.table->d, (uint32_t) ntab[side], Q, xc, cs, xn, lo, hi,
+                    if (ndense[side])
+                        lsg_resieve_large<<<rl_blocks(ndense[side]), 256, 0, c->stream>>>(
+                                sd.table->d, (uint32_t) ndense[side], Q, xc, cs, xn, lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (nlat[side])
@@ -1306,6 +1585,14 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     }
+                    if (bucket[side])
+                        lsg_bucket_resieve<<<8 * c->nsm, 256, 0, c->stream>>>(sd.table->d,
+                                c->d_bk[side] + (size_t) tile_off * c->bkcap[side],
+                                c->d_bkl[side] + (size_t) tile_off * c->bkcap[side],
+                                c->bkcap[side], c->d_bkcnt[side] + tile_off,
+                                (uint32_t) (npos >> TILE_LOG), lo, c->d_bitmap, c->d_summary,
+                                glog, nsummary, (uint32_t) side, c->d_hl, c->d_counts + 1,
+                                (uint32_t) c->cap_hl);
                     if (sd.nsmall && c->cap_surv > done[0])
                         lsg_resieve_small<<<(unsigned) std::min<size_t>((c->cap_surv - done[0] + 3) / 4,
                                     8 * (size_t) c->nsm), 128, 0, c->stream>>>(

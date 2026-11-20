@@ -49,6 +49,7 @@
 
 #if defined(HAVE_CUDA) && !defined(SIQS_SIEVE) && !defined(SUPPORT_LARGE_Q) && !defined(TRACE_K)
 #include "las-sieve-gpu-kernels.h"
+#include "las-info.hpp"
 
 namespace {
 
@@ -61,13 +62,14 @@ bool check_mode()
     return e != 0;
 }
 
-lsg_ctx * context()
+lsg_ctx * context(nfs_work const & ws)
 {
     static thread_local lsg_ctx * ctx = nullptr;
     static thread_local bool tried = false;
     if (!tried) {
         tried = true;
         ctx = lsg_ctx_create();
+        lsg_ctx_set_subjobs(ctx, ws.las.number_of_subjobs_total());
     }
     return ctx;
 }
@@ -323,7 +325,7 @@ bool build_inputs(nfs_work & ws, qlattice_basis const & Q, gpu_inputs & in)
 
 bool las_sieve_gpu_enabled(nfs_work const & ws, qlattice_basis const & Q)
 {
-    return real_mode() && !check_mode() && applicable(ws, Q) && context();
+    return real_mode() && !check_mode() && applicable(ws, Q) && context(ws);
 }
 
 /* filter_survivors_by_region as one table of the pair (S0, S1): bit
@@ -488,7 +490,7 @@ static bool cofilter_params(nfs_work const & ws, qlattice_basis const & Q,
 bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
         std::vector<gpu_sieve_region> & regions, nfs_work_cofac const * wc)
 {
-    lsg_ctx * ctx = context();
+    lsg_ctx * ctx = context(ws);
     if (!ctx) return false;
     gpu_inputs in;
     if (!build_inputs(ws, Q, in)) return false;
@@ -572,7 +574,7 @@ bool las_sieve_gpu_sieve(nfs_work & ws, qlattice_basis const & Q,
 bool las_sieve_gpu_run(nfs_work & ws, qlattice_basis const & Q)
 {
     if (!check_mode() || !applicable(ws, Q)) return false;
-    lsg_ctx * ctx = context();
+    lsg_ctx * ctx = context(ws);
     if (!ctx) return false;
     gpu_inputs in;
     if (!build_inputs(ws, Q, in)) return false;
