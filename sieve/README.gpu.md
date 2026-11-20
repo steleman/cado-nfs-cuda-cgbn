@@ -480,3 +480,25 @@ Tried and dropped:
   and steps loaded one and two iterations ahead): Nsight Compute had
   shown its warps waiting on loads 71% of the time, alone; with 16
   subjobs other warps hide that, and the time did not change (10.92 s).
+
+### The small sieve's powers of 2 without atomics (Nov 2026)
+
+At c160 the small sieve entries of q <= 256 (a warp per entry and row in
+lsg_small_tiles) cost 1.44 s of the 8.8 s benchmark (skipped, as a
+timing experiment), and those of q a power of 2 0.77 s of it, although
+few: side 0 has 2, 4, ..., 256, side 1 about 35 (several roots each)
+and 7 projective entries of q = 1, which hit every position of their
+rows. Their hits fall in few shared memory banks (all in one for q >=
+64). They are now summed instead: a thread's positions in a row
+(threadIdx.x + 512 m) all have the same residue mod 256 when the rows
+have 256 positions or more, so each thread adds, once per row, the logp
+of the entries with i == r j + I/2 (mod q) (j / g on the rows j == 0 mod
+g of the projective ones) to its sums; only the sum mod 256 is used, as
+before. The host passes those entries in a second list. The kernel is
+held to 40 registers (`__launch_bounds__(512, 3)`): with the new code it
+took 48, two blocks per SM instead of three, which cancelled the gain.
+
+c160 (12000 q, Machine,16,2) 8.9 -> 8.43 s, c140 4.07 -> 3.94 s, c120
+unchanged; relations identical; GPU sieve check 0 mismatches at I=10..15
+and on the c160; 160/160 las, sieve and F9 tests.
+`CADO_LAS_GPU_PATTERN=0` sieves them with atomics as before.

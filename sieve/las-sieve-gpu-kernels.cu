@@ -482,8 +482,29 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
 /* }}} */
 
 /* {{{ small primes, and the final values */
-__global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
-        uint32_t nwarp_entries, int logI, uint64_t lo,
+
+/* the sum of the logp of the entries P (q a power of 2, <= 256) that hit
+ * position i of row j: i == r j + I/2 (mod q), with j / g for the
+ * projective ones (kind 1) on the rows j == 0 (mod g) */
+__device__ __forceinline__ uint32_t pattern_sum(const lsg_small * P, uint32_t n,
+        uint32_t j, uint32_t i, uint32_t hI)
+{
+    uint32_t sum = 0;
+    for (uint32_t e = 0; e < n; e++) {
+        lsg_small const s = P[e];
+        uint32_t const q = s.q;
+        uint32_t jj = j;
+        if (s.kind != 0) {
+            if (j % s.g) continue;
+            jj = j / s.g;
+        }
+        uint64_t const v = (uint64_t) s.r * jj + hI;
+        if (!(((uint64_t) i - v) & (q - 1))) sum += s.logp;
+    }
+    return sum;
+}
+__global__ void __launch_bounds__(512, 3) lsg_small_tiles(const lsg_small * E, uint32_t n,
+        uint32_t nwarp_entries, const lsg_small * P, uint32_t npat, int logI, uint64_t lo,
         const uint32_t * SSl, const uint8_t * norms, uint8_t * S)
 {
     extern __shared__ uint32_t sh[];     /* 2^TILE_LOG 16-bit sums */
@@ -501,6 +522,14 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
     uint32_t const ilo = logI >= TILE_LOG ? (uint32_t) (base & (I - 1)) : 0;
     uint32_t const rowlen = logI >= TILE_LOG ? npos : (uint32_t) I;
 
+    /* The entries of q a power of 2 (q <= 256 among the warp entries; q = 1:
+     * projective, every position of their rows) are not sieved with atomics:
+     * their hits fall in few shared memory banks (all in one for q >= 64),
+     * and they were half the tiny primes' cost at c160. A thread's positions
+     * in a row (k = threadIdx.x + 512 m) all have the same residue mod 256
+     * when the rows have 256 positions or more, so each thread sums those
+     * entries once per row, at the end (pattern_sum). */
+    bool const pat = P != nullptr;
     /* a warp per (entry, row), the lanes along the row */
     unsigned const lane = threadIdx.x & 31;
     uint32_t const warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
@@ -513,6 +542,7 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
         uint32_t const e = pr / nrows, dr = pr - e * nrows;
         lsg_small const s = E[e];
         uint32_t const q = s.q;
+        if (pat && !(q & (q - 1))) continue;
         uint32_t const j = j0 + dr;
         uint32_t jj = j;
         if (s.kind != 0) {
@@ -556,11 +586,20 @@ __global__ void lsg_small_tiles(const lsg_small * E, uint32_t n,
         }
     }
     __syncthreads();
+    uint32_t prow = UINT32_MAX, psum = 0;
     for (uint32_t k = threadIdx.x; k < npos; k += blockDim.x) {
         uint64_t const x = rel + k;
+        if (pat) {
+            uint32_t const dr = k / rowlen;
+            if (dr != prow) {
+                prow = dr;
+                psum = pattern_sum(P, npat, j0 + dr,
+                        ilo + (k & (rowlen - 1)), hI);
+            }
+        }
         uint32_t const sl = (SSl[x >> 1] >> (16 * (x & 1))) & 0xffff;
         uint32_t const ss = (sh[k >> 1] >> (16 * (k & 1))) & 0xffff;
-        uint8_t const sum = (uint8_t) (sl + ss);
+        uint8_t const sum = (uint8_t) (sl + ss + psum);
         uint8_t const nv = norms[x];
         S[x] = nv > sum ? nv - sum : 0;
     }
@@ -1098,7 +1137,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
 
     /* per side: inputs of this q, buffers, walk states (table, then the
      * extra lattices) */
-    uint32_t nwe[2] = { 0, 0 };
+    uint32_t nwe[2] = { 0, 0 }, npat[2] = { 0, 0 };
     size_t ntab[2] = { 0, 0 }, nlat[2] = { 0, 0 };
     for (int side = 0; side < nsides; side++) {
         lsg_side const & sd = sides[side];
@@ -1119,12 +1158,24 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         if (sd.nlats)
             CK(cudaMemcpyAsync(c->d_lats[side], sd.lats, sd.nlats * sizeof(lsg_lat),
                         cudaMemcpyHostToDevice, c->stream));
-        grow(c->d_small[side], c->cap_small[side], sd.nsmall + 1);
-        if (sd.nsmall)
-            CK(cudaMemcpyAsync(c->d_small[side], sd.small, sd.nsmall * sizeof(lsg_small),
-                        cudaMemcpyHostToDevice, c->stream));
         uint32_t const rowlen = logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << logI);
         while (nwe[side] < sd.nsmall && sd.small[nwe[side]].q * 64 <= rowlen) nwe[side]++;
+        /* the warp entries of q a power of 2, after the entries, for
+         * lsg_small_tiles' pattern_sum: rows of 256 positions or more (a
+         * thread's positions in a row then have one residue mod 256) */
+        static thread_local std::vector<lsg_small> pv;
+        pv.assign(sd.small, sd.small + sd.nsmall);
+        npat[side] = 0;
+        if (logI >= 8 && !getenv_flag_off("CADO_LAS_GPU_PATTERN"))
+            for (uint32_t e = 0; e < nwe[side]; e++)
+                if (!(sd.small[e].q & (sd.small[e].q - 1))) {
+                    pv.push_back(sd.small[e]);
+                    npat[side]++;
+                }
+        grow(c->d_small[side], c->cap_small[side], pv.size() + 1);
+        if (!pv.empty())
+            CK(cudaMemcpyAsync(c->d_small[side], pv.data(), pv.size() * sizeof(lsg_small),
+                        cudaMemcpyHostToDevice, c->stream));
         grow(c->d_x[side][0], c->cap_x[side][0], ntab[side] + nlat[side] + 1);
         grow(c->d_cst[side], c->cap_cst[side], ntab[side] + nlat[side] + 1);
     }
@@ -1194,7 +1245,9 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         lo, hi, SS);
             }
             lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), 512, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
-                    c->d_small[side], (uint32_t) sd.nsmall, nwe[side], logI, lo, SS, norms,
+                    c->d_small[side], (uint32_t) sd.nsmall, nwe[side],
+                    npat[side] ? c->d_small[side] + sd.nsmall : nullptr, npat[side],
+                    logI, lo, SS, norms,
                     c->d_S[side]);
             CK(cudaGetLastError());
             if (S && S[side])
