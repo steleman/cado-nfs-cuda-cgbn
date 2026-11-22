@@ -2937,6 +2937,10 @@ class Polysel2Task(ClientServerTask,
                               "search range bound admax")
             return False
 
+        # polyselect3's choice is the polynomial (cxxx.poly, which all the
+        # programs read): GET_POLYNOMIAL returned the state's best before
+        # it (the c180's: another polynomial, of the larger MurphyE)
+        self.state.update({"bestpoly": str(self.bestpoly)})
         self.logger.info("Finished, best polynomial has Murphy_E = %.3e",
                          self.bestpoly.MurphyE)
         self.logger.info("Best polynomial is:\n%s", str(self.bestpoly))
@@ -3657,9 +3661,15 @@ class FactorBaseTask(Task):
                 self.logger.warning("Received different polynomial, "
                                     "discarding old factor base file")
                 # remove previous state + store new poly
-                self.state = {"poly": str(poly)}
+                self.state.clear()
+                self.state.update({"poly": str(poly)})
         else:
-            self.state = {"poly": str(poly)}
+            # self.state is the task's table in the database: assigning
+            # it a dict (as before) kept nothing of this task's state, so
+            # every restart of cado-nfs.py ran makefb again, and the new
+            # roots file (another gzip timestamp, another checksum) no
+            # longer matched the workunits queued before the restart
+            self.state.update({"poly": str(poly)})
 
         # For each side corresponding to a nonlinear polynomial, we compute the
         # factor base if
