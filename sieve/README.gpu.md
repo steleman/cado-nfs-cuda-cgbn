@@ -530,8 +530,10 @@ never touch the global sums; lsg_bucket_resieve scans a slab's buckets
 for the survivors (the lattice gives the prime, slice and hint, as
 lsg_resieve_large's walk did). Buckets that overflow restart the
 special-q with larger ones (their size is estimated from the factor
-base, the sum of 1/q of the bucket-sieved entries, times 1.4); a side
-without the free GPU memory for them is walked as before. The superslab
+base, the sum of 1/q of the bucket-sieved entries, times 1.4), planned
+anew with superslabs small enough that the larger buckets keep to the
+budget; a side without the free GPU memory for them is walked as
+before. The superslab
 is the largest that fits the subjob's budget (40% of the GPU's memory
 divided among the subjobs, 25% from sieve regions of 2^29 positions,
 I=15; CADO_LAS_GPU_BUCKET_MB). The 25%: at I=15 the subjobs' other
@@ -541,6 +543,22 @@ memory (cudaMalloc in the sieve or the GPU cofactorization) and aborted.
 With 25%: 24.6 GB, 10000 q in 54.9 s instead of 52.6 s, the same
 relations. The c160 (I=14) peaks at 14.4 GB and keeps 40%; I=16
 (Machine,4,8, lim 2^28 and 2^30) 16.4 -> 16.6 s and 34.3 -> 30.0 s.
+
+The 25% was not the cause, though. An overflow grew the buckets to
+whatever memory was free, for the rest of the process, outside the
+budget: over a c180 workunit (25000 q) some subjobs' buckets doubled
+(bkcap 20544 -> 41024), and the 8 subjobs took the GPU's 32 GB (31.0 GB
+peak), so that the cofactor filter's sort buffers failed (13 + 2
+failed runs in the full run, 5 q-ranges lost). With the re-plan the
+buckets stay at the budget (0.99-1.11 GB a subjob for 1003 MB): the same
+workunit peaks at 14.9 GB, the same relations, 127.3 -> 126.2 s, and the
+range that had failed twice runs. The filter's scratch (sort keys,
+CUB's storage, kept hits) now comes from the device's stream-ordered pool
+for the call, shared by the subjobs, where each had kept buffers the size
+of its largest special-q; and a cudaMalloc that finds no memory (siever,
+GPU cofactorization) waits for it, up to CADO_GPU_OOM_WAIT seconds
+(default 300), before aborting. CADO_LAS_GPU_MEMSTATS=1 prints each
+subjob's memory at exit.
 
 For the split, the GPU's copy of a large table (2^21 entries or more) is
 grouped by the bit length of q (a stable counting sort): the factor

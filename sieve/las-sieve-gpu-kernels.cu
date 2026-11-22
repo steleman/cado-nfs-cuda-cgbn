@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cub/cub.cuh>
+#include <mutex>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -1176,16 +1177,10 @@ struct lsg_ctx {
     uint32_t * d_bitmap = nullptr; size_t cap_bitmap = 0;
     uint32_t * d_summary = nullptr;
     uint32_t * d_accept = nullptr;      /* 65536 bits, see lsg_sieve */
-    /* the cofactor filter: hit keys (sorted into keys2), CUB's scratch,
-     * the trial division primes */
-    uint64_t * d_keys = nullptr, * d_keys2 = nullptr; size_t cap_keys = 0;
-    /* and the compaction after it */
-    uint64_t * d_skeys = nullptr, * d_skeys2 = nullptr; size_t cap_skeys = 0;
-    lsg_hit_large * d_hl2 = nullptr; size_t cap_hl2 = 0;
-    lsg_hit_small * d_hs2 = nullptr; size_t cap_hs2 = 0;
+    /* the cofactor filter: its sort keys, CUB's storage and the kept
+     * hits are scratch of the call (DSCRATCH); the trial division primes */
     uint32_t * d_kcounts = nullptr, * h_kcounts = nullptr;
     size_t last_rejected = 0;   /* by the cofactor filter, this call */
-    void * d_cub = nullptr; size_t cap_cub = 0;
     uint32_t * d_td[2] = { nullptr, nullptr }; size_t cap_td[2] = { 0, 0 };
     uint64_t td_version = 0;
     
@@ -1220,21 +1215,32 @@ struct lsg_ctx {
     unsigned long calls = 0;
 };
 
+/* device memory; when the GPU has none left, waits for the other
+ * subjobs' scratch to come back (cado_cuda_malloc_wait) */
+#define DMALLOC(p, bytes) CK(cado_cuda_malloc_wait((void **) &(p), (bytes), "las GPU siever"))
+/* scratch of one call, from the device's pool, shared by the subjobs:
+ * held for a few milliseconds, where buffers of their own kept each
+ * subjob's largest special-q (sort keys, CUB, hits: 8 subjobs at c180) */
+#define DSCRATCH(p, bytes, s) CK(cado_cuda_malloc_wait((void **) &(p), \
+            std::max<size_t>((bytes), 16), "las GPU siever", (s), true))
+#define DSCRATCH_FREE(p, s) do { if (p) CK(cudaFreeAsync((p), (s))); (p) = nullptr; } while (0)
+
 template<typename T> static void grow(T *& p, size_t & cap, size_t n)
 {
     if (n <= cap) return;
     cudaFree(p);
+    p = nullptr;
     cap = n + n / 8 + 16;
-    CK(cudaMalloc(&p, cap * sizeof(T)));
+    DMALLOC(p, cap * sizeof(T));
 }
 /* grows, keeping the first `keep` elements */
 template<typename T> static void grow_keep(T *& p, size_t & cap, size_t n,
         size_t keep, cudaStream_t stream)
 {
     if (n <= cap) return;
-    T * q;
+    T * q = nullptr;
     size_t const ncap = n + n / 4 + 16;
-    CK(cudaMalloc(&q, ncap * sizeof(T)));
+    DMALLOC(q, ncap * sizeof(T));
     if (keep) CK(cudaMemcpyAsync(q, p, keep * sizeof(T), cudaMemcpyDeviceToDevice, stream));
     CK(cudaStreamSynchronize(stream));
     cudaFree(p);
@@ -1309,7 +1315,7 @@ struct lsg_table * lsg_table_create(const struct lsg_lat * lats0, size_t n)
         }
     }
     if (n) {
-        CK(cudaMalloc(&t->d, n * sizeof(lsg_lat)));
+        DMALLOC(t->d, n * sizeof(lsg_lat));
         CK(cudaMemcpy(t->d, lats, n * sizeof(lsg_lat), cudaMemcpyHostToDevice));
     }
     return t;
@@ -1350,6 +1356,35 @@ int lsg_device_count(void)
     return n;
 }
 
+static void lsg_ctx_memreport(const lsg_ctx * c)
+{
+    /* the subjob's own device memory at its end (its largest) */
+    size_t bk = 0, slab = 0, walk = 0, hits = 0;
+    for (int k = 0; k < 2; k++) {
+        bk += (c->cap_bk[k] + c->cap_bkl[k] + c->cap_bkcnt[k]) * sizeof(uint32_t);
+        slab += c->cap_norms[k] + c->cap_S[k] + c->cap_SS[k] * sizeof(uint32_t);
+        walk += (c->cap_x[k][0] + c->cap_x[k][1]) * sizeof(uint32_t)
+            + c->cap_cst[k] * sizeof(lsg_cst) + c->cap_lats[k] * sizeof(lsg_lat)
+            + c->cap_small[k] * sizeof(lsg_small);
+    }
+    hits = c->cap_surv * sizeof(lsg_survivor) + c->cap_hl * sizeof(lsg_hit_large)
+        + c->cap_hs * sizeof(lsg_hit_small);
+    fprintf(stderr, "# las GPU siever: subjob memory: buckets %zu MB"
+            " (bkcap %u/%u, budget %zu MB), slab %zu MB, walk %zu MB,"
+            " hits %zu MB\n", bk >> 20, c->bkcap[0], c->bkcap[1],
+            c->bucket_budget >> 20, slab >> 20, walk >> 20, hits >> 20);
+}
+
+/* CADO_LAS_GPU_MEMSTATS=1: each subjob's report when las exits (the
+ * contexts live until then) */
+static std::mutex lsg_live_mutex;
+static std::vector<const lsg_ctx *> lsg_live;
+static void lsg_memreport_all()
+{
+    std::lock_guard<std::mutex> const lock(lsg_live_mutex);
+    for (auto const * c : lsg_live) lsg_ctx_memreport(c);
+}
+
 struct lsg_ctx * lsg_ctx_create(void)
 {
     int ndev = 0;
@@ -1362,6 +1397,18 @@ struct lsg_ctx * lsg_ctx_create(void)
     CK(cudaSetDevice(c->device));
     if (!cado_cuda_can_run("las GPU siever")) { delete c; return nullptr; }
     CK(cudaStreamCreateWithFlags(&c->stream, cudaStreamNonBlocking));
+    {
+        /* the subjobs' scratch (DSCRATCH) comes from the device's default
+         * pool: it keeps up to 1 GB of what they gave back between
+         * special-q instead of returning it at every synchronization (a
+         * wait for memory, cado_cuda_malloc_wait, gives it back) */
+        cudaMemPool_t mp;
+        if (cudaDeviceGetDefaultMemPool(&mp, c->device) == cudaSuccess) {
+            uint64_t thr = (uint64_t) 1 << 30;
+            (void) cudaMemPoolSetAttribute(mp, cudaMemPoolAttrReleaseThreshold, &thr);
+        }
+        (void) cudaGetLastError();
+    }
     {
         char const * sp = getenv("CADO_LAS_GPU_SPIN");
         c->spin = sp && strcmp(sp, "0") != 0;
@@ -1394,6 +1441,11 @@ struct lsg_ctx * lsg_ctx_create(void)
     CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
     CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
+    if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) {
+        std::lock_guard<std::mutex> const lock(lsg_live_mutex);
+        if (lsg_live.empty()) atexit(lsg_memreport_all);
+        lsg_live.push_back(c);
+    }
     size_t const sh = (size_t(1) << TILE_LOG) * 2;
     CK(cudaFuncSetAttribute(lsg_small_tiles,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh));
@@ -1410,6 +1462,14 @@ void lsg_ctx_free(struct lsg_ctx * c)
 {
     if (!c) return;
     cudaSetDevice(c->device);
+    if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) {
+        std::lock_guard<std::mutex> const lock(lsg_live_mutex);
+        auto const it = std::find(lsg_live.begin(), lsg_live.end(), c);
+        if (it != lsg_live.end()) {
+            lsg_ctx_memreport(c);
+            lsg_live.erase(it);
+        }
+    }
     for (int k = 0; k < 2; k++) {
         cudaFree(c->d_norms[k]); cudaFree(c->d_SS[k]); cudaFree(c->d_S[k]);
         cudaFree(c->d_Gs[k]); cudaFree(c->d_x[k][0]); cudaFree(c->d_x[k][1]); cudaFree(c->d_cst[k]);
@@ -1418,8 +1478,6 @@ void lsg_ctx_free(struct lsg_ctx * c)
     for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
     cudaFree(c->d_accept);
-    cudaFree(c->d_keys); cudaFree(c->d_keys2); cudaFree(c->d_cub);
-    cudaFree(c->d_skeys); cudaFree(c->d_skeys2); cudaFree(c->d_hl2); cudaFree(c->d_hs2);
     cudaFree(c->d_kcounts); cudaFreeHost(c->h_kcounts);
     cudaFree(c->d_td[0]); cudaFree(c->d_td[1]);
     cudaFree(c->d_surv); cudaFree(c->d_hl); cudaFree(c->d_hs);
@@ -1569,10 +1627,11 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
      * (256 slabs, Machine,4,8, superslabs of 16 slabs), per special-q:
      * lim 2^28 0.279 -> 0.251 s, lim 2^30 0.50 -> 0.42 s. */
     bool const auto_buckets = c->buckets < 0 ? (area >> slab_log) >= 32 : c->buckets > 0;
-    size_t ndense[2] = { ntab[0], ntab[1] };
-    bool bucket[2] = { false, false };
+    size_t ndense[2];
+    bool bucket[2];
     int const bshift = std::max(0, std::min(32, slab_log + c->bucket_shift));
     size_t super = 0;
+    uint32_t ntiles_super = 0;
     if (auto_buckets && !c->bucket_budget_set) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
@@ -1595,6 +1654,15 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             double const e = 0.75 * (double) (1u << TILE_LOG) * sides[side].table->inv_ge[bshift];
             c->bkcap[side] = std::max(c->bkcap[side], (uint32_t) (1.4 * e + 64));
         }
+    }
+    for (bool restart = true; restart; ) {
+    restart = false;
+    /* the plan of the buckets, again after a bucket overflowed (bkcap
+     * grew: smaller superslabs, so that they keep to the budget) */
+    ndense[0] = ntab[0]; ndense[1] = ntab[1];
+    bucket[0] = bucket[1] = false;
+    super = 0;
+    if (auto_buckets) {
         int k = 0;
         while ((slab << k) < area) k++;
         if (c->super_shift >= 0) k = std::min(k, c->super_shift);
@@ -1609,7 +1677,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             }
         if (k >= 2 || c->super_shift >= 0) super = std::min(area, slab << k);
     }
-    uint32_t const ntiles_super = super ? (uint32_t) ((super + (1u << TILE_LOG) - 1) >> TILE_LOG) : 0;
+    ntiles_super = super ? (uint32_t) ((super + (1u << TILE_LOG) - 1) >> TILE_LOG) : 0;
     auto const bucket_room = [&](int side, uint32_t bkcap) {
         size_t const want = (size_t) ntiles_super * bkcap;
         if (want <= c->cap_bk[side] && want <= c->cap_bkl[side]) return true;
@@ -1633,8 +1701,6 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
      * slab in five): a slab cannot be redone from its start, so when a
      * list overflows, the special-q starts again with more room (the
      * room is kept for the next ones; this is rare). */
-    for (bool restart = true; restart; ) {
-    restart = false;
     for (int k = 0; k < 3; k++) done[k] = 0;
     for (size_t lo = 0; lo < area; lo += slab) {
         size_t const hi = std::min(area, lo + slab);
@@ -1673,17 +1739,14 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             lsg_wait(c);
             for (int side = 0; side < nsides; side++)
                 if (bucket[side] && c->h_counts[3] > c->bkcap[side]) {
-                    /* larger buckets, and the special-q again; without
-                     * the memory, the dense walk */
-                    uint32_t const nc = c->h_counts[3] + c->h_counts[3] / 4 + 64;
-                    if (bucket_room(side, nc)) {
-                        c->bkcap[side] = nc;
-                        grow(c->d_bk[side], c->cap_bk[side], (size_t) ntiles_super * nc);
-                        grow(c->d_bkl[side], c->cap_bkl[side], (size_t) ntiles_super * nc);
-                    } else {
-                        bucket[side] = false;
-                        ndense[side] = ntab[side];
-                    }
+                    /* larger buckets, and the special-q again, planned
+                     * anew: superslabs that keep to the budget with them
+                     * (before, the buckets grew to whatever memory was
+                     * free, for good: over a c180 workunit the subjobs'
+                     * buckets took the GPU's memory, and the sort
+                     * buffers then failed); without the memory, the
+                     * dense walk */
+                    c->bkcap[side] = c->h_counts[3] + c->h_counts[3] / 4 + 64;
                     restart = true;
                 }
             if (restart) break;
@@ -1830,27 +1893,23 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
      * check_leftover_norm() rejects, so that the CPU skips them */
     if (want_out && cof && cof->bits && done[0]) {
         uint32_t const nkeys = done[1] + done[2];
-        if (nkeys + 1 > c->cap_keys) {
-            cudaFree(c->d_keys); cudaFree(c->d_keys2);
-            c->cap_keys = nkeys + nkeys / 4 + 1024;
-            CK(cudaMalloc(&c->d_keys, c->cap_keys * sizeof(uint64_t)));
-            CK(cudaMalloc(&c->d_keys2, c->cap_keys * sizeof(uint64_t)));
-        }
+        cudaStream_t const st = c->stream;
+        uint64_t * keys = nullptr, * keys2 = nullptr;
+        void * cub = nullptr;
+        DSCRATCH(keys, (nkeys + 1) * sizeof(uint64_t), st);
+        DSCRATCH(keys2, (nkeys + 1) * sizeof(uint64_t), st);
         if (nkeys)
-            lsg_hit_keys<<<(nkeys + 255) / 256, 256, 0, c->stream>>>(
-                    c->d_hl, done[1], c->d_hs, done[2], c->d_keys);
+            lsg_hit_keys<<<(nkeys + 255) / 256, 256, 0, st>>>(
+                    c->d_hl, done[1], c->d_hs, done[2], keys);
         size_t need = 0;
-        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, c->d_keys, c->d_keys2,
-                    (int) nkeys, 0, 64, c->stream));
-        if (need > c->cap_cub) {
-            cudaFree(c->d_cub);
-            c->cap_cub = need + need / 4;
-            CK(cudaMalloc(&c->d_cub, c->cap_cub));
-        }
-        size_t have = c->cap_cub;
+        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, keys, keys2,
+                    (int) nkeys, 0, 64, st));
+        DSCRATCH(cub, need, st);
         if (nkeys)
-            CK(cub::DeviceRadixSort::SortKeys(c->d_cub, have, c->d_keys, c->d_keys2,
-                        (int) nkeys, 0, 64, c->stream));
+            CK(cub::DeviceRadixSort::SortKeys(cub, need, keys, keys2,
+                        (int) nkeys, 0, 64, st));
+        DSCRATCH_FREE(cub, st);
+        DSCRATCH_FREE(keys, st);
         lsg_cofilter P = *cof;
         for (int side = 0; side < 2; side++) {
             if (cof->td_version != c->td_version) {
@@ -1858,61 +1917,66 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 if (cof->s[side].ntd)
                     CK(cudaMemcpyAsync(c->d_td[side], cof->s[side].td,
                                 cof->s[side].ntd * sizeof(uint32_t),
-                                cudaMemcpyHostToDevice, c->stream));
+                                cudaMemcpyHostToDevice, st));
             }
             P.s[side].td = c->d_td[side];
         }
         c->td_version = cof->td_version;
-        lsg_cofilter_launch(c->stream, P, c->d_surv, done[0], c->d_keys2,
+        lsg_cofilter_launch(st, P, c->d_surv, done[0], keys2,
                 nkeys, logI);
         CK(cudaGetLastError());
+        DSCRATCH_FREE(keys2, st);
 
         /* keep only the survivors not rejected, and their hits */
         uint32_t const ns = done[0];
-        if (ns + 1 > c->cap_skeys) {
-            cudaFree(c->d_skeys); cudaFree(c->d_skeys2);
-            c->cap_skeys = ns + ns / 4 + 1024;
-            CK(cudaMalloc(&c->d_skeys, c->cap_skeys * sizeof(uint64_t)));
-            CK(cudaMalloc(&c->d_skeys2, c->cap_skeys * sizeof(uint64_t)));
-        }
-        grow(c->d_hl2, c->cap_hl2, done[1] + 1);
-        grow(c->d_hs2, c->cap_hs2, done[2] + 1);
+        uint64_t * skeys = nullptr, * skeys2 = nullptr;
+        lsg_hit_large * hl2 = nullptr;
+        lsg_hit_small * hs2 = nullptr;
+        DSCRATCH(skeys, (ns + 1) * sizeof(uint64_t), st);
+        DSCRATCH(skeys2, (ns + 1) * sizeof(uint64_t), st);
+        DSCRATCH(hl2, (done[1] + 1) * sizeof(lsg_hit_large), st);
+        DSCRATCH(hs2, (done[2] + 1) * sizeof(lsg_hit_small), st);
         if (!c->d_kcounts) {
-            CK(cudaMalloc(&c->d_kcounts, 4 * sizeof(uint32_t)));
+            DMALLOC(c->d_kcounts, 4 * sizeof(uint32_t));
             CK(cudaMallocHost(&c->h_kcounts, 4 * sizeof(uint32_t)));
         }
-        CK(cudaMemsetAsync(c->d_kcounts, 0, 4 * sizeof(uint32_t), c->stream));
-        lsg_pack_kept<<<(ns + 255) / 256, 256, 0, c->stream>>>(c->d_surv, ns,
-                c->d_skeys, c->d_kcounts);
+        CK(cudaMemsetAsync(c->d_kcounts, 0, 4 * sizeof(uint32_t), st));
+        lsg_pack_kept<<<(ns + 255) / 256, 256, 0, st>>>(c->d_surv, ns,
+                skeys, c->d_kcounts);
         need = 0;
-        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, c->d_skeys, c->d_skeys2,
-                    (int) ns, 0, 64, c->stream));
-        if (need > c->cap_cub) {
-            cudaFree(c->d_cub);
-            c->cap_cub = need + need / 4;
-            CK(cudaMalloc(&c->d_cub, c->cap_cub));
-        }
-        have = c->cap_cub;
-        CK(cub::DeviceRadixSort::SortKeys(c->d_cub, have, c->d_skeys, c->d_skeys2,
-                    (int) ns, 0, 64, c->stream));
-        lsg_unpack_kept<<<(ns + 255) / 256, 256, 0, c->stream>>>(c->d_skeys2,
+        CK(cub::DeviceRadixSort::SortKeys(nullptr, need, skeys, skeys2,
+                    (int) ns, 0, 64, st));
+        DSCRATCH(cub, need, st);
+        CK(cub::DeviceRadixSort::SortKeys(cub, need, skeys, skeys2,
+                    (int) ns, 0, 64, st));
+        DSCRATCH_FREE(cub, st);
+        DSCRATCH_FREE(skeys, st);
+        lsg_unpack_kept<<<(ns + 255) / 256, 256, 0, st>>>(skeys2,
                 c->d_kcounts, c->d_surv);
         if (done[1])
-            lsg_keep_hits<<<(done[1] + 255) / 256, 256, 0, c->stream>>>(c->d_hl,
-                    done[1], c->d_skeys2, c->d_kcounts, c->d_hl2, c->d_kcounts + 1);
+            lsg_keep_hits<<<(done[1] + 255) / 256, 256, 0, st>>>(c->d_hl,
+                    done[1], skeys2, c->d_kcounts, hl2, c->d_kcounts + 1);
         if (done[2])
-            lsg_keep_hits<<<(done[2] + 255) / 256, 256, 0, c->stream>>>(c->d_hs,
-                    done[2], c->d_skeys2, c->d_kcounts, c->d_hs2, c->d_kcounts + 2);
+            lsg_keep_hits<<<(done[2] + 255) / 256, 256, 0, st>>>(c->d_hs,
+                    done[2], skeys2, c->d_kcounts, hs2, c->d_kcounts + 2);
         CK(cudaGetLastError());
+        DSCRATCH_FREE(skeys2, st);
         CK(cudaMemcpyAsync(c->h_kcounts, c->d_kcounts, 3 * sizeof(uint32_t),
-                    cudaMemcpyDeviceToHost, c->stream));
+                    cudaMemcpyDeviceToHost, st));
         lsg_wait(c);
         c->last_rejected = done[0] - c->h_kcounts[0];
         done[0] = c->h_kcounts[0];
         done[1] = c->h_kcounts[1];
         done[2] = c->h_kcounts[2];
-        std::swap(c->d_hl, c->d_hl2); std::swap(c->cap_hl, c->cap_hl2);
-        std::swap(c->d_hs, c->d_hs2); std::swap(c->cap_hs, c->cap_hs2);
+        /* the kept hits back in place (fewer than were there) */
+        if (done[1])
+            CK(cudaMemcpyAsync(c->d_hl, hl2, done[1] * sizeof(lsg_hit_large),
+                        cudaMemcpyDeviceToDevice, st));
+        if (done[2])
+            CK(cudaMemcpyAsync(c->d_hs, hs2, done[2] * sizeof(lsg_hit_small),
+                        cudaMemcpyDeviceToDevice, st));
+        DSCRATCH_FREE(hl2, st);
+        DSCRATCH_FREE(hs2, st);
     }
     /* the copies below are ordered after the kernels on the stream */
     CK(cudaEventRecord(e1, c->stream));

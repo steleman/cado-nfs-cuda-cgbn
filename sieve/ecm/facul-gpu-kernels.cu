@@ -1104,7 +1104,7 @@ void fgpu_set_blob(struct fgpu_ctx * c, const void * blob, size_t bytes)
         CK(cudaStreamSynchronize(c->stream));
         cudaFree(c->d_blob);
         c->blob_alloc = bytes + bytes / 2;
-        CK(cudaMalloc(&c->d_blob, c->blob_alloc));
+        CK(cado_cuda_malloc_wait((void **) &c->d_blob, c->blob_alloc, "facul-gpu"));
     }
     CK(cudaMemcpyAsync(c->d_blob, blob, bytes, cudaMemcpyHostToDevice, c->stream));
     CK(cudaStreamSynchronize(c->stream));
@@ -1119,8 +1119,8 @@ static void ensure_cap(struct fgpu_ctx * c, size_t n)
     cudaFreeHost(c->h_jobs);
     cudaFreeHost(c->h_res);
     c->cap = n;
-    CK(cudaMalloc(&c->d_jobs, n * sizeof(fgpu_job)));
-    CK(cudaMalloc(&c->d_res, n * sizeof(fgpu_result)));
+    CK(cado_cuda_malloc_wait((void **) &c->d_jobs, n * sizeof(fgpu_job), "facul-gpu"));
+    CK(cado_cuda_malloc_wait((void **) &c->d_res, n * sizeof(fgpu_result), "facul-gpu"));
     CK(cudaMallocHost(&c->h_jobs, n * sizeof(fgpu_job)));
     CK(cudaMallocHost(&c->h_res, n * sizeof(fgpu_result)));
 }
