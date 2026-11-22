@@ -348,10 +348,18 @@ mmt_cuda::mmt_cuda(matmul_top_data & mmt, mmt_vec const & v0, mmt_vec const & v1
         if (!tr && (w.empty() || w == "mpi"))
             tr = std::make_unique<mmt_cuda_mpi>(M, pi);
         if (!tr) {
+            /* asked for (bwc.pl comm=, cado-nfs.py --mpi / --nccl): not
+             * silently something else */
             if (pi.m.jrank == 0)
-                fmt::print(stderr, "CADO_BWC_GPU_COMM={} is not available;"
-                        " vectors stay on the host\n", w);
-            return;
+                fmt::print(stderr, "CADO_BWC_GPU_COMM={} is not available"
+                        " in this build (mpi{})\n", w,
+#ifdef HAVE_NCCL
+                        ", nccl"
+#else
+                        ""
+#endif
+                        );
+            ASSERT_ALWAYS(0);
         }
         if (r.njobs > 1)
             slots = bwc_cuda_alloc(M, r.njobs * eblock * elt);

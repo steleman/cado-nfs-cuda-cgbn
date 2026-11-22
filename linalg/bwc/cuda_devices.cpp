@@ -4,14 +4,26 @@
  * CADO_BWC_SIMULATE_GPUS=<n> (testing only) reports n devices when there
  * is at least one; the matrices then share the real ones (device choice
  * is modulo the real count) and NCCL is allowed several ranks per GPU.
- * That exercises the multi-GPU code on one card, without any speedup. */
+ * That exercises the multi-GPU code on one card, without any speedup.
+ *
+ * cuda_devices --nccl prints 1 if this bwc was built with NCCL, else 0
+ * (bwc.pl's comm=nccl, cado-nfs.py --nccl). */
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include <cuda_runtime.h>
 
-int main()
+int main(int argc, char ** argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--nccl") == 0) {
+#ifdef CADO_BWC_HAVE_NCCL
+        printf("1\n");
+#else
+        printf("0\n");
+#endif
+        return 0;
+    }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess)
         n = 0;

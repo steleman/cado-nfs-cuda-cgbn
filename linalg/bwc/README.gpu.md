@@ -34,7 +34,10 @@ Nothing to change: in a CUDA build with a GPU present, `bwc.pl` (and so
   mksol need half as many.
 
 `gpu=0` keeps the CPU code, `gpu=1` fails without a GPU, `gpu_block=64` keeps
-`m=n=64`. With `mpi=` given by hand, each job gets one GPU (by local rank,
+`m=n=64`. `comm=mpi` or `comm=nccl` (`cado-nfs.py --mpi` / `--nccl`, as
+`tasks.linalg.bwc.comm`) asks for MPI jobs with that transport, and
+`bwc.pl` stops when the build cannot do it (no MPI; for `nccl`, no NCCL
+or no GPU products); see README.gpu.md at the top of the tree. With `mpi=` given by hand, each job gets one GPU (by local rank,
 `CADO_BWC_CUDA_DEVICE` forces one).
 
 Environment switches:
@@ -42,7 +45,7 @@ Environment switches:
 | Variable | Effect |
 | --- | --- |
 | `CADO_BWC_CUDA_RESIDENT=0` | vectors on the host (copies around each product) |
-| `CADO_BWC_GPU_COMM=nccl\|mpi` | multi-GPU transport (default NCCL if built in) |
+| `CADO_BWC_GPU_COMM=nccl\|mpi` | multi-GPU transport (default NCCL if built in; set by `comm=`); a transport the build lacks stops the job |
 | `CADO_BWC_CUDA_VERBOSE=1` | per-process product count and kernel/copy times |
 | `CADO_BWC_CUDA_BANDS=<n>` | column bands of the gather product (default: from the L2 size, see below) |
 | `CADO_BWC_CUDA_TRANSPOSE=0` | keep the atomic scatter for the other direction (default: a transposed copy, see below) |

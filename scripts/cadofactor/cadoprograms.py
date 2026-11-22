@@ -1394,6 +1394,8 @@ class BWC(Program):
                  interleaving: ParameterEq() = None,
                  bwc_bindir: ParameterEq() = None,
                  mm_impl: ParameterEq() = None,
+                 # mpi or nccl: cado-nfs.py --mpi / --nccl (bwc.pl)
+                 comm: ParameterEq() = None,
                  cpubinding: ParameterEq(is_input_file=True) = None,
                  # lingen_threshold: ParameterEq() = None,
                  precmd: ParameterEq() = None,

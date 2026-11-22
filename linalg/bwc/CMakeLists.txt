@@ -504,6 +504,9 @@ if(HAVE_CUDA)
     # tells bwc.pl whether there is a GPU to use
     add_executable(cuda_devices cuda_devices.cpp)
     target_link_libraries(cuda_devices PRIVATE CUDA::cudart)
+    if(HAVE_NCCL)
+        target_compile_definitions(cuda_devices PRIVATE CADO_BWC_HAVE_NCCL=1)
+    endif()
     install(TARGETS cuda_devices RUNTIME DESTINATION ${LIBSUFFIX}/linalg/bwc)
 endif()
 

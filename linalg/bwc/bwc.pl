@@ -56,6 +56,16 @@ gpu                  auto (default), 1 or 0: run the products on the GPU
                      "GPU defaults" comment in this script)
 gpu_block            with the GPU, the default m=n=64 becomes m=n=simd=
                      this value (default 128; 64 keeps 64)
+comm                 mpi or nccl (cado-nfs.py --mpi / --nccl): the jobs
+                     are MPI jobs (an MPI build is required), one per GPU
+                     of every node (hosts=, hostfile=, Slurm; else this
+                     node's GPUs), or one per node without GPU. mpi: the
+                     GPUs' vectors go through host memory and MPI. nccl:
+                     from GPU to GPU with NCCL (NVLink, PCIe, InfiniBand;
+                     needs a build with NCCL and the GPU products); MPI
+                     still starts the jobs and carries the rest. Unset:
+                     NCCL when there is more than one GPU job and the
+                     build has it, else MPI
 
 matrix               input matrix file. Must be a complete path. Binary, 32-b LE
 rhs                  rhs file for inhomogeneous systems (ascii with header)
@@ -182,6 +192,44 @@ for my $k (keys %$param_defaults) {
     $param->{$k} = $param_defaults->{$k};
 }
 
+# {{{ comm=mpi|nccl, and the number of nodes
+# comm= is what cado-nfs.py's --mpi and --nccl give: MPI jobs, the GPUs'
+# vectors exchanged through MPI (host memory) or NCCL (GPU to GPU). Both
+# need an MPI build, which runs every program under mpiexec.
+my $comm = $param->{'comm'} // '';
+delete $param->{'comm'};
+if ($comm ne '') {
+    $comm =~ /^(mpi|nccl)$/ or die "comm= must be mpi or nccl\n";
+    $mpiexec ne '' or die "comm=$comm: this bwc was built without MPI."
+        . " Configure and build with MPI=1 in the environment"
+        . " (MPI=1 make cmake && MPI=1 make), and run that build's"
+        . " cado-nfs.py (or bwc.pl)\n";
+}
+# Several nodes (hosts=, hostfile=, or a Slurm allocation): one MPI job
+# per GPU of every node (or, with comm= and no GPU, one per node).
+my $nnodes = 0;
+{
+    my %h;
+    if (defined(my $hv = $param->{'hosts'})) {
+        for my $x (ref $hv eq 'ARRAY' ? @$hv : ($hv)) {
+            $h{$_}=1 for grep { /\S/ } split(',', $x);
+        }
+    } elsif (defined(my $hf = $param->{'hostfile'})) {
+        if (open my $fh, '<', $hf) {
+            while (<$fh>) {
+                s/#.*//; s/^\s+//; s/\s.*//s;
+                s/:.*//;            # node:slots
+                $h{$_}=1 if length $_;
+            }
+            close $fh;
+        }
+    } elsif (($ENV{'SLURM_JOB_NUM_NODES'} // '') =~ /^(\d+)$/) {
+        $h{$_}=1 for (1..$1);
+    }
+    $nnodes = scalar keys %h;
+}
+# }}}
+
 # {{{ GPU defaults (CUDA builds, GF(2))
 # gpu=auto (default): if the cuda matmul backend was built and there is a
 # GPU, and mm_impl is not set to something else, then
@@ -212,31 +260,9 @@ for my $k (keys %$param_defaults) {
         chomp $ngpu;
         $ngpu = 0 unless defined($ngpu) && $ngpu =~ /^\d+$/;
     }
-    # Several nodes (hosts=, hostfile=, or a Slurm allocation): one MPI
-    # job per GPU of every node. CADO_BWC_GPUS_PER_NODE gives the GPUs of
-    # a node, for instance when bwc.pl is started on a node that has none
-    # (cado-nfs.py's server); it defaults to this node's.
-    my $nnodes = 0;
-    {
-        my %h;
-        if (defined(my $hv = $param->{'hosts'})) {
-            for my $x (ref $hv eq 'ARRAY' ? @$hv : ($hv)) {
-                $h{$_}=1 for grep { /\S/ } split(',', $x);
-            }
-        } elsif (defined(my $hf = $param->{'hostfile'})) {
-            if (open my $fh, '<', $hf) {
-                while (<$fh>) {
-                    s/#.*//; s/^\s+//; s/\s.*//s;
-                    s/:.*//;            # node:slots
-                    $h{$_}=1 if length $_;
-                }
-                close $fh;
-            }
-        } elsif (($ENV{'SLURM_JOB_NUM_NODES'} // '') =~ /^(\d+)$/) {
-            $h{$_}=1 for (1..$1);
-        }
-        $nnodes = scalar keys %h;
-    }
+    # CADO_BWC_GPUS_PER_NODE gives the GPUs of a node, for instance when
+    # bwc.pl is started on a node that has none (cado-nfs.py's server); it
+    # defaults to this node's.
     my $gpn = $ngpu;
     if (($ENV{'CADO_BWC_GPUS_PER_NODE'} // '') =~ /^(\d+)$/ && $want) {
         $gpn = $1;
@@ -244,6 +270,16 @@ for my $k (keys %$param_defaults) {
     }
     if ($gpu eq '1' && !$ngpu) {
         die "gpu=1 but no usable GPU (or no cuda matmul backend in this build)\n";
+    }
+    if ($comm eq 'nccl') {
+        $want && $ngpu or die "comm=nccl: the products are not on the GPU"
+            . " (no usable GPU, no cuda matmul backend in this build, gpu=0,"
+            . " prime other than 2 or mm_impl other than cuda)\n";
+        my $nccl = `"$bindir/cuda_devices" --nccl 2>/dev/null`;
+        chomp $nccl;
+        $nccl eq '1' or die "comm=nccl: this bwc was built without NCCL"
+            . " (nccl.h and libnccl, or NCCL_HOME, at configuration;"
+            . " ENABLE_NCCL=ON)\n";
     }
     if ($want && $ngpu) {
         my $asked = $param->{'thr'};
@@ -293,7 +329,22 @@ for my $k (keys %$param_defaults) {
             . (defined($param->{'m'}) ? " m=$param->{'m'} n=$param->{'n'}" : "")
             . (defined($param->{'simd'}) ? " simd=$param->{'simd'}" : "")
             . "\n";
+    } elsif ($comm ne '') {
+        # the CPU products: one MPI job per node, its threads as asked
+        my $jobs = 1;
+        $jobs *= $_ for (split /x/, $param->{'mpi'});
+        $param->{'mpi'} = $nnodes if $jobs == 1 && $nnodes > 1;
     }
+}
+if ($comm ne '') {
+    # read by matmul_top.cpp in every job (passed on by mpiexec, below)
+    $ENV{'CADO_BWC_GPU_COMM'} = $comm;
+    my $jobs = 1;
+    $jobs *= $_ for (split /x/, $param->{'mpi'});
+    print STDERR "## comm=$comm: $jobs MPI job(s)"
+        . ($jobs > 1 ? "" : "; one job exchanges nothing (one node with"
+            . " one GPU: give the nodes with hosts=, hostfile= or Slurm)")
+        . "\n";
 }
 # }}}
 
@@ -1213,6 +1264,14 @@ if ($mpi_needed) {
     }
     push @mpi_precmd, split(' ', $mpiexec_extra_stanzas);
     push @mpi_precmd, split(' ', $ENV{'MPI_EXTRA_ARGS'}) if $ENV{'MPI_EXTRA_ARGS'};
+    if ($mpi_ver =~ /^openmpi/) {
+        # Open MPI passes only what it is told to the jobs of other nodes:
+        # the transport (comm=) and NCCL's settings (NCCL_SOCKET_IFNAME,
+        # NCCL_IB_HCA, NCCL_DEBUG...)
+        for my $v (sort grep { /^(CADO_BWC_GPU_COMM|CADO_BWC_SIMULATE_GPUS|NCCL_\w+)$/ } keys %ENV) {
+            push @mpi_precmd, '-x', $v;
+        }
+    }
 
     @mpi_precmd_single = @mpi_precmd;
     @mpi_precmd_lingen = @mpi_precmd;

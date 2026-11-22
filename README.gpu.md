@@ -119,6 +119,23 @@ server, done by cado-nfs-client.py processes on any number of nodes:
   same relations with gpu-auto and a fixed layout, and a c60 with
   `tasks.sieve.las.threads=gpu-auto` (every las got `-t gpu-auto`,
   factors correct).
+- `cado-nfs.py --mpi` / `--nccl` choose how the linear algebra is
+  distributed: MPI jobs, one per GPU of every node (one per node with
+  the CPU products), the GPUs' vectors exchanged through host memory and
+  MPI (`--mpi`) or directly from GPU to GPU with NCCL over NVLink, PCIe
+  or InfiniBand (`--nccl`: for large matrices, whose vectors are
+  exchanged at every product; MPI still starts the jobs and sets NCCL
+  up, so `--mpi --nccl` is `--nccl`). They set
+  `tasks.linalg.bwc.comm`; the nodes are given as below (else this
+  node's GPUs: one 8-GPU server needs nothing more). Both need the MPI
+  build (`MPI=1 make`; run that build's `cado-nfs.py`, or the source
+  tree's with `MPI=1` set), `--nccl` one with NCCL; `cado-nfs.py` stops
+  before it starts otherwise. Sieving keeps the workunit protocol (it
+  moves only relations); filtering, characters and sqrt run on the
+  server node. Checked on one machine: a c59 on 2 simulated GPUs with
+  each (`krylov`/`mksol` say "communication: mpi" / "nccl"), and
+  `--show` for 2 nodes of 8 GPUs (16 jobs, `-x CADO_BWC_GPU_COMM -x
+  NCCL_...` for Open MPI).
 - Linear algebra on several nodes: build with MPI (configure with
   `MPI=1` in the environment; note that a later automatic reconfigure
   without it turns MPI off again) and give the nodes:

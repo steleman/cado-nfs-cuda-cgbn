@@ -1341,6 +1341,24 @@ class Cado_NFS_toplevel(object):
             "--server",
             help="Run a bare server, do not start any clients",
             action='store_true')
+        parser.add_argument(
+            "--mpi",
+            help="Linear algebra (bwc) in MPI jobs: one per GPU of every"
+                 " node of tasks.linalg.bwc.hosts (or .hostfile, or the"
+                 " Slurm allocation; else of this node), or one per node"
+                 " without GPUs, the GPUs' vectors exchanged through MPI."
+                 " Needs a build with MPI (MPI=1 make)."
+                 " Sets tasks.linalg.bwc.comm=mpi",
+            action='store_true')
+        parser.add_argument(
+            "--nccl",
+            help="As --mpi, but the GPUs exchange their vectors directly"
+                 " with NCCL (NVLink, PCIe, InfiniBand) instead of"
+                 " through host memory: for large matrices on several"
+                 " GPUs or nodes. MPI still starts the jobs (with --mpi"
+                 " too, this is the same). Needs a build with MPI and"
+                 " NCCL. Sets tasks.linalg.bwc.comm=nccl",
+            action='store_true')
         comp_group = parser.add_mutually_exclusive_group()
         comp_group.add_argument(
             "--fact", "-fact",
@@ -1487,6 +1505,7 @@ class Cado_NFS_toplevel(object):
         self.access_or_create_workdir_and_db()
         self.set_threads_and_client_threads()
         self.set_slaves_parameters()
+        self.set_linalg_comm()
         # convert some more command-line args to parameters:
         computation = self.parameters.set_if_unset("computation",
                                                    self.args.computation.name)
@@ -1514,6 +1533,51 @@ class Cado_NFS_toplevel(object):
                                          "misc",
                                          "cpubinding.conf")))
         return self.parameters, self.db
+
+    def set_linalg_comm(self):
+        """ --mpi / --nccl: tasks.linalg.bwc.comm (bwc.pl comm=), checked
+        against the build before anything runs """
+        a = self.args
+        if not a.mpi and not a.nccl:
+            return
+        comm = "nccl" if a.nccl else "mpi"
+        p = "tasks.linalg.bwc.comm"
+        pa = self.parameters
+        if pa.is_set_explicitly(p):
+            v = str(pa.get_or_set_default(p, ""))
+            if v != comm:
+                raise SystemExit("--%s conflicts with %s=%s" % (comm, p, v))
+        pa.set_simple(p, comm)
+        bindir = self.pathdict.get("lib")
+        bwcpl = os.path.join(bindir, "linalg", "bwc", "bwc.pl") \
+            if bindir else None
+        if bwcpl and os.path.exists(bwcpl):
+            with open(bwcpl) as f:
+                built = re.search(r"^my \$mpiexec='([^']*)';", f.read(),
+                                  re.M)
+            if built and (not built.group(1)
+                          or built.group(1).startswith("@")):
+                raise SystemExit(
+                    "--%s: the cado-nfs build in %s has no MPI. Build"
+                    " with MPI=1 in the environment (MPI=1 make cmake &&"
+                    " MPI=1 make), and run with MPI=1 set (or the"
+                    " cado-nfs.py of that build tree)" % (comm, bindir))
+            cd = os.path.join(bindir, "linalg", "bwc", "cuda_devices")
+            if comm == "nccl":
+                ok = False
+                if os.access(cd, os.X_OK):
+                    r = subprocess.run([cd, "--nccl"], capture_output=True,
+                                       text=True)
+                    ok = r.stdout.strip() == "1"
+                if not ok:
+                    raise SystemExit(
+                        "--nccl: the cado-nfs build in %s has no NCCL"
+                        " (CUDA, nccl.h and libnccl at configuration,"
+                        " or NCCL_HOME)" % bindir)
+        self.logger.info("Linear algebra: MPI jobs, the GPUs' vectors"
+                         " exchanged %s (%s=%s)",
+                         "GPU to GPU with NCCL" if comm == "nccl"
+                         else "through MPI", p, comm)
 
     def setpath(self, key, value):
         self.pathdict[key] = value
