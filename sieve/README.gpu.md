@@ -533,7 +533,14 @@ special-q with larger ones (their size is estimated from the factor
 base, the sum of 1/q of the bucket-sieved entries, times 1.4); a side
 without the free GPU memory for them is walked as before. The superslab
 is the largest that fits the subjob's budget (40% of the GPU's memory
-divided among the subjobs; CADO_LAS_GPU_BUCKET_MB).
+divided among the subjobs, 25% from sieve regions of 2^29 positions,
+I=15; CADO_LAS_GPU_BUCKET_MB). The 25%: at I=15 the subjobs' other
+buffers are larger, and the c180 (Machine,8,4, 32 GB) peaked at 30.4 GB
+with 40%; in the full run 13 workunits out of about 330 ran out of GPU
+memory (cudaMalloc in the sieve or the GPU cofactorization) and aborted.
+With 25%: 24.6 GB, 10000 q in 54.9 s instead of 52.6 s, the same
+relations. The c160 (I=14) peaks at 14.4 GB and keeps 40%; I=16
+(Machine,4,8, lim 2^28 and 2^30) 16.4 -> 16.6 s and 34.3 -> 30.0 s.
 
 For the split, the GPU's copy of a large table (2^21 entries or more) is
 grouped by the bit length of q (a stable counting sort): the factor

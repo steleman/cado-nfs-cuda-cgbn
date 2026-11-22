@@ -1202,7 +1202,7 @@ struct lsg_ctx {
     int fill_wlog = 5;          /* log2 FILL_WT: staged fill below 2^(TILE_LOG + this) */
     int super_shift = -1;       /* CADO_LAS_GPU_SUPER_SHIFT; -1: from the budget */
     size_t bucket_budget = 0;   /* bytes of buckets for this subjob */
-    bool bucket_budget_set = false;     /* 40% of the GPU's memory, shared */
+    bool bucket_budget_set = false;     /* 40% of the GPU's memory (25% from I=15), shared */
     int nsubjobs = 1;
     uint32_t * d_bk[2] = { nullptr, nullptr }, * d_bkl[2] = { nullptr, nullptr };
     size_t cap_bk[2] = { 0, 0 }, cap_bkl[2] = { 0, 0 };
@@ -1576,7 +1576,14 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     if (auto_buckets && !c->bucket_budget_set) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
-        c->bucket_budget = tot / 10 * 4 / (size_t) c->nsubjobs;
+        /* 40% of the GPU's memory for the buckets of all subjobs; 25%
+         * from sieve regions of 2^29 positions (I=15), whose other
+         * buffers are larger: c180 (I=15, Machine,8,4, 32 GB) peaked at
+         * 30.4 GB with 40% and some workunits ran out of GPU memory in
+         * the full run; 25%: 24.6 GB, 52.6 -> 54.9 s for 10000 q.
+         * c160 (I=14) peaks at 14.4 GB and keeps 40%. */
+        size_t const frac = area >= ((size_t) 1 << 29) ? 25 : 40;
+        c->bucket_budget = tot / 100 * frac / (size_t) c->nsubjobs;
         c->bucket_budget_set = true;
     }
     if (auto_buckets) {
