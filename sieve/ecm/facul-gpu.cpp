@@ -37,6 +37,7 @@
 #include "ec_arith_cost.h"
 #include "ec_parameterization.hpp"
 #include "facul-gpu-kernels.h"
+#include "facul-gpu-zlayer.hpp"
 #include "facul_ecm.h"
 #include "facul.hpp"
 #include "facul_method.hpp"
@@ -153,6 +154,68 @@ uint64_t q_mod(Q const & x, uint64_t p)
 }
 
 /* The curve over Q against CADO's parameterization modulo 2^61-1 */
+/* the length of a MISHMASH bytecode (ecm.cpp's interpreter: a header byte,
+ * blocks, MISHMASH_FINAL), 0 if it does not parse */
+size_t mishmash_len(bytecode_const bc)
+{
+    size_t i = 1;
+    for (int guard = 0; guard < 100000; guard++) {
+        uint8_t const h = bc[i];
+        if (h == MISHMASH_FINAL) return i + 1;
+        uint8_t const t = h >> 4;
+        i++;
+        if (t == MISHMASH_DBCHAIN_BLOCK) {
+            for (;;) {
+                uint8_t const b = bc[i];
+                uint8_t const op = b >> 6, f = (b >> 5) & 1;
+                if (op == DBCHAIN_OP_TPLADD || op == DBCHAIN_OP_TPLDBLADD) i++;
+                if (op == DBCHAIN_OP_DBLADD || op == DBCHAIN_OP_TPLDBLADD) i++;
+                if (f) break;
+                i++;
+            }
+        } else if (t == MISHMASH_PRECOMP_BLOCK) {
+            while (bc[i] != PRECOMP_FINAL) i += 2;
+        } else if (t == MISHMASH_PRAC_BLOCK) {
+            while (bc[i] != PRAC_BLOCK_FINAL) i++;
+        } else {
+            return 0;
+        }
+        i++;    /* past the block's last byte */
+    }
+    return 0;
+}
+
+/* The CPU's curve and starting point, exactly: its own parameterization
+ * run over Q (facul-gpu-zlayer.hpp). K: the product of what it inverts or
+ * tests (for n coprime to K, the CPU's values mod n are these rationals
+ * mod n). P in the coordinates the CPU asks for (MONTGOMERY_xz, or
+ * TWISTED_EDWARDS_ext for the twisted Edwards curves whose stage 1 starts
+ * with an Edwards block). */
+bool curve_exact(ec_parameterization_t param, unsigned long k,
+        ec_point_coord_type_t coord, cxx_mpz & K, Q & b, Q (&P)[4])
+{
+    using L = facul_gpu_zlayer;
+    mpz_set_ui(K, 1);
+    L::Modulus const m(K);
+    L::Residue bb(m);
+    ec_point<L> R(m);
+    int r;
+    switch (param) {
+        case BRENT12: r = ec_parameterization_Brent_Suyama<L>(bb, R, k, m); break;
+        case MONTY12: r = ec_parameterization_Montgomery12<L>(bb, R, k, m); break;
+        case MONTY16: r = ec_parameterization_Montgomery16<L>(bb, R, k, m); break;
+        case MONTYTWED12: r = ec_parameterization_Z6<L>(&bb, R, k, coord, m); break;
+        default: return false;
+    }
+    if (!r) return false;
+    mpq_set(b.q, bb.q);
+    mpq_set(P[0].q, R.x.q);
+    mpq_set(P[1].q, R.y.q);
+    mpq_set(P[2].q, R.z.q);
+    mpq_set(P[3].q, R.t.q);
+    return true;
+}
+
 bool curve_check(ec_parameterization_t param, unsigned long k, Q const & b,
         Q const & x0, Q const & z0)
 {
@@ -281,40 +344,59 @@ facul_gpu::method_entry const & facul_gpu::method(facul_method const * fm)
                 e.ok = false;
                 break;
             }
-            g.c[0] = bigint(cxx_mpz(mpq_numref(b.q)));
-            g.c[1] = bigint(cxx_mpz(mpq_denref(b.q)));
-            /* (x0 :: z0) as integers */
-            cxx_mpz X, Z;
-            mpz_mul(X, mpq_numref(x0.q), mpq_denref(z0.q));
-            mpz_mul(Z, mpq_numref(z0.q), mpq_denref(x0.q));
-            g.c[2] = bigint(X);
-            g.c[3] = bigint(Z);
+            /* the CPU's own values (exact), and the start in the
+             * coordinates ecm.cpp uses */
+            bool const twed = p.parameterization & FULLMONTYTWED;
+            bool const start_mont = !twed || (p.bc[1] & 0x80);
+            cxx_mpz K;
+            Q bq, Pq[4];
+            if (!curve_exact(p.parameterization, p.parameter,
+                        start_mont ? MONTGOMERY_xz : TWISTED_EDWARDS_ext, K, bq, Pq)) {
+                fprintf(stderr, "facul-gpu: no exact curve for parameterization"
+                        " %d, parameter %lu\n", int(p.parameterization), p.parameter);
+                e.ok = false;
+                break;
+            }
+            g.K = bigint(K);
+            g.c[0] = bigint(cxx_mpz(mpq_numref(bq.q)));
+            g.c[1] = bigint(cxx_mpz(mpq_denref(bq.q)));
+            /* the starting point as integers, one common denominator (its
+             * primes divide K or are 2, 3, 5: a unit for the n we keep) */
+            {
+                int const nc = start_mont ? 2 : 4;
+                int const which[4] = { 0, start_mont ? 2 : 1, 2, 3 };
+                cxx_mpz Lc(1);
+                for (int i = 0; i < nc; i++) mpz_lcm(Lc, Lc, mpq_denref(Pq[which[i]].q));
+                for (int i = 0; i < nc; i++) {
+                    cxx_mpz v;
+                    mpz_divexact(v, Lc, mpq_denref(Pq[which[i]].q));
+                    mpz_mul(v, v, mpq_numref(Pq[which[i]].q));
+                    if (start_mont) g.c[2 + i] = bigint(v);
+                    else g.e[i] = bigint(v);
+                }
+            }
             /* stage 1: the plan's PRAC code, or for the twisted Edwards
-             * curves a PRAC code for the same multiplier */
+             * curves its MISHMASH code (the same chain as the CPU's, so the
+             * same degenerate cases) */
             bytecode bc = p.bc;
             bytecode own = nullptr;
-            if (p.parameterization & FULLMONTYTWED) {
-                cxx_mpz k_mm, k_prac;
-                prac_cost_t const cost = { MONTGOMERY_DBL, MONTGOMERY_dADD };
-                bool same = !bytecode_mishmash_scalar(p.bc, k_mm);
-                /* the extra 3 of the torsion 12 curves, if the plan has it */
-                for (unsigned int pow3_extra = 1; same; pow3_extra--) {
-                    bytecode_prac_encode(&own, p.B1, p.exp2, pow3_extra, &cost, 1, 0);
-                    if (!bytecode_prac_scalar(own, k_prac) && mpz_cmp(k_mm, k_prac) == 0)
-                        break;
-                    free(own);
-                    own = nullptr;
-                    if (pow3_extra == 0) same = false;
-                }
-                if (!same) {
-                    fprintf(stderr, "facul-gpu: no PRAC chain for the"
-                            " stage 1 multiplier of B1=%u\n", p.B1);
-                    free(own);
+            if (twed) {
+                size_t const ml = mishmash_len(p.bc);
+                if (ml == 0) {
+                    fprintf(stderr, "facul-gpu: no GPU stage 1 for the"
+                            " twisted Edwards curve of B1=%u\n", p.B1);
                     e.ok = false;
                     break;
                 }
-                bc = own;
+                g.mm_off = p8.size();
+                g.mm_len = ml;
+                p8.insert(p8.end(), p.bc, p.bc + ml);
+                g.mm_mont = start_mont ? 1 : 0;
+                bc = nullptr;
             }
+            if (getenv("CADO_FACUL_GPU_VERBOSE"))
+                fprintf(stderr, "facul-gpu: ECM B1=%u param %d/%lu: K of %zu bits\n",
+                        p.B1, int(p.parameterization), p.parameter, mpz_sizeinbase(K, 2));
             size_t const len = bc ? prac_len(bc) : 0;
             g.bc_off = p8.size();
             g.bc_len = len;

@@ -1621,15 +1621,10 @@ factor (std::list<std::pair<special_q, std::list<cofac_candidate>>> const & L,
   std::vector<char> need_cpu (todo.size (), 1);
 #ifdef HAVE_CUDA
   {
-      /* off by default for now: the GPU ECM of the twisted Edwards
-       * curves (MONTYTWED12) follows a Montgomery PRAC chain where the
-       * CPU runs the mishmash Edwards bytecode; they agree except when a
-       * chain degenerates modulo one prime (tiny cofactors: the d20
-       * one-sided batch test gets one relation more). On with
-       * CADO_BATCH_GPU_FACTOR=1. */
+      /* CADO_BATCH_GPU_FACTOR=0 keeps factor() on the CPU */
       const char * e = getenv ("CADO_BATCH_GPU_FACTOR");
       batch_gpu_init ();
-      if (batch_gpu_on && recomp_norm && e && e[0] == '1')
+      if (batch_gpu_on && recomp_norm && !(e && e[0] == '0'))
           factor_gpu (todo, cpoly, B, lpb, SP, ncurves, res, need_cpu, out);
   }
 #endif

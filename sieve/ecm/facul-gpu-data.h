@@ -67,6 +67,17 @@ struct fgpu_method {
     /* P+1: start value c[0]/c[1].
      * ECM: b = (A+2)/4 = c[0]/c[1], starting point (c[2] :: c[3]) */
     struct fgpu_bigint c[4];
+    /* ECM on twisted Edwards curves (MONTYTWED12): stage 1 runs the plan's
+     * MISHMASH bytecode (in pool8; mm_len == 0: the PRAC code above), from
+     * the extended Edwards point (e[0] : e[1] : e[2] : e[3]), or from the
+     * Montgomery point (c[2] :: c[3]) if mm_mont (the code starts with a
+     * PRAC block), as ecm.cpp does */
+    uint32_t mm_off, mm_len, mm_mont, pad2;
+    struct fgpu_bigint e[4];
+    /* ECM: the product of what the CPU's parameterization inverts or tests
+     * (facul-gpu-zlayer.hpp); a job whose n shares a prime with it goes back
+     * to the CPU */
+    struct fgpu_bigint K;
 };
 
 struct fgpu_chain {

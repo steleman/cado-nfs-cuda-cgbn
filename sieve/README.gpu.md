@@ -758,28 +758,56 @@ side 1 3.42 s -> 0.40 s, side 0 5.55 s -> 0.37 s (it was below the product
 threshold, so on GMP); the 20 894 relations are identical. `factor()`
 (0.26 s wall, 2.4 s CPU on 16 threads) is next.
 
-`factor()` on the GPU (`CADO_BATCH_GPU_FACTOR=1`, off by default for now):
-per candidate and side, the norm |F(a, b)| in fixed-width two's complement
-(Horner), its exact division by the cofactor and the special-q's primes
-(Hensel, limb by limb), the trial division by the small primes (a block
-per item, Barrett per prime), then the cofactors left: below B^2 a prime,
-else the facul chain of the same methods as `factor_simple_minded` on the
-GPU cofactorization engine (below 2^126). Candidates that end smooth on
-every side get their relation (assembled in parallel); all others go to
-`factor_one` on the CPU, so the messages are the CPU's. c140 run above:
-20 851 of 20 896 candidates on the GPU, the same 20 894 relations, every
-GPU relation equal to the CPU's (`CADO_BATCH_GPU_CHECK=1`); `factor()`
-0.27 s -> 0.25 s wall, 2.41 s -> 0.38 s CPU (with the method list built
-once per process, shared by both paths).
+`factor()` on the GPU (on by default; `CADO_BATCH_GPU_FACTOR=0` keeps the
+CPU): per candidate and side, the norm |F(a, b)| in fixed-width two's
+complement (Horner), its exact division by the cofactor and the
+special-q's primes (Hensel, limb by limb), the trial division by the small
+primes (a block per item, Barrett per prime), then the cofactors left:
+below B^2 a prime, else the facul chain of the same methods as
+`factor_simple_minded` on the GPU cofactorization engine (below 2^126).
+Candidates that end smooth on every side get their relation (assembled in
+parallel); all others go to `factor_one` on the CPU, so the messages are
+the CPU's. c140 run above: 19 612 of 20 896 candidates on the GPU, the same
+20 894 relations, every GPU relation equal to the CPU's
+(`CADO_BATCH_GPU_CHECK=1`); `factor()` CPU time 2.41 s -> 0.4 s.
 
-Why off by default: the GPU engine runs the ECM stage 1 of the twisted
-Edwards curves (MONTYTWED12) with a Montgomery PRAC chain for the same
-multiplier, where the CPU runs the mishmash Edwards bytecode. Both reach
-the same point, but when the chain degenerates modulo one prime (tiny
-cofactors with smooth group orders) they differ: 138553 = 349 * 397 is
-split by the GPU's B1 = 315 curve and not by the CPU's, and the d20
-one-sided batch test gets one relation more. The same holds for las's GPU
-cofactorization. To be fixed by running the mishmash bytecode on the GPU.
+## The GPU cofactorization engine follows the CPU exactly (Nov 2026)
+
+A targeted test (every method of the 30-curve default strategy run alone,
+CPU against GPU, on random semiprimes p q) found the GPU engine
+(`facul-gpu-kernels.cu`) splitting differently from the CPU in rare
+degenerate cases: 1548 differences in 465 704 CPU splits (primes of 8 to
+40 bits). Three causes, all fixed:
+
+- ECM on the twisted Edwards curves (MONTYTWED12): the GPU ran stage 1
+  with a Montgomery PRAC chain for the same multiplier, the CPU runs the
+  plan's MISHMASH bytecode (Edwards double-base chains, precomputations,
+  PRAC blocks). The GPU now interprets the MISHMASH code (`mishmash`,
+  `mm_dbchain`, `mm_precomp`, `mm_prac`; the formulas of
+  `ec_arith_Edwards.hpp` in the same order) from the extended Edwards
+  starting point.
+- The curves and starting points: the GPU used rational formulas of its
+  own, the CPU's parameterizations compute their own projective
+  representatives mod n and invert along the way (MONTY12 adds affine
+  points). The host now runs the CPU's own parameterization code over Q
+  (`facul-gpu-zlayer.hpp`, a rational "layer" for `ec_parameterization.hpp`
+  and `ECWeierstrass`), and records K, the product of the numerators of
+  everything it inverts or tests: for n coprime to K the CPU's values mod
+  n are these rationals mod n; an n sharing a prime with K (at most 4.8
+  kbit per method) goes back to the CPU.
+- ECM stage 2: the GPU normalizes the baby points and multiplies the
+  giant points' Z in step by step, `ecm_stage2` brings every point to a
+  common Z first. With all Z units mod n both r are equal up to a unit; a
+  job where some Z is not a unit (stage 2 meeting a point at infinity mod
+  a prime) now goes back to the CPU. (Handling it on the GPU without
+  common_z gave 6 differences in 869 256 splits: not kept.)
+
+After: 0 differences in 465 704 splits (primes of 8 to 40 bits) and in
+869 256 (15 to 40 bits); `facul_gpu_test` on las cofactor dumps (c140:
+14 063 candidates; small bounds: 808 631): 0 differences, about 2% of the
+jobs left to the CPU; the d20 one-sided batch test, which had one relation
+more with the GPU `factor()`, now gives the CPU's relations; 1023 of the
+1024 tests pass (the other, a bwc test, passes when run alone).
 
 Checks: the batched products in `sqrt_gpu_mul_test` (113 333 products of
 11 shapes, strides, all-ones and leading-zero operands: 0 wrong);

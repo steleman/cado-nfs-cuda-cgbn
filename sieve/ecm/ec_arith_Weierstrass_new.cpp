@@ -18,6 +18,7 @@
 #include "arithxx/modredc126.hpp"
 #include "arithxx/mod_mpz_new.hpp"
 #include "ec_arith_Weierstrass_new.hpp"
+#include "facul-gpu-zlayer.hpp"
 
 /* Computes R=2P, with 1 inv, 4 muls (2 muls and 2 squares) and 8 add/sub.
  *
@@ -481,5 +482,15 @@ void ECWeierstrass<layer>::ProjectivePoint::smul (ProjectivePoint &R, const uint
 template class ECWeierstrass<arithxx_mod64>;
 template class ECWeierstrass<arithxx_modredc64>;
 template class ECWeierstrass<arithxx_modredc96>;
+
+/* the parameterizations over Q, for the GPU cofactorization
+ * (facul-gpu-zlayer.hpp): only the point operations they use */
+using zW = ECWeierstrass<facul_gpu_zlayer>;
+template void zW::AffinePoint::dbl(zW::AffinePoint &) const;
+template void zW::AffinePoint::add(zW::AffinePoint &, zW::AffinePoint const &) const;
+template void zW::AffinePoint::smul(zW::AffinePoint &, uint64_t) const;
+template void zW::ProjectivePoint::dbl(zW::ProjectivePoint &) const;
+template void zW::ProjectivePoint::add(zW::ProjectivePoint &, zW::ProjectivePoint const &) const;
+template void zW::ProjectivePoint::smul(zW::ProjectivePoint &, uint64_t) const;
 template class ECWeierstrass<arithxx_modredc126>;
 template class ECWeierstrass<arithxx_mod_mpz_new>;

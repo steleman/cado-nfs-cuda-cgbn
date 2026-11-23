@@ -37,6 +37,18 @@ typedef unsigned __int128 u128;
 #define PRAC_SUBBLOCK_FINAL 0x66
 #define PRAC_BLOCK_FINAL 0x46
 #define PRAC_SWAP 0x73
+/* MISHMASH, DBCHAIN and PRECOMP bytecode (bytecode.h) */
+#define DBCHAIN_OP_DBLADD 0x01
+#define DBCHAIN_OP_TPLADD 0x02
+#define DBCHAIN_OP_TPLDBLADD 0x03
+#define PRECOMP_FINAL 0xff
+#define PRECOMP_OP_ADD 0x00
+#define PRECOMP_OP_DBL 0x01
+#define PRECOMP_OP_TPL 0x02
+#define MISHMASH_DBCHAIN_BLOCK 0x1
+#define MISHMASH_PRECOMP_BLOCK 0x2
+#define MISHMASH_PRAC_BLOCK 0x8
+#define MISHMASH_FINAL 0xff
 
 /* {{{ u128 helpers */
 __device__ __forceinline__ int u128_bits(u128 x)
@@ -495,6 +507,300 @@ __device__ typename G::Elt prac(G const & g, typename G::Elt const & P,
     }
 }
 
+/* {{{ twisted Edwards (a = -1) arithmetic and the MISHMASH interpreter:
+ * the formulas and the operation order of ec_arith_Edwards.hpp and of
+ * ecm.cpp's interpreters, so that stage 1 meets the same degenerate cases
+ * as the CPU. Points carry (X, Y, Z, T); a Montgomery point uses X and Z. */
+#define TWE_PROJ 0
+#define TWE_EXT 1
+#define TWE_MONT 2
+
+template<int W> struct EPt { Res<W> X, Y, Z, T; };
+
+template<int W>
+__device__ void edw_addsub(EPt<W> & R, EPt<W> const & P, EPt<W> const & Q,
+        int sub_, Mod<W> const & M, int out)
+{
+    Res<W> u0, u1, u2;
+    if (sub_) {
+        u1 = add(Q.Y, Q.X, M);
+        u0 = sub(Q.Y, Q.X, M);
+    } else {
+        u0 = add(Q.Y, Q.X, M);
+        u1 = sub(Q.Y, Q.X, M);
+    }
+    u2 = sub(P.Y, P.X, M);
+    u0 = mul(u0, u2, M);
+    u2 = add(P.Y, P.X, M);
+    u1 = mul(u1, u2, M);
+    Res<W> const F = sub(u1, u0, M);
+    Res<W> const G = add(u1, u0, M);
+    u1 = add(P.Z, P.Z, M);
+    u1 = mul(u1, Q.T, M);
+    u2 = add(Q.Z, Q.Z, M);
+    u2 = mul(u2, P.T, M);
+    if (sub_) {
+        u0 = add(u2, u1, M);
+        u1 = sub(u2, u1, M);
+    } else {
+        u0 = sub(u2, u1, M);
+        u1 = add(u2, u1, M);
+    }
+    if (out != TWE_MONT) {
+        R.Z = mul(F, G, M);
+        R.X = mul(F, u1, M);
+        R.Y = mul(G, u0, M);
+        if (out == TWE_EXT) R.T = mul(u0, u1, M);
+    } else {
+        /* (F+H :: F-H), as without SAFE_TWISTED_EDWARDS_TO_MONTGOMERY */
+        R.Z = sub(F, u0, M);
+        R.X = add(F, u0, M);
+    }
+}
+
+template<int W>
+__device__ void edw_dbl(EPt<W> & R, EPt<W> const & P, Mod<W> const & M, int out)
+{
+    Res<W> u0 = sqr(P.X, M);
+    Res<W> u1 = sqr(P.Y, M);
+    Res<W> rx = add(P.X, P.Y, M);
+    rx = sqr(rx, M);
+    Res<W> ry = add(u0, u1, M);
+    u0 = sub(u0, u1, M);
+    rx = sub(ry, rx, M);
+    u1 = sqr(P.Z, M);
+    u1 = add(u1, u1, M);
+    u1 = add(u0, u1, M);
+    if (out == TWE_EXT) R.T = mul(rx, ry, M);
+    R.X = mul(rx, u1, M);
+    R.Y = mul(ry, u0, M);
+    R.Z = mul(u0, u1, M);
+}
+
+template<int W>
+__device__ void edw_tpl(EPt<W> & R, EPt<W> const & P, Mod<W> const & M, int out)
+{
+    Res<W> const zero = sub(M.one, M.one, M);
+    Res<W> u0 = sqr(P.X, M);
+    u0 = sub(zero, u0, M);
+    Res<W> u1 = sqr(P.Y, M);
+    Res<W> u2 = add(u1, u0, M);
+    Res<W> u3 = sub(u1, u0, M);
+    Res<W> t = sqr(P.Z, M);
+    t = add(t, t, M);
+    t = sub(t, u2, M);
+    t = add(t, t, M);
+    u2 = mul(u2, u3, M);
+    u0 = mul(u0, t, M);
+    u1 = mul(u1, t, M);
+    t = sub(u2, u1, M);
+    u1 = add(u1, u2, M);
+    u3 = add(u2, u0, M);
+    u2 = sub(u0, u2, M);
+    u1 = mul(P.X, u1, M);
+    u2 = mul(P.Y, u2, M);
+    u0 = mul(P.Z, t, M);
+    if (out == TWE_PROJ) {
+        R.X = mul(u1, t, M);
+        R.Y = mul(u2, u3, M);
+        R.Z = mul(u0, u3, M);
+    } else {
+        u3 = mul(P.Z, u3, M);
+        R.X = mul(u1, u0, M);
+        R.Y = mul(u2, u3, M);
+        R.Z = mul(u0, u3, M);
+        R.T = mul(u1, u2, M);
+    }
+}
+
+/* Montgomery x-only on the X and Z of extended points */
+template<int W>
+__device__ __forceinline__ void mont_dbl(EPt<W> & R, EPt<W> const & P,
+        Monty<W> const & g)
+{
+    MPt<W> a { P.X, P.Z };
+    MPt<W> const r = g.dbl(a);
+    R.X = r.X; R.Z = r.Z;
+}
+template<int W>
+__device__ __forceinline__ void mont_dadd(EPt<W> & R, EPt<W> const & P,
+        EPt<W> const & Q, EPt<W> const & D, Monty<W> const & g)
+{
+    MPt<W> const r = g.dadd(MPt<W> { P.X, P.Z }, MPt<W> { Q.X, Q.Z }, MPt<W> { D.X, D.Z });
+    R.X = r.X; R.Z = r.Z;
+}
+template<int W>
+__device__ __forceinline__ void mont_swap(EPt<W> & A, EPt<W> & B)
+{
+    Res<W> t = A.X; A.X = B.X; B.X = t;
+    t = A.Z; A.Z = B.Z; B.Z = t;
+}
+template<int W>
+__device__ __forceinline__ void mont_set(EPt<W> & A, EPt<W> const & B)
+{
+    A.X = B.X; A.Z = B.Z;
+}
+
+#define MM_MAXPTS 17    /* n + 2, n of 4 bits */
+
+/* bytecode_dbchain_interpret_edwards_internal; returns the index of the
+ * last byte parsed */
+template<int W>
+__device__ int mm_dbchain(const uint8_t * bc, int i, EPt<W> * R, Mod<W> const & M)
+{
+    for (;;) {
+        uint8_t const b = __ldg(bc + i);
+        uint8_t const op = b >> 6, f = (b >> 5) & 1, s = (b >> 4) & 1, n = b & 15;
+        uint8_t pow2 = 0, pow3 = 0;
+        if (op == DBCHAIN_OP_TPLADD || op == DBCHAIN_OP_TPLDBLADD) pow3 = __ldg(bc + ++i);
+        if (op == DBCHAIN_OP_DBLADD || op == DBCHAIN_OP_TPLDBLADD) pow2 = __ldg(bc + ++i);
+        for (int k = 0; k < pow3; k++)
+            edw_tpl(R[0], R[0], M, (k + 1 == pow3 + pow2) ? TWE_EXT : TWE_PROJ);
+        for (int k = 0; k < pow2; k++)
+            edw_dbl(R[0], R[0], M, (k + 1 == pow2) ? TWE_EXT : TWE_PROJ);
+        int out;
+        if (f) {
+            uint8_t const nx = __ldg(bc + i + 1);
+            out = (nx == MISHMASH_FINAL || (nx >> 4) == MISHMASH_PRAC_BLOCK) ? TWE_MONT : TWE_EXT;
+        } else {
+            out = TWE_PROJ;
+        }
+        edw_addsub(R[f], R[0], R[n], s, M, out);
+        if (f) return i;
+        i++;
+    }
+}
+
+/* bytecode_precomp_interpret_edwards_internal; returns the index of the
+ * PRECOMP_FINAL byte */
+template<int W>
+__device__ int mm_precomp(const uint8_t * bc, int i, EPt<W> * R, Mod<W> const & M)
+{
+    for (;;) {
+        uint8_t const b = __ldg(bc + i);
+        if (b == PRECOMP_FINAL) return i;
+        uint8_t const op = b >> 6, a = (b >> 5) & 1, s = (b >> 4) & 1, k = b & 15;
+        int const out = a ? TWE_EXT : TWE_PROJ;
+        if (op == PRECOMP_OP_ADD) {
+            uint8_t const ij = __ldg(bc + ++i);
+            edw_addsub(R[k], R[ij >> 4], R[ij & 15], s, M, out);
+        } else if (op == PRECOMP_OP_DBL || op == PRECOMP_OP_TPL) {
+            uint8_t const pw = __ldg(bc + ++i);
+            for (int t = 0; t < pw; t++) {
+                int const o = (t + 1 == pw && a) ? TWE_EXT : TWE_PROJ;
+                if (op == PRECOMP_OP_DBL) edw_dbl(R[0], R[0], M, o);
+                else edw_tpl(R[0], R[0], M, o);
+            }
+            if (k > 0) {
+                R[k].X = R[0].X; R[k].Y = R[0].Y; R[k].Z = R[0].Z;
+                if (out == TWE_EXT) R[k].T = R[0].T;
+            }
+        } else {
+            return -1;
+        }
+        i++;
+    }
+}
+
+/* bytecode_prac_interpret_montgomery_internal on R[0..4]; returns the
+ * index of the PRAC_BLOCK_FINAL byte */
+template<int W>
+__device__ int mm_prac(const uint8_t * bc, int i, EPt<W> * R, Monty<W> const & g)
+{
+    for (;; i++) {
+        switch (__ldg(bc + i)) {
+            case PRAC_SWAP: mont_swap(R[0], R[1]); break;
+            case PRAC_SUBBLOCK_INIT: mont_set(R[1], R[0]); mont_set(R[2], R[0]); mont_dbl(R[0], R[0], g); break;
+            case PRAC_SUBBLOCK_FINAL: mont_dadd(R[0], R[0], R[1], R[2], g); break;
+            case PRAC_BLOCK_FINAL: mont_dadd(R[1], R[0], R[1], R[2], g); return i;
+            case 1:
+                mont_dadd(R[3], R[0], R[1], R[2], g);
+                mont_dadd(R[4], R[3], R[0], R[1], g);
+                mont_dadd(R[1], R[1], R[3], R[0], g);
+                mont_set(R[0], R[4]);
+                break;
+            case 2: mont_dadd(R[1], R[0], R[1], R[2], g); mont_dbl(R[0], R[0], g); break;
+            case 3: mont_dadd(R[2], R[1], R[0], R[2], g); mont_swap(R[1], R[2]); break;
+            case 4: mont_dadd(R[1], R[1], R[0], R[2], g); mont_dbl(R[0], R[0], g); break;
+            case 5: mont_dadd(R[2], R[2], R[0], R[1], g); mont_dbl(R[0], R[0], g); break;
+            case 6:
+                mont_dbl(R[3], R[0], g);
+                mont_dadd(R[4], R[0], R[1], R[2], g);
+                mont_dadd(R[0], R[3], R[0], R[0], g);
+                mont_dadd(R[2], R[3], R[4], R[2], g);
+                mont_swap(R[1], R[2]);
+                break;
+            case 7:
+                mont_dadd(R[3], R[0], R[1], R[2], g);
+                mont_dadd(R[1], R[3], R[0], R[1], g);
+                mont_dbl(R[3], R[0], g);
+                mont_dadd(R[0], R[0], R[3], R[0], g);
+                break;
+            case 8:
+                mont_dadd(R[3], R[0], R[1], R[2], g);
+                mont_dadd(R[2], R[2], R[0], R[1], g);
+                mont_swap(R[1], R[3]);
+                mont_dbl(R[3], R[0], g);
+                mont_dadd(R[0], R[0], R[3], R[0], g);
+                break;
+            case 9: mont_dadd(R[2], R[2], R[1], R[0], g); mont_dbl(R[1], R[1], g); break;
+            case 10:
+                mont_dadd(R[1], R[0], R[1], R[2], g);
+                mont_set(R[2], R[1]);
+                mont_dbl(R[0], R[1], g);
+                break;
+            case 11:
+                mont_dadd(R[2], R[1], R[0], R[2], g);
+                mont_swap(R[1], R[2]);
+                mont_swap(R[0], R[1]);
+                break;
+            case 12:
+                mont_dadd(R[3], R[1], R[0], R[2], g);
+                mont_dadd(R[2], R[0], R[3], R[1], g);
+                mont_set(R[1], R[2]);
+                mont_dbl(R[0], R[2], g);
+                break;
+            case 13:
+                mont_set(R[3], R[1]);
+                mont_dadd(R[1], R[1], R[0], R[2], g);
+                mont_set(R[2], R[0]);
+                mont_dadd(R[0], R[0], R[1], R[3], g);
+                break;
+            default:
+                return -1;
+        }
+    }
+}
+
+/* bytecode_mishmash_interpret_mixed_repr: P (Edwards extended, or
+ * Montgomery in X, Z) -> the Montgomery point (X :: Z); false on a code
+ * it does not know (cannot happen with CADO's encoder) */
+template<int W>
+__device__ bool mishmash(MPt<W> & out, EPt<W> const & P, const uint8_t * bc,
+        Mod<W> const & M, Monty<W> const & g)
+{
+    EPt<W> R[MM_MAXPTS];
+    uint8_t const n0 = __ldg(bc) & 15;
+    if (n0 + 2 > MM_MAXPTS) return false;
+    R[1] = P;
+    int i = 1;
+    while (__ldg(bc + i) != MISHMASH_FINAL) {
+        uint8_t const h = __ldg(bc + i);
+        uint8_t const t = h >> 4, n = h & 15;
+        if (n != 0) R[0] = R[n];
+        if (t == MISHMASH_DBCHAIN_BLOCK) i = mm_dbchain(bc, i + 1, R, M);
+        else if (t == MISHMASH_PRECOMP_BLOCK) i = mm_precomp(bc, i + 1, R, M);
+        else if (t == MISHMASH_PRAC_BLOCK) i = mm_prac(bc, i + 1, R, g);
+        else return false;
+        if (i < 0) return false;
+        i++;
+    }
+    out.X = R[1].X;
+    out.Z = R[1].Z;
+    return true;
+}
+/* }}} */
+
 /* (k*P, (k+1)*P) for k >= 1, Montgomery ladder */
 template<class G>
 __device__ void ladder(G const & g, typename G::Elt const & P, uint32_t k,
@@ -610,9 +916,15 @@ __device__ int stage2_pp1(Res<W> & r, Res<W> const & X, fgpu_method const & m,
     return bt;
 }
 
-/* ECM: r = prod over the pairs of (x_{vwP} - x_{uP}), with the baby
- * points normalized (Z = 1) and each giant point's Z multiplied in
- * (ecm_stage2 brings all points to a common Z, whose product is in r). */
+/* ECM: r = x_{1P} * prod over the pairs of (x_{vwP} - x_{uP}), with the
+ * baby points normalized (Z = 1) and each giant point's Z multiplied in.
+ * ecm_stage2 instead multiplies every X by the Z of all the other points
+ * (common_z) and starts from uP[0].x: when all the Z are units mod n,
+ * both r are equal up to a unit, so they give the same gcds and the same
+ * backtracking. When some Z is not a unit the two may differ (measured:
+ * handling that case here without common_z gave 6 differences in 869256
+ * splits), so such a job goes back to the CPU (returns -1). The giant
+ * points are first walked once to check their Z. */
 template<int W>
 __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
         fgpu_method const & m, blob_ptrs const & B, Mod<W> const & M,
@@ -632,12 +944,8 @@ __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
         pre = mul(pre, uP[k].Z, M);
     }
     Res<W> ipre;
-    if (!inv(ipre, pre, M)) {
-        /* a Z is 0 mod some prime: that prime divides prod Z, as it
-         * divides the common Z of ecm_stage2 */
-        r = pre;
-        return 0;
-    }
+    if (!inv(ipre, pre, M))
+        return -1;      /* a baby Z is not a unit: the CPU's */
     Res<W> S = ipre;
     for (int k = (int) U_len - 1; k >= 0; k--) {
         uP[k].X = mul(uP[k].X, S, M);
@@ -653,8 +961,29 @@ __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
         ladder(g, wP, m.vmin, V0, V1);
     }
 
+    /* the Z of the giant points vmin*wP .. vmax*wP (0*wP, skipped by
+     * common_z, excepted): all units? */
+    {
+        MPt<W> A0 = V0, A1 = V1;
+        bool ai = inf0;
+        Res<W> zp = M.one;
+        for (uint32_t v = m.vmin; v <= m.vmax; v++) {
+            if (!ai) zp = mul(zp, A0.Z, M);
+            if (v == m.vmax) break;
+            MPt<W> A2;
+            if (ai) { A2 = g.dbl(A1); ai = false; }
+            else A2 = g.dadd(A1, wP, A0);
+            A0 = A1;
+            A1 = A2;
+        }
+        Res<W> izp;
+        if (!inv(izp, zp, M))
+            return -1;
+    }
+
     int bt = 0;
-    r = M.one;
+    /* ecm_stage2 starts from uP[0].x: x of P (U[0] = 1), up to a unit */
+    r = uP[0].X;
     const uint16_t * pp = B.p16 + m.pairs_off;
     for (uint32_t v = m.vmin;; v++) {
         Res<W> const r_bak = r;
@@ -766,6 +1095,11 @@ template<int W>
 __device__ u128 run_ecm(fgpu_method const & m, blob_ptrs const & B,
         Mod<W> const & M, MPt<W> * scratch)
 {
+    /* n sharing a prime with what the CPU's parameterization inverts or
+     * tests: the CPU's values may differ from these, its job */
+    if (m.K.len && !(m.K.len == 1 && __ldg(B.p64 + m.K.off) == 1)
+            && res_gcd(bigint_mod(m.K, B.p64, M), M) != 1)
+        return 0;
     Res<W> d = bigint_mod(m.c[1], B.p64, M), b;
     if (!inv(b, d, M)) return res_gcd(d, M);
     b = mul(b, bigint_mod(m.c[0], B.p64, M), M);
@@ -774,7 +1108,20 @@ __device__ u128 run_ecm(fgpu_method const & m, blob_ptrs const & B,
     P.Z = bigint_mod(m.c[3], B.p64, M);
 
     Monty<W> g(M, b);
-    if (m.bc_len) P = prac(g, P, B.p8 + m.bc_off);
+    if (m.mm_len) {
+        /* twisted Edwards curve: the plan's MISHMASH code, as the CPU */
+        EPt<W> E;
+        if (m.mm_mont) {
+            E.X = P.X; E.Z = P.Z;
+            E.Y = E.X; E.T = E.X;       /* unused */
+        } else {
+            E.X = bigint_mod(m.e[0], B.p64, M);
+            E.Y = bigint_mod(m.e[1], B.p64, M);
+            E.Z = bigint_mod(m.e[2], B.p64, M);
+            E.T = bigint_mod(m.e[3], B.p64, M);
+        }
+        if (!mishmash(P, E, B.p8 + m.mm_off, M, g)) return 1;
+    } else if (m.bc_len) P = prac(g, P, B.p8 + m.bc_off);
     MPt<W> Pt = P;
     int bt = 0;
     for (uint32_t i = 0; i < m.exp2; i++) {
@@ -789,7 +1136,8 @@ __device__ u128 run_ecm(fgpu_method const & m, blob_ptrs const & B,
     u128 f = res_gcd(P.Z, M);
     if (bt == 0 && f == 1 && m.w != 0 && m.B1 < m.B2) {
         Res<W> r;
-        stage2_ecm(r, P, b, m, B, M, scratch);
+        if (stage2_ecm(r, P, b, m, B, M, scratch) < 0)
+            return 0;   /* the CPU's job */
         f = res_gcd(r, M);
     }
     return f;
@@ -975,6 +1323,10 @@ __device__ int run_side(u128 n, fgpu_chain const & ch, blob_ptrs const & B,
                 Mod<W> M;
                 mod_init(M, c);
                 f = run_method<W>(m, B, M, scratch);
+            }
+            if (f == 0) {   /* a method that the CPU must run */
+                out->nprimes = nprimes;
+                return FGPU_CPU;
             }
             bool found;
             int const st = handle_factor<W>(c, f, ch, out, nprimes, next, nnext, found);
