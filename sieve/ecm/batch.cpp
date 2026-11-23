@@ -542,7 +542,15 @@ static void barrett (mpz_ptr q, mpz_ptr r, mpz_srcptr a, mpz_srcptr T,
  * product is installed or T is too small for it to matter. */
 static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
 {
-    if (!cado_mpz_mul_hook || mpz_size (T) < cado_mpz_mul_hook_threshold)
+    /* the GPU wins from small roots on (a 4k-limb root against a 1.5 Gbit
+     * P: 0.44 s against GMP's 4.8 s): CADO_BATCH_GPU_ROOT_MIN limbs,
+     * default 64, when the batch GPU is on; otherwise the product
+     * threshold */
+    static size_t const root_min = [] {
+        const char * e = getenv ("CADO_BATCH_GPU_ROOT_MIN");
+        return e ? strtoul (e, nullptr, 10) : 64UL;
+    }();
+    if (!cado_mpz_mul_hook || mpz_size (T) < (batch_gpu_on ? root_min : cado_mpz_mul_hook_threshold))
         return false;
     if (mpz_sizeinbase (P, 2) <= 2 * n)
         return false;   /* nothing big to reduce: GMP is fine */
@@ -565,6 +573,8 @@ static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
 #ifdef HAVE_CUDA
     /* P stays on the GPU and the loop below runs there */
     bool const on_gpu = batch_gpu_mod (r, P, Tp, X, N);
+    if (!on_gpu && getenv ("CADO_BATCH_GPU_VERBOSE"))
+        fprintf (stderr, "# batch GPU: root reduction of %zu bits on the CPU\n", N);
 #else
     bool const on_gpu = false;
 #endif

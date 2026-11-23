@@ -689,11 +689,18 @@ test per remaining cofactor. On the GPU now:
   square root's NTT multiplication (`sqrt/sqrt_gpu_mul.cu`, mpz front end
   `sqrt/sqrt_gpu_mpz.cpp`), whose carries are now also on the GPU;
 - the root reduction (`batch-gpu.cu`, `batch_gpu_mod`): P stays in GPU
-  memory for the whole run, and the Barrett loop over it (limb-aligned
-  blocks of the root's size; shifts, device products, borrow-scan
-  subtractions, conditional subtractions) runs on the GPU without
-  returning to the host; the root's reciprocal (Newton, once per call)
-  uses GPU products from the host;
+  memory for the whole run and is cut in chunks of the root's size; G
+  groups of consecutive chunks run the Barrett loop (r = (r B + c) mod T,
+  the product by B a concatenation) side by side, batched at every step,
+  then the G results are combined pairwise ((hi W + lo) mod T, W = B^q
+  squared at each level). Shifts, batched products, segmented additions
+  and subtractions (carry scans that restart at each value), conditional
+  subtractions: nothing returns to the host. G defaults to C/64 (C
+  chunks; measured best with the GPU shared: about 64 steps per group),
+  `CADO_BATCH_GPU_GROUPS` sets it (1: one sequential loop; C: a full
+  tree). The root goes to the GPU from 64 limbs (`CADO_BATCH_GPU_ROOT_MIN`):
+  even small roots against a large P win there. The root's reciprocal
+  (Newton, once per call) uses GPU products from the host;
 - the product and remainder trees (`batch_gpu_smooth`): leaves of two
   limbs (cofactors below 2^128) padded to a power of two with 1, each level
   of the tree in GPU memory with a fixed width (a node of level i holds a
@@ -736,6 +743,20 @@ small GPU calls wait ~2 ms for the other process), L = 2^30, B = 2^24,
 | 20 000 | 6.20 s | 0.74 s | 0.08, 0.58, 0.07 s |
 | 200 000 | 11.37 s | 1.05 s | 0.23, 0.69, 0.12 s |
 | 1 000 000 | 18.77 s | 3.73 s | 0.62, 1.91, 1.11 s |
+
+Root reduction alone, groups G (same conditions; P 1.55 Gbit):
+
+| candidates (chunks C) | GMP | G = 1 | G = 4 | G = 16 | G = 64 | G = C (tree) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 000 (5 800) | 4.77 s | 2.24 s | 0.81 s | 0.51 s | 0.44 s | 3.10 s |
+| 20 000 (875) | 6.13 s | 0.58 s | 0.39 s | 0.35 s | 0.94 s | 2.11 s |
+| 200 000 (88) | 10.25 s | 0.72 s | 1.88 s | 2.23 s | 3.05 s | 4.28 s |
+
+In las (c140 parameters, CPU siever, 4000 special-q, 32 471 survivors,
+`-batch`, lpb 30, products of 1.55 and 0.98 Gbit): batch smoothness test
+side 1 3.42 s -> 0.40 s, side 0 5.55 s -> 0.37 s (it was below the product
+threshold, so on GMP); the 20 894 relations are identical. `factor()`
+(0.26 s wall, 2.4 s CPU on 16 threads) is next.
 
 Checks: the batched products in `sqrt_gpu_mul_test` (113 333 products of
 11 shapes, strides, all-ones and leading-zero operands: 0 wrong);

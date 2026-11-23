@@ -19,72 +19,15 @@
     fprintf(stderr, "batch GPU: %s failed at %s:%d: %s\n", #x,              \
             __FILE__, __LINE__, cudaGetErrorString(e_)); abort(); } } while (0)
 
-/* ---- limb kernels ---- */
-
-/* dst[0 .. nd) = floor(src[0 .. ns) / 2^(64 sl + sb)), sb < 64 */
-__global__ void shr_kernel(uint64_t * dst, size_t nd, const uint64_t * src,
-        size_t ns, size_t sl, unsigned sb)
-{
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < nd;
-            i += (size_t) gridDim.x * blockDim.x) {
-        const size_t j = i + sl;
-        const uint64_t lo = j < ns ? src[j] : 0;
-        const uint64_t hi = j + 1 < ns ? src[j + 1] : 0;
-        dst[i] = sb ? (lo >> sb) | (hi << (64 - sb)) : lo;
-    }
-}
-
-/* first pass of d = a - b on n limbs (b has nb <= n limbs, zero above):
- * d_k = a_k - b_k, generate = a_k < b_k, propagate = d_k == 0 */
-__global__ void sub_local_kernel(uint64_t * d, uint8_t * gp, const uint64_t * a,
-        const uint64_t * b, size_t nb, size_t n)
-{
-    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < n;
-            k += (size_t) gridDim.x * blockDim.x) {
-        const uint64_t x = a[k], y = k < nb ? b[k] : 0;
-        const uint64_t r = x - y;
-        d[k] = r;
-        gp[k] = (uint8_t) ((x < y) | ((r == 0) << 1));
-    }
-}
-
-/* (g, p) of a then b (a earlier), as for the carries of the product */
-struct borrow_op {
-    __device__ __forceinline__ uint8_t operator()(uint8_t a, uint8_t b) const
-    {
-        const uint8_t g = (b & 1) | ((b >> 1) & a & 1);
-        const uint8_t pp = (a >> 1) & (b >> 1) & 1;
-        return (uint8_t) (g | (pp << 1));
-    }
-};
-
-/* d_k -= incoming borrow; the result goes to `out` (may be d) */
-__global__ void sub_apply_kernel(uint64_t * out, const uint64_t * d,
-        const uint8_t * bin, size_t n)
-{
-    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < n;
-            k += (size_t) gridDim.x * blockDim.x)
-        out[k] = d[k] - (bin[k] & 1);
-}
-
-/* r = d if the subtraction r - T did not borrow (r >= T) */
-__global__ void select_kernel(uint64_t * r, const uint64_t * d,
-        const uint8_t * gp, const uint8_t * bin, size_t n)
-{
-    const uint8_t last = gp[n - 1], lin = bin[n - 1];
-    const bool borrow = (last & 1) | ((last >> 1) & lin & 1);
-    if (borrow) return;
-    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < n;
-            k += (size_t) gridDim.x * blockDim.x)
-        r[k] = d[k] - (bin[k] & 1);
-}
-
 /* ---- state ---- */
 
 namespace {
 struct buf {
     uint64_t * p = nullptr;
     size_t cap = 0;     /* limbs */
+    buf() = default;
+    buf(buf const &) = delete;
+    ~buf() { cudaFree(p); }
     bool get(size_t n) {
         if (n <= cap) return true;
         cudaFree(p);
@@ -106,51 +49,14 @@ struct mod_state {
     size_t np = 0;
     mp_limb_t key[3] = { 0, 0, 0 };     /* size, lowest and highest limb */
     const void * key_ptr = nullptr;
-    /* work buffers */
-    buf T, X, a, q1, q2, q3, t, r, d;
-    uint8_t * gp = nullptr, * bin = nullptr;
-    size_t cap_flags = 0;
-    void * cub = nullptr;
-    size_t cap_cub = 0;
+    /* the modulus and its reciprocal */
+    buf T, X;
 };
 mod_state M;
 
 unsigned blocks_for(size_t n)
 {
     return (unsigned) std::max<size_t>(1, std::min<size_t>(8192, (n + 255) / 256));
-}
-
-/* d = a - b (n limbs, b of nb limbs); d may be a */
-bool sub(cudaStream_t st, uint64_t * out, const uint64_t * a, const uint64_t * b,
-        size_t nb, size_t n, uint64_t * tmp)
-{
-    sub_local_kernel<<<blocks_for(n), 256, 0, st>>>(tmp, M.gp, a, b, nb, n);
-    size_t have = M.cap_cub;
-    if (cub::DeviceScan::ExclusiveScan(M.cub, have, M.gp, M.bin, borrow_op(),
-                (uint8_t) 2, n, st) != cudaSuccess)
-        return false;
-    sub_apply_kernel<<<blocks_for(n), 256, 0, st>>>(out, tmp, M.bin, n);
-    return true;
-}
-
-/* r = r - T if r >= T (n limbs, T of nb limbs) */
-bool cond_sub(cudaStream_t st, uint64_t * r, const uint64_t * T, size_t nb,
-        size_t n, uint64_t * tmp)
-{
-    sub_local_kernel<<<blocks_for(n), 256, 0, st>>>(tmp, M.gp, r, T, nb, n);
-    size_t have = M.cap_cub;
-    if (cub::DeviceScan::ExclusiveScan(M.cub, have, M.gp, M.bin, borrow_op(),
-                (uint8_t) 2, n, st) != cudaSuccess)
-        return false;
-    select_kernel<<<blocks_for(n), 256, 0, st>>>(r, tmp, M.gp, M.bin, n);
-    return true;
-}
-
-void shr(cudaStream_t st, uint64_t * dst, size_t nd, const uint64_t * src,
-        size_t ns, size_t bits)
-{
-    shr_kernel<<<blocks_for(nd), 256, 0, st>>>(dst, nd, src, ns, bits / 64,
-            (unsigned) (bits % 64));
 }
 
 bool upload(buf & b, mpz_srcptr x, size_t n, cudaStream_t st)
@@ -165,6 +71,223 @@ bool upload(buf & b, mpz_srcptr x, size_t n, cudaStream_t st)
 }
 }
 
+/* ---- P mod T' in parallel ----
+ * P = sum of chunks c_k B^k, B = 2^(64 blk), c_k < B <= 2^N. All chunks
+ * are reduced at once, then pairs are combined level by level: a node of
+ * level j holds (sum of its 2^j chunks c B^i) mod T', and
+ * node = (hi W_j + lo) mod T' with W_j = B^(2^j) mod T' (W_{j+1} = W_j^2).
+ * Every level: one batched product, one batched Barrett reduction (shifts,
+ * two batched products, a segmented subtraction, conditional
+ * subtractions). Values of a level are segments of n1 = nT + 1 limbs.
+ *
+ * Segmented carries: the flags carry a "segment head" bit, and an
+ * inclusive scan with an operator that restarts at heads keeps each
+ * segment's carries (and borrows) to itself. */
+
+/* flags: bit 0 generate, bit 1 propagate, bit 2 head of a segment */
+struct seg_op {
+    __device__ __forceinline__ uint8_t operator()(uint8_t a, uint8_t b) const
+    {
+        if (b & 4) return b;
+        const uint8_t g = (b & 1) | ((b >> 1) & a & 1);
+        const uint8_t pp = (a >> 1) & (b >> 1) & 1;
+        return (uint8_t) (g | (pp << 1) | (a & 4));
+    }
+};
+
+/* out_k = a_k +- b_k on w limbs (a of wa, b of wb limbs, zero above), m
+ * segments; out may be a */
+__global__ void seg_local_kernel(uint64_t * out, size_t so, const uint64_t * a,
+        size_t sa, size_t wa, const uint64_t * b, size_t sb, size_t wb,
+        size_t w, size_t m, int sub, uint8_t * fl)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < m * w;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t k = idx / w, i = idx % w;
+        const uint64_t x = i < wa ? a[k * sa + i] : 0;
+        const uint64_t y = i < wb ? b[k * sb + i] : 0;
+        uint64_t r;
+        uint8_t f;
+        if (sub) {
+            r = x - y;
+            f = (uint8_t) ((x < y) | ((r == 0) << 1));
+        } else {
+            r = x + y;
+            f = (uint8_t) ((r < x) | ((r == ~(uint64_t) 0) << 1));
+        }
+        out[k * so + i] = r;
+        fl[idx] = (uint8_t) (f | ((i == 0) << 2));
+    }
+}
+
+__global__ void seg_apply_kernel(uint64_t * out, size_t so, const uint8_t * incl,
+        size_t w, size_t m, int sub)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < m * w;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t k = idx / w, i = idx % w;
+        const uint64_t cin = i ? incl[idx - 1] & 1 : 0;
+        if (sub) out[k * so + i] -= cin;
+        else out[k * so + i] += cin;
+    }
+}
+
+/* r_k = d_k - borrow-in if the segment's subtraction did not borrow out */
+__global__ void seg_select_kernel(uint64_t * r, size_t sr, const uint64_t * d,
+        size_t sd, const uint8_t * incl, size_t w, size_t m)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < m * w;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t k = idx / w, i = idx % w;
+        if (incl[k * w + w - 1] & 1) continue;      /* r < T: keep */
+        const uint64_t cin = i ? incl[idx - 1] & 1 : 0;
+        r[k * sr + i] = d[k * sd + i] - cin;
+    }
+}
+
+__global__ void seg_shr_kernel(uint64_t * dst, size_t sd, size_t wd,
+        const uint64_t * src, size_t ss, size_t ws, size_t sl, unsigned sb, size_t m)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < m * wd;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t k = idx / wd, i = idx % wd, j = i + sl;
+        const uint64_t lo = j < ws ? src[k * ss + j] : 0;
+        const uint64_t hi = j + 1 < ws ? src[k * ss + j + 1] : 0;
+        dst[k * sd + i] = sb ? (lo >> sb) | (hi << (64 - sb)) : lo;
+    }
+}
+
+__global__ void load_chunks_kernel(uint64_t * V, size_t n1, const uint64_t * P,
+        size_t np, size_t blk, size_t C)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < C * n1;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t k = idx / n1, i = idx % n1, src = k * blk + i;
+        V[idx] = (i < blk && src < np) ? P[src] : 0;
+    }
+}
+
+/* a_g = r_g 2^(64 blk) + chunk (g q + step) of P (zero past the top),
+ * segments of blk + n1 limbs */
+__global__ void concat_kernel(uint64_t * A, size_t wa, const uint64_t * Rg, size_t n1,
+        const uint64_t * P, size_t np, size_t blk, size_t q, size_t step, size_t g0,
+        size_t G)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < G * wa;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t g = idx / wa, i = idx % wa;
+        uint64_t v;
+        if (i < blk) {
+            const size_t src = ((g0 + g) * q + step) * blk + i;
+            v = src < np ? P[src] : 0;
+        } else {
+            v = Rg[g * n1 + (i - blk)];
+        }
+        A[idx] = v;
+    }
+}
+
+namespace {
+/* scratch for one batched Barrett reduction of up to cap segments */
+struct red_ctx {
+    cudaStream_t st;
+    size_t N, nT, n1, nX;
+    const uint64_t * T;     /* n1 limbs, top zero */
+    const uint64_t * X;
+    size_t cap = 0;
+    buf q1, q2, q3, t, d;
+    uint8_t * fl = nullptr, * incl = nullptr;
+    size_t cap_fl = 0;
+    void * cub = nullptr;
+    size_t cap_cub = 0;
+    ~red_ctx() { cudaFree(fl); cudaFree(incl); cudaFree(cub); }
+
+    bool flags(size_t n) {
+        if (n > cap_fl) {
+            cudaFree(fl); cudaFree(incl);
+            fl = incl = nullptr;
+            cap_fl = 0;
+            if (cudaMalloc(&fl, n) != cudaSuccess || cudaMalloc(&incl, n) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+            cap_fl = n;
+        }
+        size_t need = 0;
+        if (cub::DeviceScan::InclusiveScan(nullptr, need, fl, incl, seg_op(), n, st) != cudaSuccess)
+            return false;
+        if (need > cap_cub) {
+            cudaFree(cub);
+            cub = nullptr;
+            cap_cub = 0;
+            if (cudaMalloc(&cub, need) != cudaSuccess) { cudaGetLastError(); return false; }
+            cap_cub = need;
+        }
+        return true;
+    }
+    bool scan(size_t n) {
+        size_t have = cap_cub;
+        return cub::DeviceScan::InclusiveScan(cub, have, fl, incl, seg_op(), n, st) == cudaSuccess;
+    }
+    /* out = a +- b on w limbs per segment */
+    bool addsub(uint64_t * out, size_t so, const uint64_t * a, size_t sa, size_t wa,
+            const uint64_t * b, size_t sb, size_t wb, size_t w, size_t m, int sub) {
+        if (!flags(m * w)) return false;
+        seg_local_kernel<<<blocks_for(m * w), 256, 0, st>>>(out, so, a, sa, wa, b, sb, wb, w, m, sub, fl);
+        if (!scan(m * w)) return false;
+        seg_apply_kernel<<<blocks_for(m * w), 256, 0, st>>>(out, so, incl, w, m, sub);
+        return true;
+    }
+    /* r = r - T where r >= T (n1 limbs per segment) */
+    bool condsub(uint64_t * r, size_t sr, size_t m) {
+        if (!d.get(m * n1) || !flags(m * n1)) return false;
+        seg_local_kernel<<<blocks_for(m * n1), 256, 0, st>>>(d.p, n1, r, sr, n1, T, 0, n1, n1, m, 1, fl);
+        if (!scan(m * n1)) return false;
+        seg_select_kernel<<<blocks_for(m * n1), 256, 0, st>>>(r, sr, d.p, n1, incl, n1, m);
+        return true;
+    }
+    void shr(uint64_t * dst, size_t sd, size_t wd, const uint64_t * src, size_t ss,
+            size_t ws, size_t bits, size_t m) {
+        seg_shr_kernel<<<blocks_for(m * wd), 256, 0, st>>>(dst, sd, wd, src, ss, ws,
+                bits / 64, (unsigned) (bits % 64), m);
+    }
+    /* R (n1 limbs per segment, stride n1) = A mod T, A < 2^(2N) of wa limbs
+     * (stride sa), m segments */
+    bool barrett(uint64_t * R, const uint64_t * A, size_t sa, size_t wa, size_t m) {
+        const size_t s1 = (N - 1) / 64, s3 = (N + 1) / 64;
+        const size_t wq1 = wa > s1 ? wa - s1 : 1;
+        const size_t wq2 = wq1 + nX;
+        const size_t wq3 = wq2 > s3 ? wq2 - s3 : 1;
+        const size_t wt = wq3 + nT;
+        if (!q1.get(m * wq1) || !q2.get(m * wq2) || !q3.get(m * wq3) || !t.get(m * wt))
+            return false;
+        shr(q1.p, wq1, wq1, A, sa, wa, N - 1, m);
+        if (!sgm_mul_batch_dev(q2.p, wq2, q1.p, wq1, wq1, X, 0, nX, m)) return false;
+        shr(q3.p, wq3, wq3, q2.p, wq2, wq2, N + 1, m);
+        if (!sgm_mul_batch_dev(t.p, wt, q3.p, wq3, wq3, T, 0, nT, m)) return false;
+        if (!addsub(R, n1, A, sa, std::min(wa, n1), t.p, wt, std::min(wt, n1), n1, m, 1))
+            return false;
+        for (int i = 0; i < 3; i++)
+            if (!condsub(R, n1, m)) return false;
+        return true;
+    }
+};
+}
+
+namespace {
+size_t wp_of(size_t nT) { return 2 * nT + 1; }
+
+/* Wn = a b mod T (one product), using prodW (wp_of(nT) limbs) */
+bool mulmod1(red_ctx & R, uint64_t * Wn, const uint64_t * a, const uint64_t * b,
+        uint64_t * prodW, size_t nT, cudaStream_t st)
+{
+    const size_t wp = wp_of(nT);
+    if (!sgm_mul_batch_dev(prodW, wp, a, R.n1, nT, b, R.n1, nT, 1)) return false;
+    CK(cudaMemsetAsync(prodW + 2 * nT, 0, sizeof(uint64_t), st));
+    return R.barrett(Wn, prodW, wp, wp, 1);
+}
+}
+
 bool batch_gpu_mod (mpz_ptr r, mpz_srcptr P, mpz_srcptr T, mpz_srcptr X,
         size_t N)
 {
@@ -175,7 +298,7 @@ bool batch_gpu_mod (mpz_ptr r, mpz_srcptr P, mpz_srcptr T, mpz_srcptr X,
     const size_t nT = mpz_size(T);
     const size_t nX = mpz_size(X);
     const size_t blk = N / 64;
-    if (np == 0 || blk == 0 || nT == 0 || nX == 0)
+    if (np == 0 || blk == 0 || nT == 0 || nX == 0 || mpz_sizeinbase(T, 2) != N)
         return false;
 
     /* P on the GPU, once per product */
@@ -190,73 +313,112 @@ bool batch_gpu_mod (mpz_ptr r, mpz_srcptr P, mpz_srcptr T, mpz_srcptr X,
         M.key[0] = np; M.key[1] = pp[0]; M.key[2] = pp[np - 1];
     }
 
-    const size_t n1 = nT + 1;           /* r and the subtractions */
-    const size_t la_max = blk + nT;     /* a = r 2^(64 len) + chunk */
-    const size_t s1 = (N - 1) / 64;
-    const size_t nq1 = la_max - s1 + 1;
-    const size_t nq2 = nq1 + nX;
-    const size_t s3 = (N + 1) / 64;
-    const size_t nq3 = nq2 > s3 ? nq2 - s3 : 1;
-    const size_t nt = nq3 + nT;
-    if (!upload(M.T, T, n1, st) || !upload(M.X, X, nX, st)
-            || !M.a.get(la_max + 1) || !M.q1.get(nq1) || !M.q2.get(nq2)
-            || !M.q3.get(nq3) || !M.t.get(nt) || !M.r.get(n1) || !M.d.get(n1))
+    const size_t n1 = nT + 1;
+    if (!upload(M.T, T, n1, st) || !upload(M.X, X, nX, st))
         return false;
-    if (n1 > M.cap_flags) {
-        cudaFree(M.gp); cudaFree(M.bin);
-        M.gp = M.bin = nullptr;
-        M.cap_flags = 0;
-        if (cudaMalloc(&M.gp, n1) != cudaSuccess || cudaMalloc(&M.bin, n1) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        M.cap_flags = n1;
-    }
-    size_t need = 0;
-    CK(cub::DeviceScan::ExclusiveScan(nullptr, need, M.gp, M.bin, borrow_op(),
-                (uint8_t) 2, n1, st));
-    if (need > M.cap_cub) {
-        cudaFree(M.cub);
-        M.cub = nullptr;
-        M.cap_cub = 0;
-        if (cudaMalloc(&M.cub, need) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        M.cap_cub = need;
+    red_ctx R;
+    R.st = st; R.N = N; R.nT = nT; R.n1 = n1; R.nX = nX;
+    R.T = M.T.p; R.X = M.X.p;
+
+    /* W_0 = B mod T, B = 2^(64 blk) <= 2^N < 2 T */
+    buf W, Wn, prodW;
+    {
+        mpz_t B;
+        mpz_init(B);
+        mpz_setbit(B, 64 * blk);
+        if (mpz_cmp(B, T) >= 0) mpz_sub(B, B, T);
+        const bool ok = upload(W, B, n1, st);
+        mpz_clear(B);
+        if (!ok) return false;
     }
 
-    CK(cudaMemsetAsync(M.r.p, 0, n1 * sizeof(uint64_t), st));
-    size_t top = np % blk;
-    if (top == 0) top = blk;
-    size_t pos = np - top;
-    for (size_t len = top ; ; len = blk) {
-        /* a = r 2^(64 len) + P[pos .. pos + len) */
-        const size_t la = len + nT;
-        CK(cudaMemcpyAsync(M.a.p, M.P.p + pos, len * sizeof(uint64_t),
-                    cudaMemcpyDeviceToDevice, st));
-        CK(cudaMemcpyAsync(M.a.p + len, M.r.p, nT * sizeof(uint64_t),
-                    cudaMemcpyDeviceToDevice, st));
-        /* q3 = ((a >> (N-1)) X) >> (N+1) */
-        const size_t q1n = la > s1 ? la - s1 : 1;
-        shr(st, M.q1.p, q1n, M.a.p, la, N - 1);
-        if (!sgm_mul_dev(M.q2.p, M.q1.p, q1n, M.X.p, nX)) return false;
-        const size_t q2n = q1n + nX;
-        const size_t q3n = q2n > s3 ? q2n - s3 : 1;
-        shr(st, M.q3.p, q3n, M.q2.p, q2n, N + 1);
-        /* r = a - q3 T on n1 limbs (the true value is below 3 T) */
-        if (!sgm_mul_dev(M.t.p, M.q3.p, q3n, M.T.p, nT)) return false;
-        if (!sub(st, M.r.p, M.a.p, M.t.p, std::min(n1, q3n + nT), n1, M.d.p))
-            return false;
-        for (int i = 0; i < 3; i++)
-            if (!cond_sub(st, M.r.p, M.T.p, n1, n1, M.d.p))
+    /* pieces of a level: bounded by a share of the free memory (the
+     * batched products need about 40 n1 words per pair, the reduction
+     * scratch about 10) */
+    size_t fr = 0, tot = 0;
+    CK(cudaMemGetInfo(&fr, &tot));
+    const size_t per = 60 * n1 * sizeof(uint64_t);
+    const size_t piece = std::max<size_t>(1, (fr / 3) / per);
+
+    /* G groups of q consecutive chunks: each group goes down its chunks
+     * with the sequential Barrett loop (r = (r B + c) mod T: the product by
+     * B is a concatenation), the G groups batched at every step; then the
+     * groups are combined pairwise: (hi W + lo) mod T, W = B^(q 2^j).
+     * G = 1: the plain sequential loop; G = C: the full tree.
+     * CADO_BATCH_GPU_GROUPS sets G. */
+    const size_t C = (np + blk - 1) / blk;
+    /* default: about 64 sequential steps per group (measured best on
+     * the dev box with the GPU shared: C = 88, 875, 5800 chunks -> G = 1,
+     * 16, 64; to re-tune on a free GPU) */
+    size_t G = std::max<size_t>(1, C / 64);
+    if (const char * e = getenv("CADO_BATCH_GPU_GROUPS"))
+        G = std::max<size_t>(1, strtoul(e, nullptr, 10));
+    G = std::min(G, C);
+    const size_t q = (C + G - 1) / G;
+    G = (C + q - 1) / q;                /* no empty group */
+    const size_t wa = blk + n1;
+    buf V, Vn, prod, A;
+    if (!V.get(G * n1) || !A.get(std::min(piece, G) * wa)) return false;
+    CK(cudaMemsetAsync(V.p, 0, G * n1 * sizeof(uint64_t), st));
+    for (size_t step = q; step-- > 0; ) {
+        for (size_t g0 = 0; g0 < G; g0 += piece) {
+            const size_t m = std::min(piece, G - g0);
+            concat_kernel<<<blocks_for(m * wa), 256, 0, st>>>(A.p, wa, V.p + g0 * n1, n1,
+                    M.P.p, np, blk, q, step, g0, m);
+            if (!R.barrett(V.p + g0 * n1, A.p, wa, wa, m))
                 return false;
-        if (pos == 0) break;
-        pos -= blk;
+        }
+    }
+
+    if (G > 1) {
+        /* W = B^q mod T: square and multiply on W_0 = B mod T */
+        buf B1;
+        if (!B1.get(n1) || !prodW.get(wp_of(nT)) || !Wn.get(n1)) return false;
+        CK(cudaMemcpyAsync(B1.p, W.p, n1 * sizeof(uint64_t), cudaMemcpyDeviceToDevice, st));
+        int top = 63;
+        while (!((q >> top) & 1)) top--;
+        for (int bit = top - 1; bit >= 0; bit--) {
+            if (!mulmod1(R, Wn.p, W.p, W.p, prodW.p, nT, st)) return false;
+            std::swap(W.p, Wn.p); std::swap(W.cap, Wn.cap);
+            if ((q >> bit) & 1) {
+                if (!mulmod1(R, Wn.p, W.p, B1.p, prodW.p, nT, st)) return false;
+                std::swap(W.p, Wn.p); std::swap(W.cap, Wn.cap);
+            }
+        }
+    }
+
+    const size_t wp = wp_of(nT);   /* hi W + lo < T^2 + T */
+    for (size_t cnt = G; cnt > 1; ) {
+        const size_t pairs = cnt / 2, next = (cnt + 1) / 2;
+        if (!Vn.get(next * n1) || !prod.get(std::min(piece, pairs) * wp))
+            return false;
+        for (size_t k0 = 0; k0 < pairs; k0 += piece) {
+            const size_t m = std::min(piece, pairs - k0);
+            const uint64_t * lo = V.p + 2 * k0 * n1;
+            const uint64_t * hi = lo + n1;
+            if (!sgm_mul_batch_dev(prod.p, wp, hi, 2 * n1, nT, W.p, 0, nT, m))
+                return false;
+            if (!R.addsub(prod.p, wp, prod.p, wp, 2 * nT, lo, 2 * n1, n1, wp, m, 0))
+                return false;
+            if (!R.barrett(Vn.p + k0 * n1, prod.p, wp, wp, m))
+                return false;
+        }
+        if (cnt & 1)
+            CK(cudaMemcpyAsync(Vn.p + pairs * n1, V.p + (cnt - 1) * n1,
+                        n1 * sizeof(uint64_t), cudaMemcpyDeviceToDevice, st));
+        std::swap(V.p, Vn.p);
+        std::swap(V.cap, Vn.cap);
+        cnt = next;
+        if (cnt > 1) {
+            if (!prodW.get(wp) || !Wn.get(n1)) return false;
+            if (!mulmod1(R, Wn.p, W.p, W.p, prodW.p, nT, st)) return false;
+            std::swap(W.p, Wn.p);
+            std::swap(W.cap, Wn.cap);
+        }
     }
     CK(cudaGetLastError());
     mp_limb_t * w = mpz_limbs_write(r, (mp_size_t) nT);
-    CK(cudaMemcpyAsync(w, M.r.p, nT * sizeof(uint64_t), cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(w, V.p, nT * sizeof(uint64_t), cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
     mp_size_t k = (mp_size_t) nT;
     while (k > 0 && w[k - 1] == 0) k--;
