@@ -50,6 +50,7 @@
 #include <mutex>
 #include "sqrt_gpu_mul.h"
 #include "sqrt_gpu_mpz.hpp"
+#include "batch-gpu.h"
 #endif
 
 /* GPU products for the batch cofactorization: the product and remainder
@@ -62,6 +63,7 @@
  * GPU root reduction with GMP's. The results are the same integers.
  */
 static bool batch_gpu_check = false;
+static bool batch_gpu_on = false;     /* GPU products installed by us */
 
 static void batch_gpu_init()
 {
@@ -85,6 +87,7 @@ static void batch_gpu_init()
         const char * m = getenv ("CADO_BATCH_GPU_MIN");
         cado_mpz_mul_hook_threshold = m ? strtoul (m, nullptr, 10) : 32768;
         cado_mpz_mul_hook = sgm_mpz_mul;
+        batch_gpu_on = true;
         if (getenv ("CADO_BATCH_GPU_VERBOSE"))
             fprintf (stderr, "# batch GPU: products of >= %zu limbs on %d GPU(s)\n",
                      cado_mpz_mul_hook_threshold, sgm_ngpu ());
@@ -559,6 +562,13 @@ static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
 
     size_t const blk = N / GMP_NUMB_BITS;       /* limbs per block */
     ASSERT_ALWAYS (blk >= 1);
+#ifdef HAVE_CUDA
+    /* P stays on the GPU and the loop below runs there */
+    bool const on_gpu = batch_gpu_mod (r, P, Tp, X, N);
+#else
+    bool const on_gpu = false;
+#endif
+    if (!on_gpu) {
     mp_limb_t const * pp = mpz_limbs_read (P);
     size_t const np = mpz_size (P);
     size_t top = np % blk;
@@ -574,6 +584,7 @@ static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
         mpz_mul_2exp (a, r, blk * GMP_NUMB_BITS);
         mpz_add (a, a, chunk);
         barrett (nullptr, r, a, Tp, X, N);
+    }
     }
     /* r = P mod T'; then 2^guard (P mod T) = r 2^guard mod T' */
     mpz_mul_2exp (a, r, guard);
@@ -600,7 +611,7 @@ static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
 static void
 remainder_tree (mpz_t **T, size_t *w, mpz_srcptr P,
         std::vector<cxx_mpz> & R,
-        double & extra_time)
+        double & extra_time, double & root_wct)
 {
   size_t const n = R.size();
   unsigned long h = tree_height (n), i, j, guard;
@@ -619,11 +630,13 @@ remainder_tree (mpz_t **T, size_t *w, mpz_srcptr P,
   subtract_openmp_subtimings(extra_time);
 
   mpz_init (Q);
+  root_wct = wct_seconds ();
   if (!root_reduce_fast (T[h][0], P, nbits[h][0], guard)) {
       mpz_mod (Q, P, T[h][0]); /* first reduce modulo T[h][0] in case P is huge */
       mpz_mul_2exp (Q, Q, nbits[h][0] + guard);
       mpz_tdiv_q (T[h][0], Q, T[h][0]);
   }
+  root_wct = wct_seconds () - root_wct;
   /* |T' - 2^k*P/T| < 1 mod 2^k, where T is the original value of T[h][0],
      T' is the new value of T[h][0], k = nbits(T) + guard, and "mod 2^k"
      means that all values are taken modulo 2^k, with remainder in
@@ -732,13 +745,15 @@ smoothness_test (std::vector<cxx_mpz> & R, mpz_srcptr P, FILE *out, double& extr
   e0 = extra_time;
   wct = wct_seconds ();
 
-  remainder_tree (T, w, P, R, extra_time);
+  double root_wct = 0;
+  remainder_tree (T, w, P, R, extra_time, root_wct);
 
-  fprintf (out, "# batch: took %.2fs (%.2fs + %.2fs ; wct %.2fs) to compute remainder tree\n",
+  fprintf (out, "# batch: took %.2fs (%.2fs + %.2fs ; wct %.2fs, of which root %.2fs) to compute remainder tree\n",
            seconds() - s,
            seconds_thread () - st,
            extra_time - e0,
-           wct_seconds () - wct);
+           wct_seconds () - wct, root_wct);
+  s = wct_seconds ();
 
 
   /* now T[0][j] = P mod R[j] for 0 <= j < n */
@@ -754,6 +769,8 @@ smoothness_test (std::vector<cxx_mpz> & R, mpz_srcptr P, FILE *out, double& extr
             mpz_divexact (R[j], R[j], T[0][j]);
         }
     }
+  fprintf (out, "# batch: took wct %.2fs for the gcds of the leaves\n",
+           wct_seconds () - s);
 
   clear_product_tree (T, n, w);
 }
@@ -843,7 +860,31 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
             }
         }
 
+        double const t_copy = wct_seconds () - wct;
         smoothness_test (temp, batchP[side], out, extra_time);
+        double const t_cl = wct_seconds ();
+
+        /* the decisions below, on the GPU when every cofactor fits 128
+         * bits (BPSW as mpz_probab_prime_p(c, 1)) */
+        std::vector<uint8_t> keep;
+#ifdef HAVE_CUDA
+        if (batch_gpu_on) {
+            std::vector<uint64_t> c2 (2 * temp.size ());
+            bool fits = true;
+            for (size_t i = 0 ; fits && i < temp.size () ; i++) {
+                if (mpz_sizeinbase (temp[i], 2) > 128) fits = false;
+                else {
+                    c2[2 * i] = mpz_getlimbn (temp[i], 0);
+                    c2[2 * i + 1] = mpz_getlimbn (temp[i], 1);
+                }
+            }
+            keep.resize (temp.size ());
+            if (!fits || !batch_gpu_classify (keep.data (), c2.data (),
+                        temp.size (), lpb[side], batchlpb[side], batchmfb[side]))
+                keep.clear ();
+        }
+#endif
+        size_t kidx = 0;
 
         size_t smooth = 0;
         auto jt = begin(temp);
@@ -869,11 +910,26 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
              */
             cxx_mpz const& c(*jt++);
 
-            if (mpz_cmp_ui (c, 1) == 0
+            auto const cpu_keep = [&] {
+                return mpz_cmp_ui (c, 1) == 0
                     || mpz_cmp(c, L) <= 0
                     || (mpz_cmp(c, BB) >= 0 && mpz_cmp(c, M) <= 0
-                        && !mpz_probab_prime_p(c, 1)
-                       ))
+                        && !mpz_probab_prime_p(c, 1));
+            };
+            bool kept;
+            if (keep.empty ()) {
+                kept = cpu_keep ();
+            } else {
+                kept = keep[kidx];
+                if (batch_gpu_check && kept != cpu_keep ()) {
+                    gmp_fprintf (stderr, "batch GPU check: cofactor %Zd classified %d on the GPU\n",
+                            (mpz_srcptr) c, (int) kept);
+                    abort ();
+                }
+            }
+            kidx++;
+
+            if (kept)
             {
                 /* cofactor is smooth, we keep it where it is.  */
                 ++it;
@@ -897,12 +953,13 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
         }
         }
 
-        fprintf (out, "# batch (side %d): took %.2fs (%.2fs + %.2fs ; wct %.2fs) to detect %zu smooth relations out of %zu\n",
+        fprintf (out, "# batch (side %d): took %.2fs (%.2fs + %.2fs ; wct %.2fs, of which copy %.2fs, classification %.2fs) to detect %zu smooth relations out of %zu\n",
                 side,
                 seconds() - s,
                 seconds_thread () - st,
                 extra_time - e0,
                 wct_seconds () - wct,
+                t_copy, wct_seconds () - t_cl,
                 smooth, input_candidates);
     }
 

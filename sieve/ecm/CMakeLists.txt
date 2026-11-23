@@ -79,7 +79,9 @@ target_link_libraries(facul_gpu PUBLIC utils ${gmp_libname})
 # everything that links facul (las and its variants) gets it
 target_link_libraries(facul PUBLIC facul_gpu)
 if(HAVE_CUDA)
-    add_library(facul_gpu_kernels STATIC facul-gpu-kernels.cu)
+    add_library(facul_gpu_kernels STATIC facul-gpu-kernels.cu batch-gpu.cu)
+    # batch-gpu.cu: device-resident products (sqrt/sqrt_gpu_mul_dev.h)
+    target_link_libraries(facul_gpu_kernels PUBLIC sqrt_gpu_mul)
     # cado_gpu_claim (utils/gpu_claim.cpp)
     target_link_libraries(facul_gpu_kernels PUBLIC utils)
     set_target_properties(facul_gpu_kernels PROPERTIES
