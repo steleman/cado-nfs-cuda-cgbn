@@ -675,3 +675,42 @@ cado-nfs.py (toplevel.py) and las -t gpu-auto (las-parallel.cpp) now
 take 2 threads a subjob up to I=13, 4 at I=14 and 15, 8 from I=16 (at
 most the threads per GPU): c160 Machine,8,4, c180 and c200 (I=15)
 Machine,8,4. Same relations as with Machine,16,2 (c120, c140, c160).
+
+## Batch cofactorization on the GPU (Nov 2026)
+
+`las -batch` and `finishbatch` find the smooth cofactors with Bernstein's
+product and remainder trees (`sieve/ecm/batch.cpp`) instead of P-1/P+1/ECM.
+Their time is large integer products and, above all, the reduction of the
+product P of all primes below the batch large prime bound (1.5 Gbit at
+2^30, 12 Gbit at 2^33) modulo the root of the product tree. The products
+now go through `cado_mpz_mul` to the GPU NTT multiplication of the square
+root (`sqrt/sqrt_gpu_mul.cu`, mpz front end `sqrt/sqrt_gpu_mpz.cpp`), and
+that reduction is done with products only: Newton reciprocal of the root,
+then Barrett reduction over P in limb-aligned blocks (GMP's division does
+its products itself, on the CPU). In las, the products use the GPU that
+las claimed; in finishbatch, every visible GPU.
+
+- `CADO_BATCH_GPU=0`: GMP only. `CADO_BATCH_GPU_MIN=<limbs>`: smallest
+  operands sent to the GPU (default 32768). `CADO_BATCH_GPU_CHECK=1`:
+  every GPU product and the root reduction compared with GMP.
+- Check: `make batch_gpu_bench`; `batch_gpu_bench -B <lim> -L <lpb> -n <n>`
+  on synthetic candidates prints the smooth count and a checksum: the same
+  with `CADO_BATCH_GPU=0`, with `CADO_BATCH_GPU_MIN=64
+  CADO_BATCH_GPU_CHECK=1` (every product on the GPU and checked) and by
+  default. The 41 sqrt/batch/mpz_poly ctest tests pass, also with every
+  product forced to the GPU and checked.
+
+Measured on the dev box while the c180 used the same GPU (so approximate;
+to redo on a free GPU), L = 2^30, B = 2^24, 8 threads:
+
+| candidates | remainder tree, GMP | GPU | smoothness test, GMP | GPU |
+| ---: | ---: | ---: | ---: | ---: |
+| 20 000 | 6.0 s | 2.7–4.2 s | 6.1 s | 2.8–4.3 s |
+| 200 000 | 10.6 s | 1.6–1.8 s | 11.3 s | 2.5 s |
+
+Product of the primes below 2^30 (once, then read from the batch file):
+48 s → 19 s. With GMP, the reduction of P costs about the same whatever the
+number of candidates, which is why batches must be large. Still to measure,
+with the GPU free: whether batch mode beats the GPU cofactorization in las
+at c160–c180 (and with three large primes), and a version that keeps P on
+the GPU.

@@ -34,6 +34,7 @@
 #include "facul_method.hpp"
 #include "facul_strategies.hpp"
 #include "getprime.h"
+#include "gmp_mul_hook.hpp"
 #include "gmp_aux.h"
 #include "special-q.hpp"
 #include "macros.h"
@@ -44,6 +45,52 @@
 #include "rootfinder.h"
 #include "timing.h"
 #include "utils_cxx.hpp"
+
+#ifdef HAVE_CUDA
+#include <mutex>
+#include "sqrt_gpu_mul.h"
+#include "sqrt_gpu_mpz.hpp"
+#endif
+
+/* GPU products for the batch cofactorization: the product and remainder
+ * trees, the product of primes and the reduction of that product modulo
+ * the root of the tree are large integer products, which go through
+ * cado_mpz_mul (gmp_mul_hook.hpp); this installs the GPU multiplication
+ * of sqrt_gpu_mul.cu there, for operands of at least CADO_BATCH_GPU_MIN
+ * limbs each (default 32768). CADO_BATCH_GPU=0 keeps GMP;
+ * CADO_BATCH_GPU_CHECK=1 compares every GPU product with mpz_mul and the
+ * GPU root reduction with GMP's. The results are the same integers.
+ */
+static bool batch_gpu_check = false;
+
+static void batch_gpu_init()
+{
+#ifdef HAVE_CUDA
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char * e = getenv ("CADO_BATCH_GPU");
+        if (e && e[0] == '0')
+            return;
+        if (cado_mpz_mul_hook)
+            return;     /* someone else installed one */
+        /* in las, the GPU this las claimed (las.cpp, choose_gpu_device):
+         * on a node with several GPUs and one las per GPU, the batch
+         * products must not go to the other las's GPUs. Elsewhere
+         * (finishbatch) every visible GPU. */
+        const char * d = getenv ("CADO_LAS_GPU_DEVICE");
+        if (!(d ? sgm_init_device (atoi (d)) : sgm_init ()))
+            return;
+        batch_gpu_check = getenv ("CADO_BATCH_GPU_CHECK") != nullptr;
+        sgm_mpz_set_check (batch_gpu_check, "batch GPU");
+        const char * m = getenv ("CADO_BATCH_GPU_MIN");
+        cado_mpz_mul_hook_threshold = m ? strtoul (m, nullptr, 10) : 32768;
+        cado_mpz_mul_hook = sgm_mpz_mul;
+        if (getenv ("CADO_BATCH_GPU_VERBOSE"))
+            fprintf (stderr, "# batch GPU: products of >= %zu limbs on %d GPU(s)\n",
+                     cado_mpz_mul_hook_threshold, sgm_ngpu ());
+    });
+#endif
+}
 
 /* This function is useful in the openmp context. This segment goes
  * parallel, and all threads except the calling thread subtract their
@@ -152,7 +199,7 @@ mpz_product_tree_add_ui (mpz_product_tree t, unsigned long n)
           if (t->n[i+1] == 0)
             mpz_swap (t->l[i+1], t->l[i]);
           else /* accumulate */
-            mpz_mul (t->l[i+1], t->l[i+1], t->l[i]);
+            cado_mpz_mul (t->l[i+1], t->l[i+1], t->l[i]);
           t->n[i+1] += t->n[i];
           /* primes from l[i] are now in l[i+1], thus reset l[i] to 1: */
           mpz_set_ui (t->l[i], 1);
@@ -167,7 +214,7 @@ mpz_product_tree_accumulate (mpz_product_tree t)
 {
   for (unsigned int i = 1; i < t->size; i++)
     {
-      mpz_mul (t->l[0], t->l[0], t->l[i]);
+      cado_mpz_mul (t->l[0], t->l[0], t->l[i]);
       t->n[0] += t->n[i];
       t->n[i] = 0;
     }
@@ -365,7 +412,7 @@ product_tree (std::vector<cxx_mpz> const & R, size_t *w, double & extra_time)
 #pragma omp parallel for schedule(static)
 #endif
       for (size_t j = 0; j < w[i-1] / 2; j++)
-        mpz_mul (T[i][j], T[i-1][2*j], T[i-1][2*j+1]);
+        cado_mpz_mul (T[i][j], T[i-1][2*j], T[i-1][2*j+1]);
       if (w[i-1] & 1)
         mpz_set (T[i][w[i]-1], T[i-1][w[i-1]-1]);
     }
@@ -399,9 +446,9 @@ remainder_tree_aux (mpz_t **T, unsigned long **nbits, unsigned long i,
                     unsigned long j, unsigned long guard)
 {
   /* T[i][j]/2^(nbits[i][j] + guard) ~ P/T[i][j] */
-  mpz_mul (T[i-1][2*j], T[i][j], T[i-1][2*j]);
+  cado_mpz_mul (T[i-1][2*j], T[i][j], T[i-1][2*j]);
   /* same for the right part */
-  mpz_mul (T[i-1][2*j+1], T[i][j], T[i-1][2*j+1]);
+  cado_mpz_mul (T[i-1][2*j+1], T[i][j], T[i-1][2*j+1]);
   /* swap */
   mpz_swap (T[i-1][2*j], T[i-1][2*j+1]);
 
@@ -412,6 +459,133 @@ remainder_tree_aux (mpz_t **T, unsigned long **nbits, unsigned long i,
 
   mpz_tdiv_r_2exp (T[i-1][2*j+1], T[i-1][2*j+1], nbits[i][j] + guard);
   mpz_div_2exp (T[i-1][2*j+1], T[i-1][2*j+1], nbits[i][j] - nbits[i-1][2*j+1]);
+}
+
+/* Division of large integers with products only, so that they go to the
+ * GPU through cado_mpz_mul: GMP's division of a number of gigabits (the
+ * product of the primes) by one of megabits (the root of the product
+ * tree) does its products itself, on the CPU.
+ *
+ * recip: X = floor(2^(2N) / T), N = nbits(T), by Newton's iteration from
+ * the reciprocal of the high half of T, then corrected to the exact value
+ * with the remainder 2^(2N) - T X. */
+static void recip (mpz_ptr X, mpz_srcptr T)
+{
+    size_t const N = mpz_sizeinbase (T, 2);
+    cxx_mpz t;
+    if (mpz_size (T) < 2 * cado_mpz_mul_hook_threshold || N < 4096) {
+        mpz_setbit (t, 2 * N);
+        mpz_tdiv_q (X, t, T);
+        return;
+    }
+    size_t const k = N / 2 + 2;
+    cxx_mpz Th, Xh, E, R;
+    mpz_tdiv_q_2exp (Th, T, N - k);             /* k bits */
+    recip (Xh, Th);                             /* floor(2^(2k)/Th) */
+    /* X0 = Xh 2^(N-k); E = 2^(2N) - T X0; X = X0 + floor(X0 E / 2^(2N)) */
+    cado_mpz_mul (t, T, Xh);
+    mpz_mul_2exp (t, t, N - k);
+    mpz_set_ui (E, 0);
+    mpz_setbit (E, 2 * N);
+    mpz_sub (E, E, t);
+    cado_mpz_mul (t, Xh, E);
+    mpz_fdiv_q_2exp (t, t, N + k);              /* X0 E / 2^(2N) */
+    mpz_mul_2exp (X, Xh, N - k);
+    mpz_add (X, X, t);
+    /* exact: 0 <= 2^(2N) - T X < T */
+    cado_mpz_mul (t, T, X);
+    mpz_set_ui (R, 0);
+    mpz_setbit (R, 2 * N);
+    mpz_sub (R, R, t);
+    int steps = 0;
+    for ( ; mpz_sgn (R) < 0 ; steps++) {
+        mpz_sub_ui (X, X, 1);
+        mpz_add (R, R, T);
+    }
+    for ( ; mpz_cmp (R, T) >= 0 ; steps++) {
+        mpz_add_ui (X, X, 1);
+        mpz_sub (R, R, T);
+    }
+    ASSERT_ALWAYS (steps <= 8);
+}
+
+/* Barrett: for 0 <= a < 2^(2N), N = nbits(T), X = recip(T):
+ * q = floor(a / T) (if q is not null), r = a mod T. r may be a. */
+static void barrett (mpz_ptr q, mpz_ptr r, mpz_srcptr a, mpz_srcptr T,
+        mpz_srcptr X, size_t N)
+{
+    cxx_mpz q3, t;
+    mpz_tdiv_q_2exp (q3, a, N - 1);
+    cado_mpz_mul (q3, q3, X);
+    mpz_tdiv_q_2exp (q3, q3, N + 1);
+    cado_mpz_mul (t, q3, T);
+    mpz_sub (r, a, t);
+    int steps = 0;
+    for ( ; mpz_cmp (r, T) >= 0 ; steps++) {
+        mpz_sub (r, r, T);
+        mpz_add_ui (q3, q3, 1);
+    }
+    ASSERT_ALWAYS (mpz_sgn (r) >= 0 && steps <= 3);
+    if (q)
+        mpz_swap (q, q3);
+}
+
+/* The root of the remainder tree, as the fallback below computes it:
+ * T <- floor((P mod T) 2^(n + guard) / T), n = nbits(T). With T' = T
+ * 2^guard (N = n + guard bits): (P mod T') 2^guard mod T' = 2^guard
+ * (P mod T), and the quotient is floor(that 2^N / T'). P mod T' goes
+ * over P in limb-aligned blocks of at most N bits from the top, one
+ * Barrett reduction each. Returns false (nothing done) when no GPU
+ * product is installed or T is too small for it to matter. */
+static bool root_reduce_fast (mpz_ptr T, mpz_srcptr P, size_t n, size_t guard)
+{
+    if (!cado_mpz_mul_hook || mpz_size (T) < cado_mpz_mul_hook_threshold)
+        return false;
+    if (mpz_sizeinbase (P, 2) <= 2 * n)
+        return false;   /* nothing big to reduce: GMP is fine */
+
+    cxx_mpz ref;
+    if (batch_gpu_check) {
+        cxx_mpz Q;
+        mpz_mod (Q, P, T);
+        mpz_mul_2exp (Q, Q, n + guard);
+        mpz_tdiv_q (ref, Q, T);
+    }
+
+    size_t const N = n + guard;
+    cxx_mpz Tp, X, r, a;
+    mpz_mul_2exp (Tp, T, guard);
+    recip (X, Tp);
+
+    size_t const blk = N / GMP_NUMB_BITS;       /* limbs per block */
+    ASSERT_ALWAYS (blk >= 1);
+    mp_limb_t const * pp = mpz_limbs_read (P);
+    size_t const np = mpz_size (P);
+    size_t top = np % blk;
+    if (top == 0)
+        top = blk;
+    size_t pos = np - top;
+    mpz_t chunk;
+    mpz_roinit_n (chunk, pp + pos, (mp_size_t) top);
+    barrett (nullptr, r, chunk, Tp, X, N);
+    while (pos > 0) {
+        pos -= blk;
+        mpz_roinit_n (chunk, pp + pos, (mp_size_t) blk);
+        mpz_mul_2exp (a, r, blk * GMP_NUMB_BITS);
+        mpz_add (a, a, chunk);
+        barrett (nullptr, r, a, Tp, X, N);
+    }
+    /* r = P mod T'; then 2^guard (P mod T) = r 2^guard mod T' */
+    mpz_mul_2exp (a, r, guard);
+    barrett (nullptr, r, a, Tp, X, N);
+    mpz_mul_2exp (a, r, N);
+    barrett (T, r, a, Tp, X, N);
+
+    if (batch_gpu_check && mpz_cmp (T, ref) != 0) {
+        fprintf (stderr, "batch GPU check: wrong root reduction (%zu bits)\n", n);
+        abort ();
+    }
+    return true;
 }
 
 /* Compute the remainder tree using the "scaled" variant
@@ -445,9 +619,11 @@ remainder_tree (mpz_t **T, size_t *w, mpz_srcptr P,
   subtract_openmp_subtimings(extra_time);
 
   mpz_init (Q);
-  mpz_mod (Q, P, T[h][0]); /* first reduce modulo T[h][0] in case P is huge */
-  mpz_mul_2exp (Q, Q, nbits[h][0] + guard);
-  mpz_tdiv_q (T[h][0], Q, T[h][0]);
+  if (!root_reduce_fast (T[h][0], P, nbits[h][0], guard)) {
+      mpz_mod (Q, P, T[h][0]); /* first reduce modulo T[h][0] in case P is huge */
+      mpz_mul_2exp (Q, Q, nbits[h][0] + guard);
+      mpz_tdiv_q (T[h][0], Q, T[h][0]);
+  }
   /* |T' - 2^k*P/T| < 1 mod 2^k, where T is the original value of T[h][0],
      T' is the new value of T[h][0], k = nbits(T) + guard, and "mod 2^k"
      means that all values are taken modulo 2^k, with remainder in
@@ -477,7 +653,7 @@ remainder_tree (mpz_t **T, size_t *w, mpz_srcptr P,
   ASSERT_ALWAYS(R.size() == w[0]);
   for (size_t j = 0 ; j < R.size() ; ++j)
     {
-      mpz_mul (T[0][j], T[0][j], R[j]);
+      cado_mpz_mul (T[0][j], T[0][j], R[j]);
       /* T[0][j] ~ P*2^(nbits[0][j] + guard) mod R[j]*2^(nbits[0][j]+guard) */
       mpz_div_2exp (T[0][j], T[0][j], nbits[0][j]);
       /* T[0][j] ~ P*2^guard mod R[j]*2^guard */
@@ -602,6 +778,7 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
         FILE *out,
         int nthreads MAYBE_UNUSED, double & extra_time)
 {
+    batch_gpu_init();
     int const nsides = lpb.size();
     ASSERT_ALWAYS(batchP.size() == (size_t) nsides);
     ASSERT_ALWAYS(batchlpb.size() == (size_t) nsides);
@@ -1260,6 +1437,8 @@ create_batch_file (std::string const & fs, cxx_mpz & P, unsigned long B, unsigne
 {
   double e0, s, st, wct;
   const char * f = fs.empty() ? nullptr : fs.c_str();
+
+  batch_gpu_init();
 
   if (L <= B) {
       /* We may be content with having a product tree on one side only.

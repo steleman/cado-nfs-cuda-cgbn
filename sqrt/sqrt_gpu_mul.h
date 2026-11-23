@@ -20,6 +20,10 @@ extern "C" {
 
 /* 0 if there is no usable GPU */
 int sgm_init(void);
+/* the same, on that one device only (modulo the device count): the las
+ * batch cofactorization uses the GPU its las claimed. Only the first
+ * call of sgm_init / sgm_init_device chooses. */
+int sgm_init_device(int device);
 
 /* r[0 .. na+nb) = a[0 .. na) * b[0 .. nb), 64-bit limbs, least
  * significant first (na, nb >= 1). Thread-safe: the products of several

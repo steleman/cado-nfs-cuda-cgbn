@@ -217,7 +217,8 @@ namespace {
 /* shared: the primes, the twiddle tables.
  * The GPUs: every visible one (sqrt runs alone, after the sieving), each
  * thread (one dependency) on one of them in turn; one if a device is
- * given (CADO_SQRT_GPU_DEVICE, MPI or Slurm local rank).
+ * given (sgm_init_device, CADO_SQRT_GPU_DEVICE, MPI or Slurm local
+ * rank).
  * CADO_GPU_SIMULATE_NDEV=n makes n logical GPUs on the physical ones
  * (testing). */
 struct state_t {
@@ -284,6 +285,14 @@ static uint64_t to_mont_h(uint64_t x, uint64_t p)
     return (uint64_t) (((unsigned __int128) (x % p) << 64) % p);
 }
 
+static int sgm_forced_device = -1;
+
+int sgm_init_device(int device)
+{
+    sgm_forced_device = device;
+    return sgm_init();
+}
+
 int sgm_init(void)
 {
     static std::once_flag once;
@@ -294,7 +303,9 @@ int sgm_init(void)
         if (!e) e = getenv("OMPI_COMM_WORLD_LOCAL_RANK");
         if (!e) e = getenv("SLURM_LOCALID");
         std::vector<int> cand;
-        if (e) {
+        if (sgm_forced_device >= 0) {
+            cand.push_back(sgm_forced_device % ndev);
+        } else if (e) {
             cand.push_back(atoi(e) % ndev);
         } else {
             int n = ndev;

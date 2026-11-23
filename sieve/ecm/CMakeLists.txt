@@ -60,6 +60,11 @@ mark_targets_as_openmp(finishbatch)
 add_executable(finishecm finishecm.cpp)
 target_link_libraries(finishecm PRIVATE facul utils)
 
+# batch smoothness test on synthetic cofactors (GPU vs CPU check, timings)
+add_executable(batch_gpu_bench EXCLUDE_FROM_ALL batch_gpu_bench.cpp)
+target_link_libraries(batch_gpu_bench PRIVATE facul utils)
+mark_targets_as_openmp(batch_gpu_bench)
+
 add_executable(precompbatch precompbatch.cpp)
 target_link_libraries(precompbatch PRIVATE las_core_0 facul utils)
 mark_targets_as_openmp(precompbatch)
@@ -83,6 +88,10 @@ if(HAVE_CUDA)
     target_compile_options(facul_gpu_kernels PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
     target_link_libraries(facul_gpu PUBLIC facul_gpu_kernels CUDA::cudart)
+    # GPU products for the batch cofactorization (batch.cpp): the large
+    # integer multiplication of the square root (sqrt/sqrt_gpu_mul.cu,
+    # target defined in sqrt/)
+    target_link_libraries(facul PUBLIC sqrt_gpu_mul)
     add_executable(facul_gpu_test facul-gpu-test.cpp)
     target_link_libraries(facul_gpu_test PRIVATE facul utils)
 endif()
