@@ -31,20 +31,24 @@ tasks.polyselect.ropteffort = 16
 # Sieve
 ###########################################################################
 
-tasks.lim0 = 11000000
-tasks.lim1 = 14000000
+# Swept with the GPU siever (20k-q samples, relations and seconds per q
+# integrated to the relation target): lim x2, mfb +2, lambda up, qmin
+# halved sieve about 20% faster than lim 11M/14M, mfb 57/58, qmin 2.4M.
+# rels_wanted is about what filtering needs with these values.
+tasks.lim0 = 22000000
+tasks.lim1 = 28000000
 tasks.lpb0 = 30
 tasks.lpb1 = 30
-tasks.sieve.mfb0 = 57
-tasks.sieve.mfb1 = 58
-tasks.sieve.lambda0 = 1.90
-tasks.sieve.lambda1 = 1.935
+tasks.sieve.mfb0 = 59
+tasks.sieve.mfb1 = 60
+tasks.sieve.lambda0 = 1.97
+tasks.sieve.lambda1 = 2.0
 tasks.sieve.ncurves0 = 12
 tasks.sieve.ncurves1 = 14
 tasks.I = 13
-tasks.qmin = 2400000
+tasks.qmin = 1200000
 tasks.sieve.qrange = 10000
-tasks.sieve.rels_wanted = 71000000
+tasks.sieve.rels_wanted = 86000000
 
 ###########################################################################
 # Filtering
