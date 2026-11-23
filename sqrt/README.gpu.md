@@ -11,7 +11,9 @@ its time was GMP's FFT multiplication of numbers of millions of bits.
 pieces and convolved modulo three primes c 2^40 + 1 above 2^61 (each
 convolution coefficient is below n 2^128, far below their product), the
 coefficients are recombined by CRT on the GPU and the carries propagated
-on the host. The product is an integer: the same as mpz_mul's. These
+on the GPU (a carry-lookahead scan, since Nov 2026; before, on the host:
+2^20 limbs 28.6 ms -> 8.4 ms, measured with the GPU shared by a running
+c180). `sqrt_gpu_mul_dev.h` multiplies integers that stay in GPU memory. The product is an integer: the same as mpz_mul's. These
 numbers (up to 2^26 bits and more) are far beyond CGBN's fixed widths,
 hence an NTT and not CGBN.
 

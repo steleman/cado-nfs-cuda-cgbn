@@ -7,7 +7,8 @@
  * fixed widths of CGBN; this is an NTT: the operands are cut into 64-bit
  * pieces, convolved modulo three primes below 2^62 (each convolution
  * coefficient is below n 2^128 < 2^183, the product of the primes),
- * recombined by CRT, and the carries are propagated on the host. The
+ * recombined by CRT, and the carries are propagated on the GPU too
+ * (carry-lookahead scan); sqrt_gpu_mul_dev.h keeps everything there. The
  * product is exact: the same integer as mpz_mul's.
  */
 

@@ -14,10 +14,12 @@
 #include <unistd.h>
 
 #include <cuda_runtime.h>
+#include <cub/cub.cuh>
 #include "cado_cuda_check.cuh"
 #include "gpu_claim.h"
 
 #include "sqrt_gpu_mul.h"
+#include "sqrt_gpu_mul_dev.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) {           \
     fprintf(stderr, "sqrt GPU: %s failed at %s:%d: %s\n", #x,               \
@@ -211,6 +213,53 @@ __global__ void crt_kernel(uint64_t * out, const uint64_t * A, size_t N, size_t 
     }
 }
 
+/* ---- carries on the GPU ----
+ * The product is r = sum of out[i] (3 limbs) 2^(64 i). At limb k:
+ * s_k = out[3k] + out[3(k-1)+1] + out[3(k-2)+2] < 3 2^64 (two limbs, the
+ * high one <= 2); x_k = lo(s_k) + hi(s_{k-1}) gives y_k = x_k mod 2^64 and a
+ * carry g_k; then the carries ripple through the limbs y_k = 2^64 - 1 (p_k):
+ * a carry-lookahead scan over (g, p) gives each limb its incoming carry. */
+__device__ __forceinline__ void sum_at(const uint64_t * out, size_t k,
+        uint64_t & lo, uint64_t & hi)
+{
+    lo = out[3 * k];
+    hi = 0;
+    if (k >= 1) { const uint64_t v = out[3 * (k - 1) + 1]; lo += v; hi += lo < v; }
+    if (k >= 2) { const uint64_t v = out[3 * (k - 2) + 2]; lo += v; hi += lo < v; }
+}
+
+__global__ void carry_local_kernel(uint64_t * r, uint8_t * gp,
+        const uint64_t * out, size_t nr)
+{
+    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < nr;
+            k += (size_t) gridDim.x * blockDim.x) {
+        uint64_t lo, hi, plo, phi = 0;
+        sum_at(out, k, lo, hi);
+        if (k >= 1) sum_at(out, k - 1, plo, phi);
+        const uint64_t y = lo + phi;
+        const uint8_t g = y < lo;
+        r[k] = y;
+        gp[k] = (uint8_t) (g | ((y == ~(uint64_t) 0) << 1));
+    }
+}
+
+/* (g, p) of a then b (a earlier): g = g_b | (p_b & g_a), p = p_a & p_b */
+struct carry_op {
+    __device__ __forceinline__ uint8_t operator()(uint8_t a, uint8_t b) const
+    {
+        const uint8_t g = (b & 1) | ((b >> 1) & a & 1);
+        const uint8_t pp = (a >> 1) & (b >> 1) & 1;
+        return (uint8_t) (g | (pp << 1));
+    }
+};
+
+__global__ void carry_apply_kernel(uint64_t * r, const uint8_t * cin, size_t nr)
+{
+    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < nr;
+            k += (size_t) gridDim.x * blockDim.x)
+        r[k] += cin[k] & 1;
+}
+
 /* ---- host ---- */
 
 namespace {
@@ -257,10 +306,15 @@ struct thread_ctx {
     size_t cap_N = 0, cap_in = 0;
     uint64_t * h_out = nullptr; size_t cap_hout = 0;
     uint64_t * d_w = nullptr;
+    /* carries: (g, p) flags, incoming carries, CUB scratch */
+    uint8_t * d_gp = nullptr, * d_cin = nullptr;
+    void * d_cub = nullptr;
+    size_t cap_carry = 0, cap_cub = 0;
     ~thread_ctx() {
         if (!init) return;
         cudaSetDevice(pdev);
         cudaFree(d_a); cudaFree(d_A); cudaFree(d_B); cudaFree(d_out);
+        cudaFree(d_gp); cudaFree(d_cin); cudaFree(d_cub);
         cudaFree(d_w); cudaFreeHost(h_out);
         cudaStreamDestroy(stream);
     }
@@ -462,37 +516,74 @@ struct big_bufs {
 };
 }
 
+/* the transform buffers (not d_a: sgm_mul's inputs and result, which a
+ * large product of mul_dev may be working on) */
 static void free_cache(thread_ctx & c)
 {
-    cudaFree(c.d_A); cudaFree(c.d_B); cudaFree(c.d_out); cudaFree(c.d_a);
-    c.d_A = c.d_B = c.d_out = c.d_a = nullptr;
-    c.cap_N = c.cap_in = 0;
+    cudaFree(c.d_A); cudaFree(c.d_B); cudaFree(c.d_out);
+    c.d_A = c.d_B = c.d_out = nullptr;
+    c.cap_N = 0;
 }
 
-int sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
-        const uint64_t * b, size_t nb)
+/* d_r[0 .. nr) = the carries of d_out (nr coefficients); false if no
+ * memory for the scratch */
+static bool carries(thread_ctx & c, uint64_t * d_r, const uint64_t * d_out, size_t nr)
 {
-    const double t0 = now();
-    thread_ctx & c = ctx();
-    CK(cudaSetDevice(c.pdev));
+    if (nr > c.cap_carry) {
+        cudaFree(c.d_gp); cudaFree(c.d_cin);
+        c.d_gp = c.d_cin = nullptr;
+        c.cap_carry = 0;
+        if (cudaMalloc(&c.d_gp, nr) != cudaSuccess
+                || cudaMalloc(&c.d_cin, nr) != cudaSuccess) {
+            cudaGetLastError();
+            cudaFree(c.d_gp); cudaFree(c.d_cin);
+            c.d_gp = c.d_cin = nullptr;
+            return false;
+        }
+        c.cap_carry = nr;
+    }
+    size_t need = 0;
+    CK(cub::DeviceScan::ExclusiveScan(nullptr, need, c.d_gp, c.d_cin,
+                carry_op(), (uint8_t) 2, nr, c.stream));
+    if (need > c.cap_cub) {
+        cudaFree(c.d_cub);
+        c.d_cub = nullptr;
+        c.cap_cub = 0;
+        if (cudaMalloc(&c.d_cub, need) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        c.cap_cub = need;
+    }
+    const unsigned blocks = (unsigned) std::min<size_t>(8192, (nr + 255) / 256);
+    carry_local_kernel<<<blocks, 256, 0, c.stream>>>(d_r, c.d_gp, d_out, nr);
+    size_t have = c.cap_cub;
+    CK(cub::DeviceScan::ExclusiveScan(c.d_cub, have, c.d_gp, c.d_cin,
+                carry_op(), (uint8_t) 2, nr, c.stream));
+    carry_apply_kernel<<<blocks, 256, 0, c.stream>>>(d_r, c.d_cin, nr);
+    return true;
+}
+
+/* d_r[0 .. na+nb) = d_a * d_b, everything on the calling thread's GPU, in
+ * its stream. d_r must not overlap the inputs. If `sync`, waits for the
+ * result (needed when buffers of a large product are freed at the end).
+ * Returns false (d_r not written) if the GPU has no memory for it. */
+static bool mul_dev(thread_ctx & c, uint64_t * d_r, const uint64_t * d_a, size_t na,
+        const uint64_t * d_b, size_t nb)
+{
     const size_t nr = na + nb;
     int lg = 1;
     while (((size_t) 1 << lg) < nr) lg++;
     const size_t N = (size_t) 1 << lg;
-    const bool square = a == b && na == nb;
-    const auto cpu = [] {
-        std::lock_guard<std::mutex> g(S.lock);
-        S.cpu_calls++;
-        return 0;
-    };
+    const bool square = d_a == d_b && na == nb;
 
     big_bufs big;
-    uint64_t * d_A, * d_B, * d_out, * d_a, * h_out;
+    uint64_t * d_A, * d_B, * d_out;
     if (N >= CACHE_MAX_N) {
         /* wait until the products in progress on this GPU leave room
          * (one alone may always try) */
         state_t::gate_t & g = *S.gates.at(c.pdev);
-        const size_t bytes = (2 * NP * N + 3 * N + nr) * sizeof(uint64_t)
+        const size_t bytes = (2 * NP * N + 3 * N) * sizeof(uint64_t)
             + 2 * NP * (N / 2) * sizeof(uint64_t);  /* twiddles if new */
         {
             std::unique_lock<std::mutex> l(g.m);
@@ -505,10 +596,9 @@ int sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
         free_cache(c);
         if (!try_alloc(&big.d_A, NP * N * sizeof(uint64_t))
                 || (!square && !try_alloc(&big.d_B, NP * N * sizeof(uint64_t)))
-                || !try_alloc(&big.d_out, 3 * N * sizeof(uint64_t))
-                || !try_alloc(&big.d_a, nr * sizeof(uint64_t)))
-            return cpu();
-        d_A = big.d_A; d_B = big.d_B; d_out = big.d_out; d_a = big.d_a;
+                || !try_alloc(&big.d_out, 3 * N * sizeof(uint64_t)))
+            return false;
+        d_A = big.d_A; d_B = big.d_B; d_out = big.d_out;
     } else {
         if (N > c.cap_N) {
             cudaFree(c.d_A); cudaFree(c.d_B); cudaFree(c.d_out);
@@ -518,81 +608,121 @@ int sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
                     || !try_alloc(&c.d_B, NP * N * sizeof(uint64_t))
                     || !try_alloc(&c.d_out, 3 * N * sizeof(uint64_t))) {
                 free_cache(c);
-                return cpu();
+                return false;
             }
             c.cap_N = N;
         }
-        if (nr > c.cap_in) {
-            cudaFree(c.d_a);
-            c.d_a = nullptr;
-            c.cap_in = 0;
-            if (!try_alloc(&c.d_a, nr * sizeof(uint64_t))) {
-                free_cache(c);
-                return cpu();
-            }
-            c.cap_in = nr;
-        }
-        d_A = c.d_A; d_B = c.d_B; d_out = c.d_out; d_a = c.d_a;
+        d_A = c.d_A; d_B = c.d_B; d_out = c.d_out;
     }
-    /* the result on the host: pinned, kept by the thread */
-    if (3 * nr > c.cap_hout) {
-        cudaFreeHost(c.h_out);
-        c.h_out = nullptr;
-        c.cap_hout = 0;
-        if (cudaMallocHost(&c.h_out, 3 * nr * sizeof(uint64_t)) != cudaSuccess) {
-            cudaGetLastError();
-            c.h_out = nullptr;
-            return cpu();
-        }
-        c.cap_hout = 3 * nr;
-    }
-    h_out = c.h_out;
     const auto T = twiddles(lg);
-    if (!T.first) return cpu();
+    if (!T.first) return false;
     ninv_t ninv;
     for (int j = 0; j < NP; j++)
         ninv.v[j] = powmod_h(N % S.pr[j].p, S.pr[j].p - 2, S.pr[j].p);
 
-    CK(cudaMemcpyAsync(d_a, a, na * sizeof(uint64_t), cudaMemcpyHostToDevice, c.stream));
-    if (!square)
-        CK(cudaMemcpyAsync(d_a + na, b, nb * sizeof(uint64_t), cudaMemcpyHostToDevice, c.stream));
     transform(c.stream, d_A, d_a, na, lg, T.first);
     const unsigned blocks = (unsigned) std::min<size_t>(4096, (N + 255) / 256);
     const dim3 grid(blocks, NP);
     if (square) {
         pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_A, N);
     } else {
-        transform(c.stream, d_B, d_a + na, nb, lg, T.first);
+        transform(c.stream, d_B, d_b, nb, lg, T.first);
         pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_B, N);
     }
     for (size_t h = 1; h <= N / 2; h *= 2)
         dit_stage<<<dim3((unsigned) std::min<size_t>(4096, (N / 2 + 255) / 256), NP), 256, 0, c.stream>>>(d_A, N, h, T.second);
     crt_kernel<<<(unsigned) std::min<size_t>(8192, (nr + 255) / 256), 256, 0, c.stream>>>(d_out, d_A, N, nr, ninv);
     CK(cudaGetLastError());
-    CK(cudaMemcpyAsync(h_out, d_out, 3 * nr * sizeof(uint64_t), cudaMemcpyDeviceToHost, c.stream));
-    CK(cudaStreamSynchronize(c.stream));
+    if (!carries(c, d_r, d_out, nr))
+        return false;
+    CK(cudaGetLastError());
+    if (big.g)
+        CK(cudaStreamSynchronize(c.stream));    /* before its buffers go */
+    return true;
+}
 
-    /* r = sum of out[i] (3 limbs) * 2^(64 i) */
-    unsigned __int128 acc = 0;
-    for (size_t i = 0; i < nr; i++) {
-        acc += h_out[3 * i];
-        if (i >= 1) acc += h_out[3 * (i - 1) + 1];
-        if (i >= 2) acc += h_out[3 * (i - 2) + 2];
-        r[i] = (uint64_t) acc;
-        acc >>= 64;
+static int cpu_fallback()
+{
+    std::lock_guard<std::mutex> g(S.lock);
+    S.cpu_calls++;
+    return 0;
+}
+
+int sgm_mul(uint64_t * r, const uint64_t * a, size_t na,
+        const uint64_t * b, size_t nb)
+{
+    const double t0 = now();
+    thread_ctx & c = ctx();
+    CK(cudaSetDevice(c.pdev));
+    const size_t nr = na + nb;
+    const bool square = a == b && na == nb;
+
+    /* inputs and result on the device: kept by the thread, or for this
+     * product only when large */
+    uint64_t * d_io = nullptr;
+    bool own = false;
+    const size_t io = 2 * nr;
+    if (io > c.cap_in) {
+        if ((size_t) 1 << 21 <= nr) {
+            if (!try_alloc(&d_io, io * sizeof(uint64_t))) return cpu_fallback();
+            own = true;
+        } else {
+            cudaFree(c.d_a);
+            c.d_a = nullptr;
+            c.cap_in = 0;
+            if (!try_alloc(&c.d_a, io * sizeof(uint64_t))) return cpu_fallback();
+            c.cap_in = io;
+        }
     }
-    /* the product has nr limbs: nothing may be left over */
-    acc += h_out[3 * (nr - 1) + 1];
-    if (nr >= 2) acc += h_out[3 * (nr - 2) + 2];
-    acc += (unsigned __int128) h_out[3 * (nr - 1) + 2] << 64;
-    if (acc != 0) {
-        fprintf(stderr, "sqrt GPU: product overflows %zu limbs\n", nr);
-        abort();
+    if (!own) d_io = c.d_a;
+    struct freer { uint64_t * p; bool o; ~freer() { if (o) cudaFree(p); } } fr { d_io, own };
+
+    if (nr > c.cap_hout) {
+        cudaFreeHost(c.h_out);
+        c.h_out = nullptr;
+        c.cap_hout = 0;
+        if (cudaMallocHost(&c.h_out, nr * sizeof(uint64_t)) != cudaSuccess) {
+            cudaGetLastError();
+            c.h_out = nullptr;
+            return cpu_fallback();
+        }
+        c.cap_hout = nr;
     }
+    uint64_t * d_ia = d_io, * d_ib = d_io + na, * d_r = d_io + nr;
+    CK(cudaMemcpyAsync(d_ia, a, na * sizeof(uint64_t), cudaMemcpyHostToDevice, c.stream));
+    if (!square)
+        CK(cudaMemcpyAsync(d_ib, b, nb * sizeof(uint64_t), cudaMemcpyHostToDevice, c.stream));
+    if (!mul_dev(c, d_r, d_ia, na, square ? d_ia : d_ib, nb)) {
+        CK(cudaStreamSynchronize(c.stream));
+        return cpu_fallback();
+    }
+    CK(cudaMemcpyAsync(c.h_out, d_r, nr * sizeof(uint64_t), cudaMemcpyDeviceToHost, c.stream));
+    CK(cudaStreamSynchronize(c.stream));
+    memcpy(r, c.h_out, nr * sizeof(uint64_t));
     std::lock_guard<std::mutex> g(S.lock);
     S.calls++;
     S.seconds += now() - t0;
     return 1;
+}
+
+/* device-resident interface (sqrt_gpu_mul_dev.h) */
+int sgm_mul_dev(uint64_t * d_r, const uint64_t * d_a, size_t na,
+        const uint64_t * d_b, size_t nb)
+{
+    thread_ctx & c = ctx();
+    CK(cudaSetDevice(c.pdev));
+    if (!mul_dev(c, d_r, d_a, na, d_b, nb)) {
+        CK(cudaStreamSynchronize(c.stream));
+        return 0;
+    }
+    return 1;
+}
+
+cudaStream_t sgm_stream(void)
+{
+    thread_ctx & c = ctx();
+    CK(cudaSetDevice(c.pdev));
+    return c.stream;
 }
 
 int sgm_ngpu(void)
