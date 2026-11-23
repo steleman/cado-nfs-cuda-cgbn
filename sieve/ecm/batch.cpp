@@ -9,6 +9,7 @@
 
 #include "cado.h" // IWYU pragma: keep
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
@@ -860,9 +861,20 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
 
         cxx_mpz B, BB, L, M;
 
+        /* After the batch, the cofactor left has only primes above
+         * 2^batchlpb (the product has every prime of (lim, 2^batchlpb]
+         * that can divide a norm: those with a root of f, and those of
+         * its leading coefficient). With batchlpb >= lpb, they are all
+         * above 2^lpb, so a composite left in [2^(2 batchlpb), 2^batchmfb]
+         * can never give a relation; factor() would only fail on it (a
+         * c140 with batchmfb = mfb = 88: 7.9 million such candidates, 6450
+         * CPU seconds, 5 times the work unit). Keep only what can. */
+        unsigned int const bmfb = batchlpb[side] >= lpb[side]
+            ? std::min (batchmfb[side], lpb[side]) : batchmfb[side];
+
         mpz_ui_pow_ui(B, 2, batchlpb[side]);
         mpz_ui_pow_ui(L, 2, lpb[side]);
-        mpz_ui_pow_ui(M, 2, batchmfb[side]);
+        mpz_ui_pow_ui(M, 2, bmfb);
         mpz_mul(BB,B,B);
 
         /* The post-tree cofactor is useless. Therefore, we:
@@ -907,7 +919,7 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
                 double tt[3];
                 gpu_all = batch_gpu_smooth (keep.data (), c2.data (), temp.size (),
                         root_cb, (void *) batchP[side].x, lpb[side],
-                        batchlpb[side], batchmfb[side], tt);
+                        batchlpb[side], bmfb, tt);
                 if (gpu_all)
                     fprintf (out, "# batch GPU: product tree %.2fs, root %.2fs, remainder tree, leaves and decisions %.2fs\n",
                             tt[0], tt[1], tt[2]);
@@ -934,7 +946,7 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
             }
             keep.resize (temp.size ());
             if (!fits || !batch_gpu_classify (keep.data (), c2.data (),
-                        temp.size (), lpb[side], batchlpb[side], batchmfb[side]))
+                        temp.size (), lpb[side], batchlpb[side], bmfb))
                 keep.clear ();
         }
 #endif
