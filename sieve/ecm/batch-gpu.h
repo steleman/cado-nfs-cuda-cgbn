@@ -39,6 +39,36 @@ bool batch_gpu_smooth (uint8_t * keep, const uint64_t * c, size_t n,
         void (*root)(mpz_ptr, size_t, size_t, void *), void * arg,
         unsigned lpb, unsigned batchlpb, unsigned batchmfb, double * times);
 
+/* factor() on the GPU, one side at a time (batch.cpp): for each candidate
+ * the norm |F(a, b)| (coefficients and the result in nw limbs, two's
+ * complement: the host makes sure the norm fits), divided exactly by the
+ * cofactor (two limbs, 0 for none) and the special-q's primes on that
+ * side (up to 4), then trial divided by the small primes SP (with the
+ * cofactor). Out: n and cofac after that, the small primes found (with
+ * multiplicity, up to BGF_MAXSP), and a flag for items to redo on the
+ * CPU. False if the GPU cannot do it at all. */
+#define BGF_MAXSP_H 64
+struct bgf_side {
+    size_t n;
+    int nw, deg;
+    const uint64_t * coeffs;    /* (deg + 1) nw limbs */
+    const int64_t * a;
+    const uint64_t * b;
+    const uint64_t * cof;       /* 2 n */
+    const uint64_t * sq;        /* 4 n */
+    const uint8_t * nsq;        /* n */
+    const uint32_t * SP;
+    size_t nSP;
+};
+struct bgf_out {
+    uint64_t * N;       /* n nw */
+    uint64_t * C;       /* 2 n */
+    uint8_t * flag;     /* n */
+    uint32_t * sp;      /* n BGF_MAXSP_H */
+    uint16_t * nsp;     /* n */
+};
+bool batch_gpu_factor_side (bgf_side const & in, bgf_out & out);
+
 /* prime[i] = the BPSW verdict for c[i] (tests) */
 bool batch_gpu_bpsw (uint8_t * prime, const uint64_t * c, size_t n);
 

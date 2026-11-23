@@ -9,6 +9,7 @@
 
 #include "cado.h" // IWYU pragma: keep
 
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,8 @@
 
 #include <iterator>
 #include <list>
+#include <map>
+#include <mutex>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -47,10 +50,10 @@
 #include "utils_cxx.hpp"
 
 #ifdef HAVE_CUDA
-#include <mutex>
 #include "sqrt_gpu_mul.h"
 #include "sqrt_gpu_mpz.hpp"
 #include "batch-gpu.h"
+#include "facul-gpu.hpp"
 #endif
 
 /* GPU products for the batch cofactorization: the product and remainder
@@ -1325,6 +1328,208 @@ factor_one (
     return rel;
 }
 
+/* The factoring methods of factor() (and of its GPU path, whose chains are
+ * cached by the address of the method list): built once per process and
+ * number of curves (with 50 curves this takes about 0.08 s, once per las
+ * process, i.e. per workunit). */
+static std::vector<facul_method> const & cached_methods (int ncurves)
+{
+    static std::mutex mx;
+    static std::map<int, std::vector<facul_method>> by_nc;
+    std::lock_guard<std::mutex> const g (mx);
+    auto & ms = by_nc[ncurves];
+    if (ms.empty ())
+        for (auto const & mp : facul_strategy_oneside::default_strategy (ncurves))
+            ms.emplace_back (mp);
+    return ms;
+}
+
+#ifdef HAVE_CUDA
+/* factor() on the GPU: for each candidate and side, the norm, its exact
+ * division by the cofactor and the special-q, the trial division by the
+ * small primes (batch-gpu.cu, batch_gpu_factor_side), then the cofactors
+ * left: below B^2 a prime, else a facul chain of the same methods as
+ * factor_simple_minded on the GPU (facul-gpu, below 2^126). A candidate
+ * whose sides all end smooth gets its relation here; every other one
+ * (not smooth, too large, anything the GPU could not settle) is left to
+ * factor_one on the CPU, so that the output (relations and messages) is
+ * the CPU's. need_cpu[i] says which. */
+static void factor_gpu (
+        std::vector<std::pair<special_q const *, cofac_candidate const *>> const & todo,
+        cxx_cado_poly const & cpoly,
+        std::vector<unsigned long> const & B,
+        std::vector<unsigned int> const & lpb,
+        std::vector<std::vector<unsigned long>> const & SP,
+        int ncurves,
+        std::vector<std::optional<relation>> & res,
+        std::vector<char> & need_cpu,
+        FILE * out)
+{
+    int const nsides = cpoly.nsides ();
+    size_t const n = todo.size ();
+    facul_gpu * fg = facul_gpu::get ();
+    if (!fg || nsides > 2) return;
+
+    /* the methods, kept for the process: the GPU chains are cached by the
+     * address of their method list */
+    static std::mutex mx;
+    static std::map<std::pair<int, int>, std::vector<facul_method_side>> sides_by;
+    std::vector<int> chain (nsides, -1);
+    double const tc = wct_seconds ();
+    auto const & ms = cached_methods (ncurves);
+    {
+        std::lock_guard<std::mutex> const g (mx);
+        for (int side = 0 ; side < nsides ; side++) {
+            auto & v = sides_by[{ncurves, side}];
+            if (v.empty ()) {
+                for (auto const & m : ms) v.emplace_back (&m, side);
+                facul_method_side::fix_is_last (v);
+            }
+            double const Bd = (double) B[side];
+            chain[side] = fg->chain (v, side, lpb[side], Bd * Bd, Bd * Bd * Bd);
+            if (chain[side] < 0) return;
+        }
+    }
+
+    double const t0 = wct_seconds ();
+    if (getenv ("CADO_BATCH_GPU_VERBOSE"))
+        fprintf (out, "# batch GPU: chains took wct %.2fs\n", t0 - tc);
+    std::vector<char> cpu (n, 0);
+    /* per candidate and side: the primes found so far */
+    std::vector<std::vector<std::vector<cxx_mpz>>> primes (n,
+            std::vector<std::vector<cxx_mpz>> (nsides));
+    /* facul jobs: (candidate, side) */
+    std::vector<fgpu_job> jobs;
+    std::vector<std::pair<size_t, int>> job_of;
+
+    for (int side = 0 ; side < nsides ; side++) {
+        double const BB = (double) B[side] * (double) B[side];
+        int const deg = cpoly[side]->deg;
+        /* the size of the norms */
+        size_t cbits = 0, abits = 1;
+        for (int k = 0 ; k <= deg ; k++)
+            cbits = std::max (cbits, mpz_sizeinbase (mpz_poly_coeff_const (cpoly[side], k), 2));
+        for (auto const & t : todo) {
+            uint64_t const aa = t.second->a < 0 ? (uint64_t) -(t.second->a + 1) + 1 : (uint64_t) t.second->a;
+            abits = std::max<size_t> (abits, 64 - __builtin_clzll (aa | 1));
+            abits = std::max<size_t> (abits, 64 - __builtin_clzll (t.second->b | 1));
+        }
+        size_t const nbits = cbits + deg * abits + 4 + 2;
+        int const nw = (int) ((nbits + 63) / 64);
+        if (nw > 16 || (SP[side].size () && SP[side].back () >> 32)) return;
+
+        std::vector<uint64_t> coeffs ((deg + 1) * nw, 0);
+        for (int k = 0 ; k <= deg ; k++) {
+            mpz_srcptr c = mpz_poly_coeff_const (cpoly[side], k);
+            uint64_t * w = coeffs.data () + k * nw;
+            for (size_t i = 0 ; i < mpz_size (c) && i < (size_t) nw ; i++)
+                w[i] = mpz_getlimbn (c, i);
+            if (mpz_sgn (c) < 0) {
+                /* two's complement */
+                uint64_t carry = 1;
+                for (int i = 0 ; i < nw ; i++) {
+                    w[i] = ~w[i] + carry;
+                    carry = (carry && w[i] == 0);
+                }
+            }
+        }
+        std::vector<int64_t> av (n);
+        std::vector<uint64_t> bv (n), cof (2 * n, 0), sq (4 * n, 0);
+        std::vector<uint8_t> nsq (n, 0);
+        for (size_t i = 0 ; i < n ; i++) {
+            auto const & C = *todo[i].second;
+            auto const & q = *todo[i].first;
+            av[i] = C.a;
+            bv[i] = C.b;
+            cxx_mpz const & c = C.cofactor[side];
+            if (mpz_sizeinbase (c, 2) > 128 || mpz_sgn (c) < 0) cpu[i] = 1;
+            else {
+                cof[2 * i] = mpz_getlimbn (c, 0);
+                cof[2 * i + 1] = mpz_size (c) > 1 ? mpz_getlimbn (c, 1) : 0;
+            }
+            if (q.side == side) {
+                if (q.prime_factors.size () > 4) cpu[i] = 1;
+                else {
+                    nsq[i] = (uint8_t) q.prime_factors.size ();
+                    for (size_t j = 0 ; j < q.prime_factors.size () ; j++)
+                        sq[4 * i + j] = q.prime_factors[j];
+                }
+            }
+        }
+        std::vector<uint32_t> sp32 (SP[side].begin (), SP[side].end ());
+        std::vector<uint64_t> N (n * nw), Cr (2 * n);
+        std::vector<uint8_t> flag (n);
+        std::vector<uint32_t> spl (n * BGF_MAXSP_H);
+        std::vector<uint16_t> nsp (n);
+        bgf_side in { n, nw, deg, coeffs.data (), av.data (), bv.data (),
+            cof.data (), sq.data (), nsq.data (), sp32.data (), sp32.size () };
+        bgf_out o { N.data (), Cr.data (), flag.data (), spl.data (), nsp.data () };
+        if (!batch_gpu_factor_side (in, o)) return;
+
+        cxx_mpz v;
+        size_t why_flag = 0, why_fit = 0;
+        for (size_t i = 0 ; i < n ; i++) {
+            if (cpu[i]) continue;
+            if (flag[i]) { cpu[i] = 1; why_flag++; continue; }
+            auto & pr = primes[i][side];
+            for (unsigned j = 0 ; j < nsp[i] ; j++)
+                pr.emplace_back ((unsigned long) spl[i * BGF_MAXSP_H + j]);
+            for (int which = 0 ; which < 2 && !cpu[i] ; which++) {
+                if (which == 0) mpz_import (v, nw, -1, 8, 0, 0, &N[i * nw]);
+                else mpz_import (v, 2, -1, 8, 0, 0, &Cr[2 * i]);
+                if (mpz_cmp_ui (v, 1) <= 0) continue;
+                if (mpz_cmp_d (v, BB) < 0) { pr.push_back (v); continue; }
+                if (!facul_gpu::fits (v)) { cpu[i] = 1; why_fit++; continue; }
+                jobs.push_back (facul_gpu::make_job (v, chain[side]));
+                job_of.emplace_back (i, side);
+            }
+            auto const & q = *todo[i].first;
+            if (q.side == side)
+                for (auto f : q.prime_factors) {
+                    cxx_mpz z;
+                    mpz_set_uint64 (z, f);
+                    pr.push_back (z);
+                }
+        }
+        if (getenv ("CADO_BATCH_GPU_VERBOSE"))
+            fprintf (stderr, "# factor GPU side %d: nw %d, %zu flagged, %zu too large for facul\n",
+                    side, nw, why_flag, why_fit);
+    }
+
+    std::vector<fgpu_result> rr;
+    fg->run (jobs, rr);
+    for (size_t k = 0 ; k < jobs.size () ; k++) {
+        auto const [i, side] = job_of[k];
+        if (rr[k].status != FGPU_SMOOTH) { cpu[i] = 1; continue; }
+        for (int j = 0 ; j < rr[k].nprimes ; j++)
+            primes[i][side].push_back (facul_gpu::prime (rr[k], j));
+    }
+
+    double const t1 = wct_seconds ();
+    size_t done = 0;
+    /* the relations (the roots on the algebraic side cost an inverse each:
+     * in parallel, as factor_one runs) */
+#ifdef HAVE_OPENMP
+#pragma omp parallel for schedule(dynamic, 64) reduction(+:done)
+#endif
+    for (size_t i = 0 ; i < n ; i++) {
+        if (cpu[i]) continue;
+        auto const & C = *todo[i].second;
+        relation rel (C.a, C.b);
+        for (int side = 0 ; side < (int) std::min (rel.sides.size (), (size_t) nsides) ; side++)
+            for (auto const & z : primes[i][side])
+                rel.add (side, z, 0);
+        rel.compress ();
+        res[i] = std::move (rel);
+        need_cpu[i] = 0;
+        done++;
+    }
+    fprintf (out, "# batch GPU: factored %zu of %zu candidates in %.2fs (GPU %.2fs, relations %.2fs; %zu facul jobs), the other %zu on the CPU\n",
+            done, n, wct_seconds () - t0, t1 - t0, wct_seconds () - t1,
+            jobs.size (), n - done);
+}
+#endif
+
 /* Given the survivors of a bunch of special-q's, all of them bi-smooth
  * as far as the product tree is concerned, return the relations, grouped
  * by special-q as on input (special-q's that yield no relation are kept,
@@ -1381,9 +1586,7 @@ factor (std::list<std::pair<special_q, std::list<cofac_candidate>>> const & L,
   /* this creates the factoring methods (and B1-adapted addition chains)
    * from the parameters that are given in the default strategy
    */
-  std::vector<facul_method> methods;
-  for(auto const & mp : facul_strategy_oneside::default_strategy (ncurves))
-      methods.emplace_back(mp);
+  std::vector<facul_method> const & methods = cached_methods (ncurves);
 
   /* Flatten the input. Each candidate needs the special-q it came from,
    * since the special-q divides the norm on its own side.
@@ -1413,13 +1616,57 @@ factor (std::list<std::pair<special_q, std::list<cofac_candidate>>> const & L,
    * early or go through the whole method list varies a lot. Hence
    * dynamic scheduling, one candidate at a time.
    */
+  if (getenv ("CADO_BATCH_GPU_VERBOSE"))
+      fprintf (out, "# batch: factor() setup took wct %.2fs\n", wct_seconds () - wct);
+  std::vector<char> need_cpu (todo.size (), 1);
+#ifdef HAVE_CUDA
+  {
+      /* off by default for now: the GPU ECM of the twisted Edwards
+       * curves (MONTYTWED12) follows a Montgomery PRAC chain where the
+       * CPU runs the mishmash Edwards bytecode; they agree except when a
+       * chain degenerates modulo one prime (tiny cofactors: the d20
+       * one-sided batch test gets one relation more). On with
+       * CADO_BATCH_GPU_FACTOR=1. */
+      const char * e = getenv ("CADO_BATCH_GPU_FACTOR");
+      batch_gpu_init ();
+      if (batch_gpu_on && recomp_norm && e && e[0] == '1')
+          factor_gpu (todo, cpoly, B, lpb, SP, ncurves, res, need_cpu, out);
+  }
+#endif
+  std::vector<size_t> check_bad;
+  double const t_cpu = wct_seconds ();
 #ifdef HAVE_OPENMP
 #pragma omp parallel for schedule(dynamic)
 #endif
-  for (size_t i = 0 ; i < todo.size() ; i++)
-      res[i] = factor_one (*todo[i].second, cpoly, *todo[i].first,
-              B, batchlpb, lpb, out, methods,
-              SP, recomp_norm);
+  for (size_t i = 0 ; i < todo.size() ; i++) {
+      if (need_cpu[i]) {
+          res[i] = factor_one (*todo[i].second, cpoly, *todo[i].first,
+                  B, batchlpb, lpb, out, methods,
+                  SP, recomp_norm);
+      } else if (batch_gpu_check) {
+          /* the GPU's relation against the CPU's (the CPU's messages
+           * go to /dev/null-like nowhere: we only compare) */
+          auto ref = factor_one (*todo[i].second, cpoly, *todo[i].first,
+                  B, batchlpb, lpb, out, methods, SP, recomp_norm);
+          bool same = ref.has_value () && res[i].has_value ()
+              && ref->sides.size () == res[i]->sides.size ();
+          for (size_t sd = 0 ; same && sd < ref->sides.size () ; sd++)
+              same = ref->sides[sd] == res[i]->sides[sd];
+          if (!same) {
+#ifdef HAVE_OPENMP
+#pragma omp critical
+#endif
+              check_bad.push_back (i);
+          }
+      }
+  }
+  if (getenv ("CADO_BATCH_GPU_VERBOSE"))
+      fprintf (out, "# batch: factor_one on the CPU took wct %.2fs\n", wct_seconds () - t_cpu);
+  if (!check_bad.empty ()) {
+      fprintf (stderr, "batch GPU check: %zu relations of factor() differ from the CPU's (first: candidate %zu, a=%" PRId64 ")\n",
+              check_bad.size (), check_bad[0], todo[check_bad[0]].second->a);
+      abort ();
+  }
 
   add_openmp_subtimings(extra_time);
 

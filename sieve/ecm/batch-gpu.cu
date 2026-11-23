@@ -958,6 +958,282 @@ bool batch_gpu_smooth (uint8_t * keep, const uint64_t * c, size_t n,
     return true;
 }
 
+/* ---- factor(): norms, exact divisions, trial division ----
+ * One item = one candidate on one side. In fixed-width arithmetic of NW
+ * limbs (two's complement for the norm, which the host sizes).
+ *   norm = |F(a, b)| (homogeneous Horner, modulo 2^(64 NW))
+ *   n = norm / cofac / (the special-q's primes on its side), exact
+ *   trial division of n and cofac by the small primes SP
+ * The rest (the cofactors left, the facul chains) is the host's: see
+ * batch.cpp. Any item that does not fit (an even divisor, a division that
+ * is not exact, too many small primes) is flagged for the CPU. */
+
+#define BGF_MAXNW 16
+#define BGF_MAXD 32     /* distinct small primes per item */
+#define BGF_MAXSP 64    /* small primes with multiplicity */
+
+__device__ __forceinline__ uint64_t inv64(uint64_t d)
+{
+    uint64_t x = d;
+    for (int i = 0; i < 6; i++) x *= 2 - d * x;
+    return x;
+}
+
+/* x = x * m mod 2^(64 nw), m unsigned */
+__device__ void mul1_mod(uint64_t * x, int nw, uint64_t m)
+{
+    unsigned __int128 c = 0;
+    for (int i = 0; i < nw; i++) {
+        c += (unsigned __int128) x[i] * m;
+        x[i] = (uint64_t) c;
+        c >>= 64;
+    }
+}
+__device__ void neg_mod(uint64_t * x, int nw)
+{
+    uint64_t c = 1;
+    for (int i = 0; i < nw; i++) {
+        const uint64_t v = ~x[i] + c;
+        c = (c && v == 0) ? 1 : 0;
+        x[i] = v;
+    }
+}
+__device__ void add_mod(uint64_t * x, const uint64_t * y, int nw)
+{
+    uint64_t c = 0;
+    for (int i = 0; i < nw; i++) {
+        const uint64_t s1 = x[i] + y[i];
+        const uint64_t c1 = s1 < x[i];
+        const uint64_t s2 = s1 + c;
+        c = c1 | (s2 < s1);
+        x[i] = s2;
+    }
+}
+
+/* q = n / d exactly for odd d of two limbs (d1 may be 0), n of nw limbs;
+ * false (n unchanged) if d does not divide n. Limb by limb from the bottom
+ * (Hensel): q_i = r_i d^-1 mod 2^64, r -= q_i d 2^(64 i); d divides n iff
+ * r ends at 0 with no borrow out. */
+__device__ bool divexact2(uint64_t * n, int nw, uint64_t d0, uint64_t d1)
+{
+    const uint64_t i0 = inv64(d0);
+    uint64_t r[BGF_MAXNW], q[BGF_MAXNW];
+    for (int i = 0; i < nw; i++) r[i] = n[i];
+    uint64_t out_borrow = 0;
+    for (int i = 0; i < nw; i++) {
+        const uint64_t qi = r[i] * i0;
+        q[i] = qi;
+        /* r -= qi (d0 + d1 2^64) 2^(64 i): the product has 3 limbs */
+        const unsigned __int128 p0 = (unsigned __int128) qi * d0;
+        const unsigned __int128 p1 = (unsigned __int128) qi * d1 + (uint64_t) (p0 >> 64);
+        const uint64_t pl[3] = { (uint64_t) p0, (uint64_t) p1, (uint64_t) (p1 >> 64) };
+        uint64_t borrow = 0;
+        for (int k = i; k < nw; k++) {
+            const uint64_t sub = (k - i < 3) ? pl[k - i] : 0;
+            const uint64_t x = r[k];
+            const uint64_t y = x - sub;
+            const uint64_t b1 = x < sub;
+            const uint64_t z = y - borrow;
+            const uint64_t b2 = y < borrow;
+            r[k] = z;
+            borrow = b1 | b2;
+            if (k - i >= 2 && !borrow) break;
+        }
+        /* the part of the product above the nw limbs */
+        for (int k = nw; k < i + 3; k++)
+            if (pl[k - i]) out_borrow = 1;
+        out_borrow |= borrow;
+    }
+    if (out_borrow) return false;
+    for (int i = 0; i < nw; i++) if (r[i]) return false;
+    for (int i = 0; i < nw; i++) n[i] = q[i];
+    return true;
+}
+
+/* n mod p, p < 2^32, mu = floor((2^64 - 1) / p) */
+__device__ __forceinline__ uint32_t mod32(const uint64_t * n, int nw, uint32_t p, uint64_t mu)
+{
+    uint64_t r = 0;
+    for (int i = nw - 1; i >= 0; i--) {
+        for (int h = 1; h >= 0; h--) {
+            const uint64_t x = (r << 32) | (uint32_t) (n[i] >> (32 * h));
+            uint64_t q = __umul64hi(x, mu);
+            uint64_t t = x - q * p;
+            while (t >= p) t -= p;
+            r = t;
+        }
+    }
+    return (uint32_t) r;
+}
+
+/* divide n (nw limbs) by p once, p odd, p | n */
+__device__ void divexact1(uint64_t * n, int nw, uint64_t p)
+{
+    const uint64_t inv = inv64(p);
+    uint64_t c = 0;
+    for (int i = 0; i < nw; i++) {
+        const uint64_t s = n[i];
+        const uint64_t x = s - c;
+        const uint64_t cc = s < c;
+        const uint64_t q = x * inv;
+        n[i] = q;
+        c = __umul64hi(q, p) + cc;
+    }
+}
+
+/* norms and exact divisions; thread per item */
+__global__ void bgf_norm_kernel(uint64_t * N, uint64_t * C, uint8_t * flag,
+        const uint64_t * coeffs, int deg, int nw, const int64_t * A,
+        const uint64_t * Bv, const uint64_t * cof, const uint64_t * sq,
+        const uint8_t * nsq, size_t n)
+{
+    for (size_t it = (size_t) blockIdx.x * blockDim.x + threadIdx.x; it < n;
+            it += (size_t) gridDim.x * blockDim.x) {
+        const int64_t a = A[it];
+        const uint64_t b = Bv[it];
+        const uint64_t aa = a < 0 ? (uint64_t) -(a + 1) + 1 : (uint64_t) a;
+        uint64_t acc[BGF_MAXNW], t[BGF_MAXNW];
+        for (int i = 0; i < nw; i++) acc[i] = coeffs[deg * nw + i];
+        for (int k = deg - 1; k >= 0; k--) {
+            /* acc = acc a + c_k b^(deg - k) */
+            mul1_mod(acc, nw, aa);
+            if (a < 0) neg_mod(acc, nw);
+            for (int i = 0; i < nw; i++) t[i] = coeffs[k * nw + i];
+            for (int e = 0; e < deg - k; e++) mul1_mod(t, nw, b);
+            add_mod(acc, t, nw);
+        }
+        if (acc[nw - 1] >> 63) neg_mod(acc, nw);
+        uint8_t f = 0;
+        const uint64_t c0 = cof[2 * it], c1 = cof[2 * it + 1];
+        if (c0 | c1) {
+            if (!(c0 & 1) || !divexact2(acc, nw, c0, c1)) f = 1;
+            C[2 * it] = c0;
+            C[2 * it + 1] = c1;
+        } else {
+            C[2 * it] = 1;
+            C[2 * it + 1] = 0;
+        }
+        for (int j = 0; j < nsq[it] && !f; j++) {
+            const uint64_t qf = sq[4 * it + j];
+            if (!(qf & 1) || !divexact2(acc, nw, qf, 0)) f = 1;
+        }
+        for (int i = 0; i < nw; i++) N[it * nw + i] = acc[i];
+        flag[it] = f;
+    }
+}
+
+/* which small primes divide n or cofac; block per item */
+__global__ void bgf_detect_kernel(uint32_t * dl, uint32_t * dcnt, uint8_t * flag,
+        const uint64_t * N, const uint64_t * C, int nw, const uint32_t * SP,
+        const uint64_t * MU, size_t nsp, size_t n)
+{
+    for (size_t it = blockIdx.x; it < n; it += gridDim.x) {
+        if (flag[it]) continue;
+        const uint64_t * x = N + it * nw;
+        const uint64_t * c = C + 2 * it;
+        for (size_t k = threadIdx.x; k < nsp; k += blockDim.x) {
+            const uint32_t p = SP[k];
+            const uint64_t mu = MU[k];
+            if (mod32(x, nw, p, mu) == 0 || mod32(c, 2, p, mu) == 0) {
+                const uint32_t slot = atomicAdd(dcnt + it, 1u);
+                if (slot < BGF_MAXD) dl[it * BGF_MAXD + slot] = p;
+            }
+        }
+    }
+}
+
+/* divide them out, with multiplicity; thread per item */
+__global__ void bgf_divide_kernel(uint32_t * sp, uint16_t * nsp, uint8_t * flag,
+        uint64_t * N, uint64_t * C, int nw, const uint32_t * dl, const uint32_t * dcnt,
+        size_t n)
+{
+    for (size_t it = (size_t) blockIdx.x * blockDim.x + threadIdx.x; it < n;
+            it += (size_t) gridDim.x * blockDim.x) {
+        if (flag[it]) continue;
+        const uint32_t nd = dcnt[it];
+        if (nd > BGF_MAXD) { flag[it] = 1; continue; }
+        uint64_t * x = N + it * nw;
+        uint64_t * c = C + 2 * it;
+        int k = 0;
+        bool over = false;
+        for (uint32_t j = 0; j < nd && !over; j++) {
+            const uint32_t p = dl[it * BGF_MAXD + j];
+            const uint64_t mu = (~(uint64_t) 0) / p;
+            for (int which = 0; which < 2 && !over; which++) {
+                uint64_t * v = which ? c : x;
+                const int w = which ? 2 : nw;
+                while (mod32(v, w, p, mu) == 0) {
+                    /* v = 0 cannot happen here: v >= 1 */
+                    if (p == 2) {
+                        for (int i = 0; i < w; i++)
+                            v[i] = (v[i] >> 1) | (i + 1 < w ? v[i + 1] << 63 : 0);
+                    } else {
+                        divexact1(v, w, p);
+                    }
+                    if (k >= BGF_MAXSP) { over = true; break; }
+                    sp[it * BGF_MAXSP + k++] = p;
+                }
+            }
+        }
+        if (over) flag[it] = 1;
+        nsp[it] = (uint16_t) k;
+    }
+}
+
+bool batch_gpu_factor_side (bgf_side const & in, bgf_out & out)
+{
+    const size_t n = in.n;
+    if (n == 0) return true;
+    if (in.nw < 1 || in.nw > BGF_MAXNW) return false;
+    cudaStream_t st = sgm_stream();
+    const int nw = in.nw;
+    dbuf dco, da, db, dcof, dsq, dnsq, dSP, dMU, dN, dC, dflag, ddl, ddcnt, dsp, dnsp;
+    uint64_t * co = dco.get<uint64_t>((in.deg + 1) * nw);
+    int64_t * a = da.get<int64_t>(n);
+    uint64_t * b = db.get<uint64_t>(n);
+    uint64_t * cof = dcof.get<uint64_t>(2 * n);
+    uint64_t * sq = dsq.get<uint64_t>(4 * n);
+    uint8_t * nsq = dnsq.get<uint8_t>(n);
+    uint32_t * SP = dSP.get<uint32_t>(std::max<size_t>(1, in.nSP));
+    uint64_t * MU = dMU.get<uint64_t>(std::max<size_t>(1, in.nSP));
+    uint64_t * N = dN.get<uint64_t>(n * nw);
+    uint64_t * C = dC.get<uint64_t>(2 * n);
+    uint8_t * flag = dflag.get<uint8_t>(n);
+    uint32_t * dl = ddl.get<uint32_t>(n * BGF_MAXD);
+    uint32_t * dcnt = ddcnt.get<uint32_t>(n);
+    uint32_t * sp = dsp.get<uint32_t>(n * BGF_MAXSP);
+    uint16_t * nsp = dnsp.get<uint16_t>(n);
+    if (!co || !a || !b || !cof || !sq || !nsq || !SP || !MU || !N || !C || !flag
+            || !dl || !dcnt || !sp || !nsp)
+        return false;
+    std::vector<uint64_t> mu(in.nSP);
+    for (size_t k = 0; k < in.nSP; k++) mu[k] = (~(uint64_t) 0) / in.SP[k];
+    CK(cudaMemcpyAsync(co, in.coeffs, (in.deg + 1) * nw * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(a, in.a, n * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(b, in.b, n * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(cof, in.cof, 2 * n * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(sq, in.sq, 4 * n * 8, cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(nsq, in.nsq, n, cudaMemcpyHostToDevice, st));
+    if (in.nSP) {
+        CK(cudaMemcpyAsync(SP, in.SP, in.nSP * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(MU, mu.data(), in.nSP * 8, cudaMemcpyHostToDevice, st));
+    }
+    CK(cudaMemsetAsync(dcnt, 0, n * 4, st));
+    bgf_norm_kernel<<<blocks_for(n), 128, 0, st>>>(N, C, flag, co, in.deg, nw, a, b,
+            cof, sq, nsq, n);
+    bgf_detect_kernel<<<(unsigned) std::min<size_t>(n, 65535), 256, 0, st>>>(dl, dcnt,
+            flag, N, C, nw, SP, MU, in.nSP, n);
+    bgf_divide_kernel<<<blocks_for(n), 128, 0, st>>>(sp, nsp, flag, N, C, nw, dl, dcnt, n);
+    CK(cudaGetLastError());
+    CK(cudaMemcpyAsync(out.N, N, n * nw * 8, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out.C, C, 2 * n * 8, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out.flag, flag, n, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out.sp, sp, n * BGF_MAXSP * 4, cudaMemcpyDeviceToHost, st));
+    CK(cudaMemcpyAsync(out.nsp, nsp, n * 2, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return true;
+}
+
 /* test entry point: GMP-compatible BPSW on 2-limb inputs */
 __global__ void bpsw_test_kernel(uint8_t * out, const uint64_t * c, size_t n)
 {

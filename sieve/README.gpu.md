@@ -758,6 +758,29 @@ side 1 3.42 s -> 0.40 s, side 0 5.55 s -> 0.37 s (it was below the product
 threshold, so on GMP); the 20 894 relations are identical. `factor()`
 (0.26 s wall, 2.4 s CPU on 16 threads) is next.
 
+`factor()` on the GPU (`CADO_BATCH_GPU_FACTOR=1`, off by default for now):
+per candidate and side, the norm |F(a, b)| in fixed-width two's complement
+(Horner), its exact division by the cofactor and the special-q's primes
+(Hensel, limb by limb), the trial division by the small primes (a block
+per item, Barrett per prime), then the cofactors left: below B^2 a prime,
+else the facul chain of the same methods as `factor_simple_minded` on the
+GPU cofactorization engine (below 2^126). Candidates that end smooth on
+every side get their relation (assembled in parallel); all others go to
+`factor_one` on the CPU, so the messages are the CPU's. c140 run above:
+20 851 of 20 896 candidates on the GPU, the same 20 894 relations, every
+GPU relation equal to the CPU's (`CADO_BATCH_GPU_CHECK=1`); `factor()`
+0.27 s -> 0.25 s wall, 2.41 s -> 0.38 s CPU (with the method list built
+once per process, shared by both paths).
+
+Why off by default: the GPU engine runs the ECM stage 1 of the twisted
+Edwards curves (MONTYTWED12) with a Montgomery PRAC chain for the same
+multiplier, where the CPU runs the mishmash Edwards bytecode. Both reach
+the same point, but when the chain degenerates modulo one prime (tiny
+cofactors with smooth group orders) they differ: 138553 = 349 * 397 is
+split by the GPU's B1 = 315 curve and not by the CPU's, and the d20
+one-sided batch test gets one relation more. The same holds for las's GPU
+cofactorization. To be fixed by running the mishmash bytecode on the GPU.
+
 Checks: the batched products in `sqrt_gpu_mul_test` (113 333 products of
 11 shapes, strides, all-ones and leading-zero operands: 0 wrong);
 `batch_gpu_bench` from 1 to 200 000 candidates, L = 24 to 30, two seeds:
