@@ -4960,16 +4960,17 @@ class PurgeTask(Task):
             excess = stats[3]
             self.logger.info("Not enough relations")
             if not after_filter_galois:
-                self.request_more_relations(nunique, excess)
+                self.request_more_relations(nunique, excess, stats[1])
             else:
-                self.request_more_relations(input_nrels, excess)
+                self.request_more_relations(input_nrels, excess, stats[1])
         self.logger.debug("Exit PurgeTask.run(" + self.name + ")")
         return True
 
-    def request_more_relations(self, nunique, excess):
+    def request_more_relations(self, nunique, excess, nprimes_left=None):
         r"""
-        Given 'nunique' relations and an excess of 'excess',
-        estimate how many new (unique) relations we need.
+        Given 'nunique' relations and an excess of 'excess', with
+        'nprimes_left' primes left after the purge, estimate how many new
+        (unique) relations we need.
         """
 
         add_ratio = self.params["add_ratio"]
@@ -4981,10 +4982,17 @@ class PurgeTask(Task):
         target = 0
         required_excess = self.params["required_excess"]
         if required_excess > 0.0:
-            # we might need more relations due to required_excess
-            nprimes = nunique - excess  # correct whatever the sign of excess
-            # we have nprimes ideals, and we want an excess of at least
-            # required_excess * nprimes
+            # we might need more relations due to required_excess.
+            # purge checks excess / ncols against required_excess, with
+            # ncols the primes left after the purge, not the primes of
+            # the whole input (nunique - excess, 4-5x more at a c140:
+            # with the slope below, that asked for 19.6M more unique
+            # relations where about 7M were needed).
+            if nprimes_left is not None:
+                nprimes = nprimes_left
+            else:
+                nprimes = nunique - excess
+            # we want an excess of at least required_excess * nprimes
             target = int(required_excess * nprimes)
         # if the excess is short, we need at least that many new relations
         if excess < target:
@@ -4998,8 +5006,11 @@ class PurgeTask(Task):
             pn, pe = (int(x) for x in prev.split(","))
             if nunique > pn and excess > pe and excess < target:
                 slope = (nunique - pn) / (excess - pe)
+                # never more than 15% at once from the extrapolation:
+                # another filtering round costs less than oversieving
                 additional = max(additional,
-                                 int(1.1 * slope * (target - excess)))
+                                 min(int(1.1 * slope * (target - excess)),
+                                     int(0.15 * nunique)))
         self.state["excess_history"] = "%d,%d" % (nunique, excess)
         # Always request at least 10k more
         additional = max(additional, 10000)
