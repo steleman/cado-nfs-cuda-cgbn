@@ -767,7 +767,7 @@ below B^2 a prime, else the facul chain of the same methods as
 `factor_simple_minded` on the GPU cofactorization engine (below 2^126).
 Candidates that end smooth on every side get their relation (assembled in
 parallel); all others go to `factor_one` on the CPU, so the messages are
-the CPU's. c140 run above: 19 612 of 20 896 candidates on the GPU, the same
+the CPU's. c140 run above: 20 851 of 20 896 candidates on the GPU, the same
 20 894 relations, every GPU relation equal to the CPU's
 (`CADO_BATCH_GPU_CHECK=1`); `factor()` CPU time 2.41 s -> 0.4 s.
 
@@ -795,17 +795,31 @@ degenerate cases: 1548 differences in 465 704 CPU splits (primes of 8 to
   everything it inverts or tests: for n coprime to K the CPU's values mod
   n are these rationals mod n; an n sharing a prime with K (at most 4.8
   kbit per method) goes back to the CPU.
-- ECM stage 2: the GPU normalizes the baby points and multiplies the
-  giant points' Z in step by step, `ecm_stage2` brings every point to a
-  common Z first. With all Z units mod n both r are equal up to a unit; a
-  job where some Z is not a unit (stage 2 meeting a point at infinity mod
-  a prime) now goes back to the CPU. (Handling it on the GPU without
-  common_z gave 6 differences in 869 256 splits: not kept.)
+- ECM stage 2: `ecm_stage2` brings every point to a common Z
+  (`common_z`, all the points at once) and then multiplies the pair terms.
+  The GPU computes r = X_1P * (product of all the Z) * prod (X_v Z_u -
+  X_u Z_v) instead: prime by prime it is 0 modulo the same primes as the
+  CPU's at every backtracking check, and the CPU's r times a unit modulo
+  each p^k || n (a job where a prime of a Z divides n twice goes back to
+  the CPU). That needs the CPU's points, not only the same multiples: a
+  Montgomery dadd whose difference is the 2-torsion point (0 :: Z) or the
+  point at infinity mod p gives a wrong point mod p. `ecm_stage2` gets
+  v*wP by doubling (v/2)*wP when v is even and v/2 >= vmin, and by a dadd
+  with difference (v-2)*wP (odd) otherwise; the GPU used a dadd for every
+  v, so where 16*wP was the 2-torsion point mod p its 18*wP was a spurious
+  point at infinity mod p (the cause of the 6 differences in 869 256
+  splits of a first try). The GPU now follows the CPU's chain: instead of
+  storing up to 457 points per thread as the CPU does, (v/2)*wP comes from
+  a second generator one level down, which takes its own halves from the
+  next level (`giant_gen`: about log2(vmax/vmin) levels of two points
+  each, FGPU_GDEPTH = 16, deeper goes back to the CPU).
 
 After: 0 differences in 465 704 splits (primes of 8 to 40 bits) and in
 869 256 (15 to 40 bits); `facul_gpu_test` on las cofactor dumps (c140:
-14 063 candidates; small bounds: 808 631): 0 differences, about 2% of the
-jobs left to the CPU; the d20 one-sided batch test, which had one relation
+14 999 jobs; small bounds: 813 652): 0 differences, none left to the CPU
+(about 2% before the giant chain was the CPU's); c140 `las -batch`: 20 851
+of 20 896 candidates factored on the GPU (19 612 before), relations
+identical; the d20 one-sided batch test, which had one relation
 more with the GPU `factor()`, now gives the CPU's relations; 1023 of the
 1024 tests pass (the other, a bwc test, passes when run alone).
 

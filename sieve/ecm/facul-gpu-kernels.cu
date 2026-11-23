@@ -916,15 +916,110 @@ __device__ int stage2_pp1(Res<W> & r, Res<W> const & X, fgpu_method const & m,
     return bt;
 }
 
-/* ECM: r = x_{1P} * prod over the pairs of (x_{vwP} - x_{uP}), with the
- * baby points normalized (Z = 1) and each giant point's Z multiplied in.
- * ecm_stage2 instead multiplies every X by the Z of all the other points
- * (common_z) and starts from uP[0].x: when all the Z are units mod n,
- * both r are equal up to a unit, so they give the same gcds and the same
- * backtracking. When some Z is not a unit the two may differ (measured:
- * handling that case here without common_z gave 6 differences in 869256
- * splits), so such a job goes back to the CPU (returns -1). The giant
- * points are first walked once to check their Z. */
+/* The giant points v*wP, vmin <= v <= vmax, exactly as ecm_stage2 computes
+ * them: montgomery_smul_ul for vmin and vmin+1, then for v >= vmin+2 a
+ * doubling of (v/2)*wP if v is even and v/2 >= vmin, else
+ * dadd((v-1)*wP, wP, (v-2)*wP). The chain matters, not only the points: a
+ * dadd whose difference is the 2-torsion point (0 :: Z) or the point at
+ * infinity modulo a prime p gives a wrong point modulo p, and a plain dadd
+ * chain (difference (v-2)*wP for every v) meets differences the CPU's
+ * chain never uses (its are odd multiples of wP). The CPU keeps all the
+ * points; here (v/2)*wP comes from a second generator one level down,
+ * which needs its own halves from the next level, and so on: depth about
+ * log2(vmax / vmin), two points per level. */
+#define FGPU_GDEPTH 16
+template<int W> struct giant_gen {
+    struct lev { uint32_t h; MPt<W> A, Bv; };   /* A = C(h-1), Bv = C(h-2) */
+    Monty<W> const & g;
+    MPt<W> const & wP;
+    uint32_t vmin;
+    lev L[FGPU_GDEPTH];
+    int depth = 0;
+    bool fail = false;
+    __device__ giant_gen(Monty<W> const & g, MPt<W> const & wP, uint32_t vmin)
+        : g(g), wP(wP), vmin(vmin) {}
+    __device__ void start(int d)
+    {
+        L[d].h = vmin;
+        if (d >= depth) depth = d + 1;
+    }
+    __device__ bool needs_half(uint32_t h) const
+    {
+        return h >= vmin + 2 && h % 2 == 0 && h / 2 >= vmin;
+    }
+    /* C(h) at level d without a doubling (h == vmin, vmin + 1, or a dadd);
+     * advances the level */
+    __device__ MPt<W> simple(int d)
+    {
+        lev & l = L[d];
+        uint32_t const h = l.h;
+        MPt<W> R;
+        if (h == vmin) {
+            /* smul_ul(vmin): (0::0) and wP for vmin = 0, else the ladder;
+             * the level keeps C(vmin + 1) in Bv until it is asked for */
+            if (vmin == 0) {
+#pragma unroll
+                for (int i = 0; i < W; i++) { R.X.v[i] = 0; R.Z.v[i] = 0; }
+                l.Bv = wP;
+            } else {
+                ladder(g, wP, vmin, R, l.Bv);
+            }
+        } else if (h == vmin + 1) {
+            R = l.Bv;
+            l.Bv = l.A;
+        } else {
+            R = g.dadd(l.A, wP, l.Bv);
+            l.Bv = l.A;
+        }
+        l.A = R;
+        l.h = h + 1;
+        return R;
+    }
+    /* C(h) at level 0, h its next index. A level asks the one below for
+     * consecutive indices h/2, the first time for vmin or vmin + 1 (one
+     * catch-up step at most, never a doubling), so the doublings form one
+     * chain of levels: go down while a level needs a half, compute the
+     * bottom one, double back up. */
+    __device__ MPt<W> next()
+    {
+        int k = 0;
+        while (needs_half(L[k].h)) {
+            if (k + 1 >= FGPU_GDEPTH) { fail = true; return L[0].A; }
+            if (k + 1 >= depth) start(k + 1);
+            uint32_t const want = L[k].h / 2;
+            while (L[k + 1].h < want) {
+                if (needs_half(L[k + 1].h)) { fail = true; return L[0].A; }
+                simple(k + 1);
+            }
+            k++;
+        }
+        MPt<W> R = simple(k);
+        while (k > 0) {
+            k--;
+            R = g.dbl(R);
+            L[k].Bv = L[k].A;
+            L[k].A = R;
+            L[k].h++;
+        }
+        return R;
+    }
+};
+
+/* ECM: the same gcds and backtracking as ecm_stage2, without its common_z
+ * (which needs every point at once). With the CPU's own points (baby steps,
+ * giant chain above, same formulas), ecm_stage2 multiplies each X by the Z
+ * of all the other points (0*wP, skipped, excepted) and computes
+ * r = X'_{1P} * prod over the pairs (X'_{vwP} - X'_{uP}). Prime by prime:
+ *  - p divides some Z: the CPU's r is 0 mod p from the start (X'_{1P}
+ *    contains that Z; Z_{1P} is a unit, stage 2 runs only then);
+ *  - otherwise all the Z are units mod p, and the pair terms are
+ *    (X_v Z_u - X_u Z_v) times units mod any power of p.
+ * So here r = X_{1P} * (product of all the Z) * prod (X_v Z_u - X_u Z_v):
+ * at every step it is 0 modulo the same primes as the CPU's, hence the same
+ * backtracking, and modulo each p^k || n it is the CPU's r times a unit,
+ * except for a prime that divides a Z and n more than once: such a job
+ * goes back to the CPU (returns -1), as does a giant chain deeper than
+ * FGPU_GDEPTH levels. */
 template<int W>
 __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
         fgpu_method const & m, blob_ptrs const & B, Mod<W> const & M,
@@ -935,70 +1030,49 @@ __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
     uint32_t const U_len = m.U_len;
     baby_steps(g, P, B.p32 + m.U_off, U_len, m.w, uP, wP);
 
-    /* normalize the baby points: uP[k].X <- X_k / Z_k. Forward pass:
-     * X_k <- X_k * prod_{j<k} Z_j; backward pass with S = prod_{j>k} Z_j:
-     * x_k = X_k * S / prod Z. */
-    Res<W> pre = M.one;
-    for (uint32_t k = 0; k < U_len; k++) {
-        uP[k].X = mul(uP[k].X, pre, M);
-        pre = mul(pre, uP[k].Z, M);
-    }
-    Res<W> ipre;
-    if (!inv(ipre, pre, M))
-        return -1;      /* a baby Z is not a unit: the CPU's */
-    Res<W> S = ipre;
-    for (int k = (int) U_len - 1; k >= 0; k--) {
-        uP[k].X = mul(uP[k].X, S, M);
-        S = mul(S, uP[k].Z, M);
-    }
-
-    MPt<W> V0, V1;
-    bool inf0 = false;
-    if (m.vmin == 0) {
-        inf0 = true;    /* 0*wP, the point at infinity */
-        V1 = wP;
-    } else {
-        ladder(g, wP, m.vmin, V0, V1);
-    }
-
-    /* the Z of the giant points vmin*wP .. vmax*wP (0*wP, skipped by
-     * common_z, excepted): all units? */
+    /* the product of all the Z: baby points, then the giant points
+     * (0*wP excepted) */
+    Res<W> zall = M.one;
+    for (uint32_t k = 0; k < U_len; k++)
+        zall = mul(zall, uP[k].Z, M);
     {
-        MPt<W> A0 = V0, A1 = V1;
-        bool ai = inf0;
-        Res<W> zp = M.one;
+        giant_gen<W> G(g, wP, m.vmin);
+        G.start(0);
         for (uint32_t v = m.vmin; v <= m.vmax; v++) {
-            if (!ai) zp = mul(zp, A0.Z, M);
-            if (v == m.vmax) break;
-            MPt<W> A2;
-            if (ai) { A2 = g.dbl(A1); ai = false; }
-            else A2 = g.dadd(A1, wP, A0);
-            A0 = A1;
-            A1 = A2;
+            MPt<W> const V = G.next();
+            if (G.fail) return -1;
+            if (v != 0) zall = mul(zall, V.Z, M);
         }
-        Res<W> izp;
-        if (!inv(izp, zp, M))
-            return -1;
+    }
+    {
+        u128 const gz = res_gcd(zall, M);
+        if (gz != 1) {
+            u128 const n = mod_int(M);
+            if (u128_gcd(gz, n / gz) != 1)
+                return -1;      /* a prime of a Z divides n twice */
+        }
     }
 
     int bt = 0;
-    /* ecm_stage2 starts from uP[0].x: x of P (U[0] = 1), up to a unit */
-    r = uP[0].X;
+    r = mul(uP[0].X, zall, M);      /* U[0] = 1: X of P */
+    giant_gen<W> G(g, wP, m.vmin);
+    G.start(0);
     const uint16_t * pp = B.p16 + m.pairs_off;
     for (uint32_t v = m.vmin;; v++) {
+        MPt<W> const V0 = G.next();
         Res<W> const r_bak = r;
         uint16_t u;
-        if (inf0) {
-            /* ecm_stage2 takes X(0*wP) = 0: the term is -x_u */
+        if (v == 0) {
+            /* X(0*wP) = 0 in ecm_stage2: the term is -X'_u, here -X_u
+             * (the same up to the units of the other Z) */
             Res<W> zero;
 #pragma unroll
             for (int i = 0; i < W; i++) zero.v[i] = 0;
             for (; (u = __ldg(pp)) < FGPU_PAIR_INCR_V; pp++)
                 r = mul(r, sub(zero, uP[u].X, M), M);
         } else {
-            r = mul(r, V0.Z, M);
             for (; (u = __ldg(pp)) < FGPU_PAIR_INCR_V; pp++)
-                r = mul(r, sub(V0.X, mul(uP[u].X, V0.Z, M), M), M);
+                r = mul(r, sub(mul(V0.X, uP[u].Z, M), mul(uP[u].X, V0.Z, M), M), M);
         }
         if (is0(r)) {
             r = r_bak;
@@ -1007,16 +1081,6 @@ __device__ int stage2_ecm(Res<W> & r, MPt<W> const & P, Res<W> const & b,
         }
         if (u == FGPU_PAIR_END) break;
         pp++;
-        /* next giant step; 2*wP is a doubling (no difference point) */
-        MPt<W> V2;
-        if (inf0) {
-            V2 = g.dbl(V1);
-            inf0 = false;
-        } else {
-            V2 = g.dadd(V1, wP, V0);
-        }
-        V0 = V1;
-        V1 = V2;
     }
     return bt;
 }
