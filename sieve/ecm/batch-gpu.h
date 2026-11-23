@@ -27,6 +27,18 @@ bool batch_gpu_mod (mpz_ptr r, mpz_srcptr P, mpz_srcptr T, mpz_srcptr X,
 bool batch_gpu_classify (uint8_t * keep, const uint64_t * c, size_t n,
         unsigned lpb, unsigned batchlpb, unsigned batchmfb);
 
+/* The whole smoothness test of find_smooth_groups for one side, on the
+ * GPU: product tree of the cofactors c[i] (two limbs each, below 2^128),
+ * the root's scaled remainder by root(T, nbits(T), guard, arg) (the host
+ * computes floor((P mod T) 2^(nbits + guard) / T) in place, see
+ * batch.cpp), the scaled remainder tree, the leaves' gcd loops and the
+ * decisions (as batch_gpu_classify). times (if not null): product tree,
+ * root, the rest (seconds). False if the bounds do not fit 128 bits or
+ * the GPU has no memory (keep not written). */
+bool batch_gpu_smooth (uint8_t * keep, const uint64_t * c, size_t n,
+        void (*root)(mpz_ptr, size_t, size_t, void *), void * arg,
+        unsigned lpb, unsigned batchlpb, unsigned batchmfb, double * times);
+
 /* prime[i] = the BPSW verdict for c[i] (tests) */
 bool batch_gpu_bpsw (uint8_t * prime, const uint64_t * c, size_t n);
 

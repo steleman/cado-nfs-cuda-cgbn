@@ -19,6 +19,16 @@
 int sgm_mul_dev(uint64_t * d_r, const uint64_t * d_a, size_t na,
         const uint64_t * d_b, size_t nb);
 
+/* m products at once: (d_r + k sr)[0 .. wa+wb) = (d_a + k sa)[0 .. wa) *
+ * (d_b + k sb)[0 .. wb), k < m (operands with leading zero limbs are fine).
+ * The results must not overlap the inputs. One set of transforms for all
+ * of them: for the many equal-width products of a level of a product
+ * tree. Returns 1, or 0 (results not written, stream synchronized) if the
+ * GPU has no memory for it. */
+int sgm_mul_batch_dev(uint64_t * d_r, size_t sr,
+        const uint64_t * d_a, size_t sa, size_t wa,
+        const uint64_t * d_b, size_t sb, size_t wb, size_t m);
+
 /* the calling thread's stream (and makes its GPU current) */
 cudaStream_t sgm_stream(void);
 

@@ -94,15 +94,21 @@ __device__ __forceinline__ uint64_t subm(uint64_t a, uint64_t b, uint64_t m)
 
 __constant__ prime_t c_pr[NP];
 
-/* the operand, reduced mod each prime, in Montgomery form, padded to N */
-__global__ void load_kernel(uint64_t * A, const uint64_t * a, size_t n, size_t N)
+/* Batches: m products at once, each transform of size N, M = m N; the
+ * residues of prime j are A[j M + k N + i] for product k. */
+
+/* the operands (n limbs each, every sa limbs), reduced mod each prime, in
+ * Montgomery form, padded to N */
+__global__ void load_kernel(uint64_t * A, const uint64_t * a, size_t n, size_t sa,
+        size_t N, size_t M)
 {
     const int j = blockIdx.y;
     const prime_t P = c_pr[j];
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < N;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < M;
             i += (size_t) gridDim.x * blockDim.x) {
-        const uint64_t x = i < n ? a[i] % P.p : 0;
-        A[j * N + i] = mulredc(x, P.r2, P.p, P.minv);
+        const size_t k = i / N, ii = i % N;
+        const uint64_t x = ii < n ? a[k * sa + ii] % P.p : 0;
+        A[j * M + i] = mulredc(x, P.r2, P.p, P.minv);
     }
 }
 
@@ -123,14 +129,15 @@ __global__ void twiddle_kernel(uint64_t * T, size_t half, const uint64_t * wR)
 
 /* one stage of the forward transform (decimation in frequency): blocks of
  * len = 2 h, natural order in, bit-reversed order out after all stages */
-__global__ void dif_stage(uint64_t * A, size_t N, size_t h, const uint64_t * T)
+__global__ void dif_stage(uint64_t * A, size_t N, size_t M, size_t h, const uint64_t * T)
 {
     const int j = blockIdx.y;
     const prime_t P = c_pr[j];
-    uint64_t * a = A + j * N;
+    uint64_t * a = A + j * M;
     const uint64_t * t = T + j * (N / 2);
     const size_t stride = N / (2 * h);
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < N / 2;
+    /* the blocks of 2h never straddle two products (2h divides N) */
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < M / 2;
             i += (size_t) gridDim.x * blockDim.x) {
         const size_t jj = i % h, blk = i / h;
         const size_t i0 = blk * 2 * h + jj, i1 = i0 + h;
@@ -141,14 +148,14 @@ __global__ void dif_stage(uint64_t * A, size_t N, size_t h, const uint64_t * T)
 }
 
 /* one stage of the inverse transform (decimation in time) */
-__global__ void dit_stage(uint64_t * A, size_t N, size_t h, const uint64_t * T)
+__global__ void dit_stage(uint64_t * A, size_t N, size_t M, size_t h, const uint64_t * T)
 {
     const int j = blockIdx.y;
     const prime_t P = c_pr[j];
-    uint64_t * a = A + j * N;
+    uint64_t * a = A + j * M;
     const uint64_t * t = T + j * (N / 2);
     const size_t stride = N / (2 * h);
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < N / 2;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < M / 2;
             i += (size_t) gridDim.x * blockDim.x) {
         const size_t jj = i % h, blk = i / h;
         const size_t i0 = blk * 2 * h + jj, i1 = i0 + h;
@@ -178,17 +185,19 @@ struct crt_t {
 };
 __constant__ crt_t c_crt;
 
-/* coefficient i of the convolution, as 3 limbs */
-__global__ void crt_kernel(uint64_t * out, const uint64_t * A, size_t N, size_t nr,
-        ninv_t ninv)
+/* coefficient ii of product k of the convolution, as 3 limbs, at
+ * out[3 (k nr + ii)] */
+__global__ void crt_kernel(uint64_t * out, const uint64_t * A, size_t N, size_t M,
+        size_t nr, size_t m, ninv_t ninv)
 {
     const prime_t P1 = c_pr[0], P2 = c_pr[1], P3 = c_pr[2];
-    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < nr;
-            i += (size_t) gridDim.x * blockDim.x) {
+    for (size_t ci = (size_t) blockIdx.x * blockDim.x + threadIdx.x; ci < m * nr;
+            ci += (size_t) gridDim.x * blockDim.x) {
+        const size_t i = (ci / nr) * N + ci % nr;
         /* residues: Montgomery form v R; times N^-1 and out of it */
         const uint64_t r1 = mulredc(A[i], ninv.v[0], P1.p, P1.minv);
-        const uint64_t r2 = mulredc(A[N + i], ninv.v[1], P2.p, P2.minv);
-        const uint64_t r3 = mulredc(A[2 * N + i], ninv.v[2], P3.p, P3.minv);
+        const uint64_t r2 = mulredc(A[M + i], ninv.v[1], P2.p, P2.minv);
+        const uint64_t r3 = mulredc(A[2 * M + i], ninv.v[2], P3.p, P3.minv);
         /* Garner: x = x1 + p1 x2 + p1 p2 x3 */
         const uint64_t x1 = r1;
         const uint64_t x2 = mulredc(subm(r2, x1 % P2.p, P2.p), c_crt.p1_inv_mod_p2R,
@@ -207,9 +216,9 @@ __global__ void crt_kernel(uint64_t * out, const uint64_t * A, size_t N, size_t 
         s = l0 + m0; uint64_t c = s < l0; l0 = s;
         s = l1 + m1; uint64_t cc = s < l1; s += c; cc += s < c; l1 = s;
         l2 = m2 + cc;
-        out[3 * i] = l0;
-        out[3 * i + 1] = l1;
-        out[3 * i + 2] = l2;
+        out[3 * ci] = l0;
+        out[3 * ci + 1] = l1;
+        out[3 * ci + 2] = l2;
     }
 }
 
@@ -228,18 +237,23 @@ __device__ __forceinline__ void sum_at(const uint64_t * out, size_t k,
     if (k >= 2) { const uint64_t v = out[3 * (k - 2) + 2]; lo += v; hi += lo < v; }
 }
 
-__global__ void carry_local_kernel(uint64_t * r, uint8_t * gp,
-        const uint64_t * out, size_t nr)
+/* m products of nr limbs, the result of product q at r + q sr; the flags
+ * are contiguous (q nr + k). No carry crosses from one product to the next:
+ * each product fits its nr limbs. */
+__global__ void carry_local_kernel(uint64_t * r, size_t sr, uint8_t * gp,
+        const uint64_t * out, size_t nr, size_t m)
 {
-    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < nr;
-            k += (size_t) gridDim.x * blockDim.x) {
+    for (size_t c = (size_t) blockIdx.x * blockDim.x + threadIdx.x; c < m * nr;
+            c += (size_t) gridDim.x * blockDim.x) {
+        const size_t q = c / nr, k = c % nr;
+        const uint64_t * o = out + 3 * q * nr;
         uint64_t lo, hi, plo, phi = 0;
-        sum_at(out, k, lo, hi);
-        if (k >= 1) sum_at(out, k - 1, plo, phi);
+        sum_at(o, k, lo, hi);
+        if (k >= 1) sum_at(o, k - 1, plo, phi);
         const uint64_t y = lo + phi;
         const uint8_t g = y < lo;
-        r[k] = y;
-        gp[k] = (uint8_t) (g | ((y == ~(uint64_t) 0) << 1));
+        r[q * sr + k] = y;
+        gp[c] = (uint8_t) (g | ((y == ~(uint64_t) 0) << 1));
     }
 }
 
@@ -253,11 +267,12 @@ struct carry_op {
     }
 };
 
-__global__ void carry_apply_kernel(uint64_t * r, const uint8_t * cin, size_t nr)
+__global__ void carry_apply_kernel(uint64_t * r, size_t sr, const uint8_t * cin,
+        size_t nr, size_t m)
 {
-    for (size_t k = (size_t) blockIdx.x * blockDim.x + threadIdx.x; k < nr;
-            k += (size_t) gridDim.x * blockDim.x)
-        r[k] += cin[k] & 1;
+    for (size_t c = (size_t) blockIdx.x * blockDim.x + threadIdx.x; c < m * nr;
+            c += (size_t) gridDim.x * blockDim.x)
+        r[(c / nr) * sr + c % nr] += cin[c] & 1;
 }
 
 /* ---- host ---- */
@@ -481,14 +496,14 @@ static double now()
 }
 
 static void transform(cudaStream_t st, uint64_t * A, const uint64_t * a, size_t n,
-        int lg, const uint64_t * T)
+        size_t sa, int lg, size_t m, const uint64_t * T)
 {
-    const size_t N = (size_t) 1 << lg;
-    const unsigned blocks = (unsigned) std::min<size_t>(4096, (N / 2 + 255) / 256);
+    const size_t N = (size_t) 1 << lg, M = m * N;
+    const unsigned blocks = (unsigned) std::min<size_t>(4096, (M / 2 + 255) / 256);
     const dim3 grid(blocks ? blocks : 1, NP);
-    load_kernel<<<grid, 256, 0, st>>>(A, a, n, N);
+    load_kernel<<<grid, 256, 0, st>>>(A, a, n, sa, N, M);
     for (size_t h = N / 2; h >= 1; h /= 2)
-        dif_stage<<<grid, 256, 0, st>>>(A, N, h, T);
+        dif_stage<<<grid, 256, 0, st>>>(A, N, M, h, T);
 }
 
 /* products with N >= this have their buffers allocated for them only
@@ -527,24 +542,26 @@ static void free_cache(thread_ctx & c)
 
 /* d_r[0 .. nr) = the carries of d_out (nr coefficients); false if no
  * memory for the scratch */
-static bool carries(thread_ctx & c, uint64_t * d_r, const uint64_t * d_out, size_t nr)
+static bool carries(thread_ctx & c, uint64_t * d_r, size_t sr, const uint64_t * d_out,
+        size_t nr, size_t m)
 {
-    if (nr > c.cap_carry) {
+    const size_t tot = nr * m;
+    if (tot > c.cap_carry) {
         cudaFree(c.d_gp); cudaFree(c.d_cin);
         c.d_gp = c.d_cin = nullptr;
         c.cap_carry = 0;
-        if (cudaMalloc(&c.d_gp, nr) != cudaSuccess
-                || cudaMalloc(&c.d_cin, nr) != cudaSuccess) {
+        if (cudaMalloc(&c.d_gp, tot) != cudaSuccess
+                || cudaMalloc(&c.d_cin, tot) != cudaSuccess) {
             cudaGetLastError();
             cudaFree(c.d_gp); cudaFree(c.d_cin);
             c.d_gp = c.d_cin = nullptr;
             return false;
         }
-        c.cap_carry = nr;
+        c.cap_carry = tot;
     }
     size_t need = 0;
     CK(cub::DeviceScan::ExclusiveScan(nullptr, need, c.d_gp, c.d_cin,
-                carry_op(), (uint8_t) 2, nr, c.stream));
+                carry_op(), (uint8_t) 2, tot, c.stream));
     if (need > c.cap_cub) {
         cudaFree(c.d_cub);
         c.d_cub = nullptr;
@@ -555,35 +572,36 @@ static bool carries(thread_ctx & c, uint64_t * d_r, const uint64_t * d_out, size
         }
         c.cap_cub = need;
     }
-    const unsigned blocks = (unsigned) std::min<size_t>(8192, (nr + 255) / 256);
-    carry_local_kernel<<<blocks, 256, 0, c.stream>>>(d_r, c.d_gp, d_out, nr);
+    const unsigned blocks = (unsigned) std::min<size_t>(8192, (tot + 255) / 256);
+    carry_local_kernel<<<blocks, 256, 0, c.stream>>>(d_r, sr, c.d_gp, d_out, nr, m);
     size_t have = c.cap_cub;
     CK(cub::DeviceScan::ExclusiveScan(c.d_cub, have, c.d_gp, c.d_cin,
-                carry_op(), (uint8_t) 2, nr, c.stream));
-    carry_apply_kernel<<<blocks, 256, 0, c.stream>>>(d_r, c.d_cin, nr);
+                carry_op(), (uint8_t) 2, tot, c.stream));
+    carry_apply_kernel<<<blocks, 256, 0, c.stream>>>(d_r, sr, c.d_cin, nr, m);
     return true;
 }
 
-/* d_r[0 .. na+nb) = d_a * d_b, everything on the calling thread's GPU, in
- * its stream. d_r must not overlap the inputs. If `sync`, waits for the
- * result (needed when buffers of a large product are freed at the end).
- * Returns false (d_r not written) if the GPU has no memory for it. */
-static bool mul_dev(thread_ctx & c, uint64_t * d_r, const uint64_t * d_a, size_t na,
-        const uint64_t * d_b, size_t nb)
+/* m products: d_r + k sr [0 .. wa+wb) = (d_a + k sa)[0 .. wa) *
+ * (d_b + k sb)[0 .. wb), everything on the calling thread's GPU, in its
+ * stream. The results must not overlap the inputs. Returns false (results
+ * not written) if the GPU has no memory for it. */
+static bool mul_batch(thread_ctx & c, uint64_t * d_r, size_t sr,
+        const uint64_t * d_a, size_t sa, size_t wa,
+        const uint64_t * d_b, size_t sb, size_t wb, size_t m)
 {
-    const size_t nr = na + nb;
+    const size_t nr = wa + wb;
     int lg = 1;
     while (((size_t) 1 << lg) < nr) lg++;
-    const size_t N = (size_t) 1 << lg;
-    const bool square = d_a == d_b && na == nb;
+    const size_t N = (size_t) 1 << lg, M = m * N;
+    const bool square = d_a == d_b && wa == wb && sa == sb;
 
     big_bufs big;
     uint64_t * d_A, * d_B, * d_out;
-    if (N >= CACHE_MAX_N) {
+    if (M >= CACHE_MAX_N) {
         /* wait until the products in progress on this GPU leave room
          * (one alone may always try) */
         state_t::gate_t & g = *S.gates.at(c.pdev);
-        const size_t bytes = (2 * NP * N + 3 * N) * sizeof(uint64_t)
+        const size_t bytes = (2 * NP * M + 3 * m * nr) * sizeof(uint64_t)
             + 2 * NP * (N / 2) * sizeof(uint64_t);  /* twiddles if new */
         {
             std::unique_lock<std::mutex> l(g.m);
@@ -594,23 +612,23 @@ static bool mul_dev(thread_ctx & c, uint64_t * d_r, const uint64_t * d_a, size_t
         big.bytes = bytes;
         /* this thread's small buffers are not needed meanwhile */
         free_cache(c);
-        if (!try_alloc(&big.d_A, NP * N * sizeof(uint64_t))
-                || (!square && !try_alloc(&big.d_B, NP * N * sizeof(uint64_t)))
-                || !try_alloc(&big.d_out, 3 * N * sizeof(uint64_t)))
+        if (!try_alloc(&big.d_A, NP * M * sizeof(uint64_t))
+                || (!square && !try_alloc(&big.d_B, NP * M * sizeof(uint64_t)))
+                || !try_alloc(&big.d_out, 3 * m * nr * sizeof(uint64_t)))
             return false;
         d_A = big.d_A; d_B = big.d_B; d_out = big.d_out;
     } else {
-        if (N > c.cap_N) {
+        if (M > c.cap_N) {
             cudaFree(c.d_A); cudaFree(c.d_B); cudaFree(c.d_out);
             c.d_A = c.d_B = c.d_out = nullptr;
             c.cap_N = 0;
-            if (!try_alloc(&c.d_A, NP * N * sizeof(uint64_t))
-                    || !try_alloc(&c.d_B, NP * N * sizeof(uint64_t))
-                    || !try_alloc(&c.d_out, 3 * N * sizeof(uint64_t))) {
+            if (!try_alloc(&c.d_A, NP * M * sizeof(uint64_t))
+                    || !try_alloc(&c.d_B, NP * M * sizeof(uint64_t))
+                    || !try_alloc(&c.d_out, 3 * M * sizeof(uint64_t))) {
                 free_cache(c);
                 return false;
             }
-            c.cap_N = N;
+            c.cap_N = M;
         }
         d_A = c.d_A; d_B = c.d_B; d_out = c.d_out;
     }
@@ -620,25 +638,31 @@ static bool mul_dev(thread_ctx & c, uint64_t * d_r, const uint64_t * d_a, size_t
     for (int j = 0; j < NP; j++)
         ninv.v[j] = powmod_h(N % S.pr[j].p, S.pr[j].p - 2, S.pr[j].p);
 
-    transform(c.stream, d_A, d_a, na, lg, T.first);
-    const unsigned blocks = (unsigned) std::min<size_t>(4096, (N + 255) / 256);
+    transform(c.stream, d_A, d_a, wa, sa, lg, m, T.first);
+    const unsigned blocks = (unsigned) std::min<size_t>(4096, (M + 255) / 256);
     const dim3 grid(blocks, NP);
     if (square) {
-        pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_A, N);
+        pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_A, M);
     } else {
-        transform(c.stream, d_B, d_b, nb, lg, T.first);
-        pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_B, N);
+        transform(c.stream, d_B, d_b, wb, sb, lg, m, T.first);
+        pointwise_kernel<<<grid, 256, 0, c.stream>>>(d_A, d_B, M);
     }
     for (size_t h = 1; h <= N / 2; h *= 2)
-        dit_stage<<<dim3((unsigned) std::min<size_t>(4096, (N / 2 + 255) / 256), NP), 256, 0, c.stream>>>(d_A, N, h, T.second);
-    crt_kernel<<<(unsigned) std::min<size_t>(8192, (nr + 255) / 256), 256, 0, c.stream>>>(d_out, d_A, N, nr, ninv);
+        dit_stage<<<dim3((unsigned) std::min<size_t>(4096, (M / 2 + 255) / 256), NP), 256, 0, c.stream>>>(d_A, N, M, h, T.second);
+    crt_kernel<<<(unsigned) std::min<size_t>(8192, (m * nr + 255) / 256), 256, 0, c.stream>>>(d_out, d_A, N, M, nr, m, ninv);
     CK(cudaGetLastError());
-    if (!carries(c, d_r, d_out, nr))
+    if (!carries(c, d_r, sr, d_out, nr, m))
         return false;
     CK(cudaGetLastError());
     if (big.g)
         CK(cudaStreamSynchronize(c.stream));    /* before its buffers go */
     return true;
+}
+
+static bool mul_dev(thread_ctx & c, uint64_t * d_r, const uint64_t * d_a, size_t na,
+        const uint64_t * d_b, size_t nb)
+{
+    return mul_batch(c, d_r, na + nb, d_a, na, na, d_b, nb, nb, 1);
 }
 
 static int cpu_fallback()
@@ -712,6 +736,20 @@ int sgm_mul_dev(uint64_t * d_r, const uint64_t * d_a, size_t na,
     thread_ctx & c = ctx();
     CK(cudaSetDevice(c.pdev));
     if (!mul_dev(c, d_r, d_a, na, d_b, nb)) {
+        CK(cudaStreamSynchronize(c.stream));
+        return 0;
+    }
+    return 1;
+}
+
+int sgm_mul_batch_dev(uint64_t * d_r, size_t sr,
+        const uint64_t * d_a, size_t sa, size_t wa,
+        const uint64_t * d_b, size_t sb, size_t wb, size_t m)
+{
+    if (m == 0) return 1;
+    thread_ctx & c = ctx();
+    CK(cudaSetDevice(c.pdev));
+    if (!mul_batch(c, d_r, sr, d_a, sa, wa, d_b, sb, wb, m)) {
         CK(cudaStreamSynchronize(c.stream));
         return 0;
     }

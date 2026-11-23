@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <gmp.h>
+#include <ctime>
 
 #include "batch-gpu.h"
 #include "sqrt_gpu_mul_dev.h"
@@ -539,17 +540,135 @@ __device__ bool is_probab_prime(u128 n)
     return bpsw(n);
 }
 
-/* keep[i] as find_smooth_groups decides it; the bounds as (lo, hi) */
+/* find_smooth_groups's decision for the cofactor x left after the smooth
+ * part is divided out; the bounds as (lo, hi) */
+__device__ bool keep_decision(u128 x, u128 L, u128 BB, u128 M)
+{
+    bool k = (x.hi == 0 && x.lo == 1) || !ge(x, u128 { L.lo + 1, L.hi + (L.lo + 1 == 0) });
+    if (!k && ge(x, BB) && !ge(x, u128 { M.lo + 1, M.hi + (M.lo + 1 == 0) }))
+        k = !is_probab_prime(x);
+    return k;
+}
+
 __global__ void classify_kernel(uint8_t * keep, const uint64_t * c, size_t n,
         u128 L, u128 BB, u128 M)
 {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
-            i += (size_t) gridDim.x * blockDim.x) {
-        const u128 x { c[2 * i], c[2 * i + 1] };
-        bool k = (x.hi == 0 && x.lo == 1) || !ge(x, u128 { L.lo + 1, L.hi + (L.lo + 1 == 0) });
-        if (!k && ge(x, BB) && !ge(x, u128 { M.lo + 1, M.hi + (M.lo + 1 == 0) }))
-            k = !is_probab_prime(x);
-        keep[i] = k;
+            i += (size_t) gridDim.x * blockDim.x)
+        keep[i] = keep_decision(u128 { c[2 * i], c[2 * i + 1] }, L, BB, M);
+}
+
+/* ---- the product and remainder trees in GPU memory ----
+ * Leaves of LW = 2 limbs (cofactors below 2^128), padded with 1 to n2 =
+ * 2^h leaves; level i has n2 >> i nodes of w_i = LW 2^i limbs (a product
+ * of 2^i leaves fits), contiguous. The remainder tree is the scaled one of
+ * batch.cpp (Bernstein): node values t' ~ P 2^(nbits(t) + g) / t mod
+ * 2^(nbits(t) + g), g = h + 2, kept in w_i + 1 limbs. */
+
+/* bit length of each node (0 for 0) */
+__global__ void nbits_kernel(uint32_t * nb, const uint64_t * T, size_t w, size_t m)
+{
+    for (size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x; j < m;
+            j += (size_t) gridDim.x * blockDim.x) {
+        const uint64_t * t = T + j * w;
+        size_t i = w;
+        while (i > 0 && t[i - 1] == 0) i--;
+        nb[j] = i ? (uint32_t) (64 * (i - 1) + 64 - __clzll(t[i - 1])) : 0;
+    }
+}
+
+/* the children's values from the products (one per parent: X[j] = t'_j
+ * times the other child, sr limbs): R[c] (wo limbs) = bits [s, s + 64 wo)
+ * of X mod 2^kt, kt = nbits(parent) + g, s = nbits(parent) - nbits(c);
+ * child c = 2j takes Xv (t' times the right child), 2j+1 takes Xu */
+__global__ void descend_kernel(uint64_t * R, size_t wo, const uint64_t * Xv,
+        const uint64_t * Xu, size_t sr, const uint32_t * nbp, const uint32_t * nbc,
+        unsigned g, size_t mc)
+{
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < mc * wo;
+            idx += (size_t) gridDim.x * blockDim.x) {
+        const size_t c = idx / wo, q = idx % wo, j = c / 2;
+        const uint64_t * x = ((c & 1) ? Xu : Xv) + j * sr;
+        const size_t kt = (size_t) nbp[j] + g;
+        const size_t s = (size_t) nbp[j] - nbc[c];
+        const size_t pos = s + 64 * q;
+        uint64_t v = 0;
+        if (pos < kt) {
+            const size_t li = pos / 64;
+            const unsigned sh = (unsigned) (pos % 64);
+            const uint64_t lo = li < sr ? x[li] : 0;
+            const uint64_t hi = li + 1 < sr ? x[li + 1] : 0;
+            v = sh ? (lo >> sh) | (hi << (64 - sh)) : lo;
+            if (pos + 64 > kt)
+                v &= ((uint64_t) 1 << (kt - pos)) - 1;
+        }
+        R[c * wo + q] = v;
+    }
+}
+
+__device__ u128 gcd128(u128 a, u128 b)
+{
+    unsigned __int128 x = ((unsigned __int128) a.hi << 64) | a.lo;
+    unsigned __int128 y = ((unsigned __int128) b.hi << 64) | b.lo;
+    if (x == 0) return b;
+    if (y == 0) return a;
+    int sh = 0;
+    while (((x | y) & 1) == 0) { x >>= 1; y >>= 1; sh++; }
+    while ((x & 1) == 0) x >>= 1;
+    while (y) {
+        while ((y & 1) == 0) y >>= 1;
+        if (x > y) { const unsigned __int128 t = x; x = y; y = t; }
+        y -= x;
+    }
+    x <<= sh;
+    return u128 { (uint64_t) x, (uint64_t) (x >> 64) };
+}
+
+/* the leaves: P mod R from the scaled value t' (3 limbs) as batch.cpp
+ * does (t' R / 2^nbits(R), + 2^g - 1, / 2^g), then R divided by its
+ * P-smooth part (gcd loop), then the decision */
+__global__ void leaves_kernel(uint8_t * keep, const uint64_t * Rl, const uint64_t * T0,
+        const uint32_t * nb0, unsigned g, size_t n, u128 L, u128 BB, u128 M)
+{
+    for (size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x; j < n;
+            j += (size_t) gridDim.x * blockDim.x) {
+        const uint64_t * t = Rl + 3 * j;
+        u128 R { T0[2 * j], T0[2 * j + 1] };
+        /* x = t' R, 5 limbs */
+        uint64_t x[6] = { 0, 0, 0, 0, 0, 0 };
+        const uint64_t r[2] = { R.lo, R.hi };
+        for (int a = 0; a < 3; a++) {
+            unsigned __int128 c = 0;
+            for (int b = 0; b < 2; b++) {
+                c += (unsigned __int128) t[a] * r[b] + x[a + b];
+                x[a + b] = (uint64_t) c;
+                c >>= 64;
+            }
+            x[a + 2] += (uint64_t) c;
+        }
+        /* x >>= nbits(R) */
+        const unsigned s = nb0[j];
+        uint64_t y[3];
+        for (int i = 0; i < 3; i++) {
+            const unsigned li = s / 64 + i, sh = s % 64;
+            const uint64_t lo = li < 6 ? x[li] : 0, hi = li + 1 < 6 ? x[li + 1] : 0;
+            y[i] = sh ? (lo >> sh) | (hi << (64 - sh)) : lo;
+        }
+        /* + 2^g - 1, >> g */
+        const uint64_t add = ((uint64_t) 1 << g) - 1;
+        y[0] += add;
+        if (y[0] < add) { if (++y[1] == 0) y[2]++; }
+        u128 rem { (y[0] >> g) | (y[1] << (64 - g)), (y[1] >> g) | (y[2] << (64 - g)) };
+        /* divide R by gcd(P, R) as long as it is not 1 */
+        for (;;) {
+            rem = gcd128(rem, R);
+            if (rem.hi == 0 && rem.lo == 1) break;
+            const unsigned __int128 RR = ((unsigned __int128) R.hi << 64) | R.lo;
+            const unsigned __int128 dd = ((unsigned __int128) rem.hi << 64) | rem.lo;
+            const unsigned __int128 qq = RR / dd;
+            R = u128 { (uint64_t) qq, (uint64_t) (qq >> 64) };
+        }
+        keep[j] = keep_decision(R, L, BB, M);
     }
 }
 
@@ -557,6 +676,124 @@ u128 pow2(unsigned e)
 {
     return e < 64 ? u128 { (uint64_t) 1 << e, 0 } : u128 { 0, (uint64_t) 1 << (e - 64) };
 }
+}
+
+/* ---- host: the whole smoothness test ---- */
+namespace {
+struct dbuf {
+    void * p = nullptr;
+    ~dbuf() { cudaFree(p); }
+    template<typename T> T * get(size_t n) {
+        if (cudaMalloc(&p, n * sizeof(T)) != cudaSuccess) { cudaGetLastError(); p = nullptr; }
+        return (T *) p;
+    }
+};
+}
+
+bool batch_gpu_smooth (uint8_t * keep, const uint64_t * c, size_t n,
+        void (*root)(mpz_ptr, size_t, size_t, void *), void * arg,
+        unsigned lpb, unsigned batchlpb, unsigned batchmfb, double * times)
+{
+    if (n == 0) return true;
+    if (lpb >= 128 || 2 * batchlpb >= 128 || batchmfb >= 128) return false;
+    const size_t LW = 2;
+    size_t n2 = 2;
+    int h = 1;
+    while (n2 < n) { n2 *= 2; h++; }
+    const unsigned g = (unsigned) h + 2;
+    if (g >= 60) return false;
+    cudaStream_t st = sgm_stream();
+    auto wct = [] { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + 1e-9 * ts.tv_nsec; };
+    double t0 = wct();
+
+    /* levels: values and bit lengths */
+    std::vector<dbuf> Tv(h + 1), nb(h + 1);
+    std::vector<uint64_t *> T(h + 1);
+    std::vector<uint32_t *> B(h + 1);
+    for (int i = 0; i <= h; i++) {
+        const size_t m = n2 >> i, w = LW << i;
+        if (!(T[i] = Tv[i].get<uint64_t>(m * w)) || !(B[i] = nb[i].get<uint32_t>(m)))
+            return false;
+    }
+    {
+        std::vector<uint64_t> leaves(n2 * LW, 0);
+        memcpy(leaves.data(), c, n * LW * sizeof(uint64_t));
+        for (size_t j = n; j < n2; j++) leaves[j * LW] = 1;
+        CK(cudaMemcpyAsync(T[0], leaves.data(), n2 * LW * sizeof(uint64_t),
+                    cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+    }
+    nbits_kernel<<<blocks_for(n2), 256, 0, st>>>(B[0], T[0], LW, n2);
+    for (int i = 1; i <= h; i++) {
+        const size_t m = n2 >> i, w = LW << i, wc = w / 2;
+        if (!sgm_mul_batch_dev(T[i], w, T[i - 1], w, wc, T[i - 1] + wc, w, wc, m))
+            return false;
+        nbits_kernel<<<blocks_for(m), 256, 0, st>>>(B[i], T[i], w, m);
+    }
+    CK(cudaGetLastError());
+
+    /* the root on the host: reduction of P (on the GPU, batch_gpu_mod) */
+    const size_t wh = LW << h;
+    mpz_t rootz;
+    mpz_init(rootz);
+    {
+        mp_limb_t * w = mpz_limbs_write(rootz, (mp_size_t) wh);
+        CK(cudaMemcpyAsync(w, T[h], wh * sizeof(uint64_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        mp_size_t k = (mp_size_t) wh;
+        while (k > 0 && w[k - 1] == 0) k--;
+        mpz_limbs_finish(rootz, k);
+    }
+    double t1 = wct();
+    root(rootz, mpz_sizeinbase(rootz, 2), g, arg);
+    double t2 = wct();
+
+    /* descent */
+    dbuf Rcur;
+    uint64_t * Rp = Rcur.get<uint64_t>(wh + 1);
+    if (!Rp) { mpz_clear(rootz); return false; }
+    {
+        std::vector<uint64_t> top(wh + 1, 0);
+        const size_t k = mpz_size(rootz);
+        if (k > wh + 1) { mpz_clear(rootz); return false; }
+        memcpy(top.data(), mpz_limbs_read(rootz), k * sizeof(uint64_t));
+        CK(cudaMemcpyAsync(Rp, top.data(), (wh + 1) * sizeof(uint64_t),
+                    cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+    }
+    mpz_clear(rootz);
+    for (int i = h; i >= 1; i--) {
+        const size_t m = n2 >> i, w = LW << i, wc = w / 2;
+        const size_t sr = (w + 1) + wc;
+        dbuf Xv, Xu, Rn;
+        uint64_t * xv = Xv.get<uint64_t>(m * sr), * xu = Xu.get<uint64_t>(m * sr);
+        uint64_t * rn = Rn.get<uint64_t>(2 * m * (wc + 1));
+        if (!xv || !xu || !rn) return false;
+        if (!sgm_mul_batch_dev(xv, sr, Rp, w + 1, w + 1, T[i - 1] + wc, w, wc, m)
+                || !sgm_mul_batch_dev(xu, sr, Rp, w + 1, w + 1, T[i - 1], w, wc, m))
+            return false;
+        descend_kernel<<<blocks_for(2 * m * (wc + 1)), 256, 0, st>>>(rn, wc + 1,
+                xv, xu, sr, B[i], B[i - 1], g, 2 * m);
+        CK(cudaStreamSynchronize(st));  /* before Xv, Xu, the old R go */
+        std::swap(Rcur.p, Rn.p);
+        Rp = (uint64_t *) Rcur.p;
+    }
+    /* leaves (only the n real ones) */
+    dbuf K;
+    uint8_t * dk = K.get<uint8_t>(n);
+    if (!dk) return false;
+    leaves_kernel<<<blocks_for(n), 128, 0, st>>>(dk, Rp, T[0], B[0], g, n,
+            pow2(lpb), pow2(2 * batchlpb), pow2(batchmfb));
+    CK(cudaGetLastError());
+    CK(cudaMemcpyAsync(keep, dk, n, cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    double t3 = wct();
+    if (times) {
+        times[0] = t1 - t0;     /* product tree */
+        times[1] = t2 - t1;     /* root */
+        times[2] = t3 - t2;     /* descent, leaves, decisions */
+    }
+    return true;
 }
 
 /* test entry point: GMP-compatible BPSW on 2-limb inputs */

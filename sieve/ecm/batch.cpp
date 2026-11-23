@@ -775,6 +775,19 @@ smoothness_test (std::vector<cxx_mpz> & R, mpz_srcptr P, FILE *out, double& extr
   clear_product_tree (T, n, w);
 }
 
+/* the root of the remainder tree, as remainder_tree does it: T <-
+ * floor((P mod T) 2^(n + guard) / T), n = nbits(T) (for batch_gpu_smooth) */
+MAYBE_UNUSED static void root_cb (mpz_ptr T, size_t n, size_t guard, void * arg)
+{
+    mpz_srcptr P = (mpz_srcptr) arg;
+    if (!root_reduce_fast (T, P, n, guard)) {
+        cxx_mpz Q;
+        mpz_mod (Q, P, T);
+        mpz_mul_2exp (Q, Q, n + guard);
+        mpz_tdiv_q (T, Q, T);
+    }
+}
+
 /* Run the batch smoothness test over several survivor lists at once, and
  * remove from them the candidates that are found to be non-smooth.
  * Returns the total number of survivors left.
@@ -861,14 +874,42 @@ find_smooth_groups (std::vector<std::list<cofac_candidate> *> const & groups,
         }
 
         double const t_copy = wct_seconds () - wct;
-        smoothness_test (temp, batchP[side], out, extra_time);
+        std::vector<uint8_t> keep;
+        bool gpu_all = false;
+#ifdef HAVE_CUDA
+        /* the whole test on the GPU (trees, leaves, decisions) when every
+         * cofactor fits 128 bits */
+        if (batch_gpu_on && mpz_cmp_ui (batchP[side], 1) != 0) {
+            std::vector<uint64_t> c2 (2 * temp.size ());
+            bool fits = true;
+            for (size_t i = 0 ; fits && i < temp.size () ; i++) {
+                if (mpz_sizeinbase (temp[i], 2) > 128) fits = false;
+                else {
+                    c2[2 * i] = mpz_getlimbn (temp[i], 0);
+                    c2[2 * i + 1] = mpz_getlimbn (temp[i], 1);
+                }
+            }
+            if (fits) {
+                keep.resize (temp.size ());
+                double tt[3];
+                gpu_all = batch_gpu_smooth (keep.data (), c2.data (), temp.size (),
+                        root_cb, (void *) batchP[side].x, lpb[side],
+                        batchlpb[side], batchmfb[side], tt);
+                if (gpu_all)
+                    fprintf (out, "# batch GPU: product tree %.2fs, root %.2fs, remainder tree, leaves and decisions %.2fs\n",
+                            tt[0], tt[1], tt[2]);
+                else
+                    keep.clear ();
+            }
+        }
+#endif
+        if (!gpu_all || batch_gpu_check)
+            smoothness_test (temp, batchP[side], out, extra_time);
         double const t_cl = wct_seconds ();
 
-        /* the decisions below, on the GPU when every cofactor fits 128
-         * bits (BPSW as mpz_probab_prime_p(c, 1)) */
-        std::vector<uint8_t> keep;
 #ifdef HAVE_CUDA
-        if (batch_gpu_on) {
+        /* only the decisions on the GPU (BPSW as mpz_probab_prime_p(c, 1)) */
+        if (batch_gpu_on && !gpu_all) {
             std::vector<uint64_t> c2 (2 * temp.size ());
             bool fits = true;
             for (size_t i = 0 ; fits && i < temp.size () ; i++) {

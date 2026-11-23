@@ -6,6 +6,8 @@
 #include <vector>
 #include <gmp.h>
 #include "sqrt_gpu_mul.h"
+#include "sqrt_gpu_mul_dev.h"
+#include <cuda_runtime.h>
 
 static double now()
 {
@@ -48,6 +50,52 @@ int main(int argc, char ** argv)
         mpz_clears(a, b, r, NULL);
     }
     printf("400 products (up to 200000 limbs): %d wrong\n", bad);
+    /* batches (sgm_mul_batch_dev): m products of wa x wb limbs with strides,
+     * random and all-ones limbs, leading zero limbs */
+    {
+        int bbad = 0, nb_tests = 0;
+        const size_t shapes[][3] = { {1, 1, 1000}, {2, 2, 5000}, {3, 2, 777},
+            {4, 4, 4096}, {5, 3, 100}, {16, 8, 2000}, {64, 64, 300},
+            {129, 64, 50}, {1000, 1000, 7}, {4096, 2048, 3}, {1, 1, 100000} };
+        for (auto const & sh : shapes) {
+            const size_t wa = sh[0], wb = sh[1], m = sh[2];
+            const size_t sa = wa + 1, sb = 2 * wb, sr = wa + wb + 3;
+            std::vector<uint64_t> A(m * sa), B(m * sb), R(m * sr, 0xdeadbeef);
+            for (size_t k = 0; k < m; k++) {
+                for (size_t i = 0; i < wa; i++) {
+                    A[k * sa + i] = (k % 3 == 0) ? ~(uint64_t) 0 : gmp_urandomb_ui(rs, 32) << 32 | gmp_urandomb_ui(rs, 32);
+                    if (k % 5 == 1 && i + 1 == wa) A[k * sa + i] = 0;  /* leading zero */
+                }
+                for (size_t i = 0; i < wb; i++)
+                    B[k * sb + i] = (k % 3 == 0) ? ~(uint64_t) 0 : gmp_urandomb_ui(rs, 32) << 32 | gmp_urandomb_ui(rs, 32);
+            }
+            uint64_t * dA, * dB, * dR;
+            cudaStream_t st = sgm_stream();
+            cudaMalloc(&dA, A.size() * 8); cudaMalloc(&dB, B.size() * 8); cudaMalloc(&dR, R.size() * 8);
+            cudaMemcpy(dA, A.data(), A.size() * 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dB, B.data(), B.size() * 8, cudaMemcpyHostToDevice);
+            cudaMemcpy(dR, R.data(), R.size() * 8, cudaMemcpyHostToDevice);
+            if (!sgm_mul_batch_dev(dR, sr, dA, sa, wa, dB, sb, wb, m)) { bbad++; continue; }
+            cudaStreamSynchronize(st);
+            cudaMemcpy(R.data(), dR, R.size() * 8, cudaMemcpyDeviceToHost);
+            cudaFree(dA); cudaFree(dB); cudaFree(dR);
+            for (size_t k = 0; k < m; k++) {
+                mpz_t a, b, r;
+                mpz_inits(a, b, r, NULL);
+                mpz_import(a, wa, -1, 8, 0, 0, &A[k * sa]);
+                mpz_import(b, wb, -1, 8, 0, 0, &B[k * sb]);
+                mpz_mul(r, a, b);
+                nb_tests++;
+                for (size_t i = 0; i < wa + wb; i++)
+                    if (R[k * sr + i] != (i < mpz_size(r) ? mpz_getlimbn(r, i) : 0)) { bbad++; break; }
+                for (size_t i = wa + wb; i < sr; i++)
+                    if (R[k * sr + i] != 0xdeadbeef) { bbad++; break; }
+                mpz_clears(a, b, r, NULL);
+            }
+        }
+        printf("%d batched products: %d wrong\n", nb_tests, bbad);
+        bad += bbad;
+    }
     /* timings */
     for (size_t n = 1024; n <= (1u << 20); n *= 2) {
         mpz_t a, b, r;

@@ -694,14 +694,24 @@ test per remaining cofactor. On the GPU now:
   subtractions, conditional subtractions) runs on the GPU without
   returning to the host; the root's reciprocal (Newton, once per call)
   uses GPU products from the host;
-- the classification of the leaves (`batch_gpu_classify`): c = 1, c <= L,
-  or BB <= c <= M and composite, with the same BPSW test as GMP's
-  `mpz_probab_prime_p(c, 1)` (strong base-2 Miller-Rabin, strong Lucas
-  with Selfridge's D, squares excluded), for cofactors below 2^128.
+- the product and remainder trees (`batch_gpu_smooth`): leaves of two
+  limbs (cofactors below 2^128) padded to a power of two with 1, each level
+  of the tree in GPU memory with a fixed width (a node of level i holds a
+  product of 2^i leaves), every level's products in one batched NTT
+  multiplication (`sgm_mul_batch_dev`, `sqrt_gpu_mul_dev.h`); the scaled
+  remainder tree goes down the same way (batched products, then a kernel
+  that truncates and shifts each node by its own bit lengths);
+- the leaves: P mod R from the scaled values, the gcd loop that divides R
+  by its P-smooth part, and the decision per leaf (c = 1, c <= L, or
+  BB <= c <= M and composite, with the same BPSW test as GMP's
+  `mpz_probab_prime_p(c, 1)`: strong base-2 Miller-Rabin, strong Lucas
+  with Selfridge's D, squares excluded). Only the decisions come back.
 
-In las, the GPU this las claimed; in finishbatch, every visible GPU.
-Still on the CPU, to move next: the product and remainder trees below the
-root (their products already go to the GPU when large), the leaves' gcds.
+In las, the GPU this las claimed; in finishbatch, every visible GPU. On the
+host: packing the cofactors, the root's reciprocal (Newton, once per call,
+GPU products) around the reduction of P. Cofactors of more than 128 bits
+(or no GPU memory) go back to the GMP path, whose products still use the
+GPU and whose decisions use `batch_gpu_classify` when they fit.
 
 - `CADO_BATCH_GPU=0`: GMP only. `CADO_BATCH_GPU_MIN=<limbs>`: smallest
   operands sent to the GPU (default 32768). `CADO_BATCH_GPU_CHECK=1`:
@@ -719,15 +729,21 @@ root (their products already go to the GPU when large), the leaves' gcds.
 
 Measured on the dev box while the c180 used the same GPU (so approximate;
 small GPU calls wait ~2 ms for the other process), L = 2^30, B = 2^24,
-200 000 candidates, 8 threads:
+8 threads, whole smoothness test of one side:
 
-| step | GMP | GPU |
-| --- | ---: | ---: |
-| product tree | 0.11 s | 0.10 s |
-| remainder tree (of which root) | 10.7 s (10.3 s) | 0.95 s (0.69 s) |
-| leaves' gcds | 0.04 s | 0.04 s |
-| classification | 0.51 s | 0.01 s |
-| whole smoothness test | 11.4 s | 1.13 s |
+| candidates | GMP | GPU | of which: product tree, root, rest |
+| ---: | ---: | ---: | --- |
+| 20 000 | 6.20 s | 0.74 s | 0.08, 0.58, 0.07 s |
+| 200 000 | 11.37 s | 1.05 s | 0.23, 0.69, 0.12 s |
+| 1 000 000 | 18.77 s | 3.73 s | 0.62, 1.91, 1.11 s |
+
+Checks: the batched products in `sqrt_gpu_mul_test` (113 333 products of
+11 shapes, strides, all-ones and leading-zero operands: 0 wrong);
+`batch_gpu_bench` from 1 to 200 000 candidates, L = 24 to 30, two seeds:
+the same smooth sets as GMP with every decision compared
+(`CADO_BATCH_GPU_CHECK=1`); in las, the F9_batch (2 and 3 levels,
+strategies) and d20 one-sided batch tests use the GPU trees on both sides
+and pass, also with every decision compared.
 
 Product of the primes below 2^30 (once, then read from the batch file):
 48 s -> 19 s. With GMP, the root reduction costs about the same whatever
