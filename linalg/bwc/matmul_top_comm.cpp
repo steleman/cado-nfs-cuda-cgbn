@@ -272,9 +272,17 @@ static void alternative_reduce_scatter_parallel [[maybe_unused]] (pi_comm & xr, 
     /* One job: the loop below would zero rsbuf[0], add our first
      * eitems items into it and copy them back, i.e. leave sibling(0)
      * unchanged at the cost of three passes over the data. njobs is
-     * the same for every thread of xr, so they all leave here. */
-    if (njobs == 1)
+     * the same for every thread of xr, so they all leave here, but
+     * not before the barrier: it is the column-wise serialization that
+     * mmt_vec_reduce_inner relies on (see the comment there: the
+     * matrix product of the other threads of xr may still be reading
+     * the buffers that the caller writes next). Without it, CPU krylov
+     * with several threads in both directions (thr=4x8) failed its
+     * check every 16000 to 36000 iterations on a 2.7M matrix. */
+    if (njobs == 1) {
+        xr.serialize_threads(__FILE__, __LINE__);
         return;
+    }
 
     /* If the rsbuf[] buffers have not yet been allocated, it is time to
      * do so now. We also take the opportunity to possibly re-allocate
