@@ -1157,6 +1157,35 @@ class Cado_NFS_toplevel(object):
         except (OSError, ValueError, subprocess.SubprocessError):
             return 0
 
+    # threads of a CPU sieving client, and threads left per GPU siever
+    # (it keeps about 1.2 cores busy: its subjobs wait on the GPU, which
+    # also cofactors) and for the server
+    CPU_SIEVE_CLIENT_THREADS = 8
+    CPU_SIEVE_RESERVE_PER_GPU = 2
+    CPU_SIEVE_RESERVE = 2
+
+    def set_cpu_sieving_clients(self, t):
+        """ With the GPU siever, las keeps the GPU busy but not the CPU:
+        the threads that the GPU sievers and the server leave go to CPU
+        sieving clients (cado-nfs-client.py --sieve_cpu_threads), which
+        sieve other workunits beside them. slaves.cpu_sieve_clients=0
+        turns them off. """
+        ngpu = self.number_of_gpus_for_las()
+        if not ngpu:
+            return
+        tpc = self.CPU_SIEVE_CLIENT_THREADS
+        free = t - ngpu * self.CPU_SIEVE_RESERVE_PER_GPU \
+            - self.CPU_SIEVE_RESERVE
+        self.parameters.set_if_unset("slaves.cpu_sieve_threads", tpc)
+        self.parameters.set_if_unset("slaves.cpu_sieve_clients",
+                                     max(0, free // tpc))
+        n = self.parameters.get_or_set_default("slaves.cpu_sieve_clients", 0)
+        if n:
+            self.logger.info("%d CPU sieving client(s) of %d threads"
+                             " beside the GPU siever(s)", n,
+                             self.parameters.get_or_set_default(
+                                 "slaves.cpu_sieve_threads", 0))
+
     def set_slaves_parameters(self):
         ''' sets slaves.nrclients and slaves.scriptpath to default values
         >>> slashtmp = tempfile.mkdtemp()
@@ -1227,6 +1256,7 @@ class Cado_NFS_toplevel(object):
                     # time: the clients are for the other tasks
                     nrclients = int((t + tp - 1)//tp)
                     self.parameters.set_if_unset("slaves.nrclients", nrclients)
+                    self.set_cpu_sieving_clients(int(t))
                 elif isinstance(ts, int) \
                    or isinstance(ts, str) and re.match(r'^\d+', ts):
                     ct = max(tp, int(ts))

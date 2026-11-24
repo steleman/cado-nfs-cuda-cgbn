@@ -1585,6 +1585,7 @@ class CadoNFSClient(Program):
                  arch: DashParameter() = None,
                  certsha1: DashParameter() = None,
                  wustatuscheck_interval: Parameter(prefix='--') = None,  # noqa
+                 sieve_cpu_threads: Parameter(prefix='--') = None,  # noqa
                  **kwargs):
         super().__init__(locals(), **kwargs)
 

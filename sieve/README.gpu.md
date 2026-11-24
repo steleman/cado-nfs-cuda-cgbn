@@ -81,6 +81,22 @@ layout stays.
 For clusters whose nodes differ (see the top-level README.gpu.md).
 `las -t gpu-auto` works outside cado-nfs.py too.
 
+The GPU siever keeps the GPU busy but not the CPU (c160, I=14,
+`Machine,8,4`: GPU 96% busy, las at 120% CPU, the machine 86% idle). So
+`cado-nfs.py` also starts CPU sieving clients
+(`cado-nfs-client.py --sieve_cpu_threads N`): they take sieving
+workunits only, beside the one per GPU (theirs do not count against
+`CADO_SIEVE_WU_LIMIT`), and run las with `-t N` and without the GPU
+(`CUDA_VISIBLE_DEVICES=`, `CADO_LAS_GPU_SIEVE=0`, `CADO_LAS_GPU_COFAC=0`).
+By default, clients of 8 threads (`slaves.cpu_sieve_threads`) on the
+threads that the GPU sievers (2 each) and the server (2) leave:
+`slaves.cpu_sieve_clients`, 0 to turn them off; on a cluster
+(`gpu-auto`), set both. c160 on an i9-13900K (32 threads) with an RTX
+PRO 4500: 3 clients of 8 threads sieve 9.9 special-q/s (0.30 s each per
+las) beside the GPU's 93/s, which slows down by about 1%: about 9% more
+special-q. Sieving stops when there are enough relations, without
+waiting for the workunits of the CPU clients.
+
 ## Checks
 
 - `CADO_LAS_GPU_SIEVE_CHECK=1`: las sieves on the CPU, and

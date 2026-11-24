@@ -382,9 +382,11 @@ class WuAccess(object):
     # with its requests), for the per-host limit below
     _client_host = {}
     _client_host_lock = threading.Lock()
+    # the CPU sieving clients (cado-nfs-client.py --sieve_cpu_threads)
+    _client_cpu = set()
 
     def assign(self, clientid, commit=True, timeout_hint=None,
-               host=None, ngpu=None):
+               host=None, ngpu=None, cpu=False):
         """ Finds an available workunit and assigns it to clientid.
             Returns workunit object, or None if no available
             workunit exists """
@@ -398,10 +400,16 @@ class WuAccess(object):
         # against the global limit, the server's number of GPUs. A
         # global limit for everybody throttled a cluster to the server's
         # GPUs.
+        # A CPU sieving client gets sieving workunits only, without that
+        # limit, and the ones it holds do not count against it: it sieves
+        # beside the GPU sievers, on the cores that they leave idle.
         limit = int(os.environ.get("CADO_SIEVE_WU_LIMIT", "0") or 0)
-        if host is not None:
-            with WuAccess._client_host_lock:
+        with WuAccess._client_host_lock:
+            if host is not None:
                 WuAccess._client_host[clientid] = host
+            if cpu:
+                WuAccess._client_cpu.add(clientid)
+            cpus = set(WuAccess._client_cpu)
         hosts = None
         if limit > 0 and host is not None:
             with WuAccess._client_host_lock:
@@ -409,12 +417,17 @@ class WuAccess(object):
             limit = max(1, ngpu) if ngpu is not None else limit
 
         def transaction(cursor):
-            if limit > 0:
+            if cpu:
+                r = self.mapper.table.where(cursor,
+                                            eq={"status": WuStatus.AVAILABLE})
+                r = [x for x in r if "_sieving_" in x["wuid"]][:1]
+            elif limit > 0:
                 r = self.mapper.table.where(cursor,
                                             eq={"status": WuStatus.AVAILABLE})
                 if len(r) and any("_sieving_" in x["wuid"] for x in r):
                     a = self.mapper.table.where(
                         cursor, eq={"status": WuStatus.ASSIGNED})
+                    a = [x for x in a if x["assignedclient"] not in cpus]
                     if hosts is not None:
                         nsieve = sum(1 for x in a if "_sieving_" in x["wuid"]
                                      and hosts.get(x["assignedclient"]) == host)

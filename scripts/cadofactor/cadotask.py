@@ -7181,6 +7181,8 @@ class StartClientsTask(Task):
         return {'hostnames': str,
                 'scriptpath': None,
                 "nrclients": [int],
+                "cpu_sieve_clients": 0,
+                "cpu_sieve_threads": 0,
                 "run": True}
 
     @property
@@ -7286,6 +7288,20 @@ class StartClientsTask(Task):
                 self.launch_one_client(host.strip(),
                                        url,
                                        certsha1=certsha1)
+        # CPU sieving clients: on each host, beside its GPU sievers,
+        # sieving on the cores that these leave idle (cado-nfs-client.py
+        # --sieve_cpu_threads, wudb.py)
+        ncpu = self.params["cpu_sieve_clients"]
+        tcpu = self.params["cpu_sieve_threads"]
+        if ncpu > 0 and tcpu > 0:
+            for host in OrderedDict.fromkeys(self.hosts_to_launch, None):
+                host = host.strip()
+                for i in range(ncpu):
+                    cid = "%s+cpu%d" % (host, i + 1)
+                    self.launch_one_client(
+                        host, url_loc if host == "localhost" else url,
+                        clientid=cid, certsha1=certsha1,
+                        sieve_cpu_threads=tcpu)
         running_clients = [(cid, self.hosts[cid], pid)
                            for (cid, pid) in self.pids.items()]
         s = ", ".join(["%s (Host %s, PID %d)" % t
@@ -7352,7 +7368,8 @@ class StartClientsTask(Task):
     #   then start and add again
     # Client was started, and does still exists. Nothing to do.
 
-    def launch_one_client(self, host, server, *, clientid=None, certsha1=None):
+    def launch_one_client(self, host, server, *, clientid=None, certsha1=None,
+                          sieve_cpu_threads=None):
         if clientid is None:
             clientid = self.make_unique_id(host)
         # Check if client is already running
@@ -7375,6 +7392,7 @@ class StartClientsTask(Task):
                                                      clientid=clientid,
                                                      daemon=True,
                                                      certsha1=certsha1,
+                                                     sieve_cpu_threads=sieve_cpu_threads,
                                                      **self.progparams[0])
         if host == "localhost":
             process = cadocommand.Command(cado_nfs_client)

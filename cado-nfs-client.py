@@ -834,6 +834,30 @@ class WorkunitProcessor(object):
 
         return ' '.join(mangled)
 
+    @staticmethod
+    def is_las_command(command):
+        words = command.split()
+        return bool(words) and os.path.basename(words[0]) == "las"
+
+    @staticmethod
+    def cpu_sieving(command, threads):
+        """ las on the CPU alone, for a --sieve_cpu_threads client: its
+        own thread count instead of the GPU layout's (-t Machine,8,4),
+        and no GPU, so that it neither sieves, cofactors nor claims a
+        device there (the GPU sievers of the host have them) """
+        words = command.split()
+        try:
+            i = words.index("-t")
+            words[i + 1] = str(threads)
+        except (ValueError, IndexError):
+            words += ["-t", str(threads)]
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["CADO_LAS_GPU_SIEVE"] = "0"
+        env["CADO_LAS_GPU_COFAC"] = "0"
+        logging.info("Sieving on the CPU with %s threads", threads)
+        return " ".join(words), env
+
     def _locate_binary_file(self, f):
         filename = f['filename']
         if self.settings["BINDIR"]:
@@ -897,6 +921,14 @@ class WorkunitProcessor(object):
 
             command = self.apply_overrides(command)
 
+            kwargs = {}
+            if renice_func is not None:
+                kwargs["preexec_fn"] = renice_func
+            cpu_threads = self.settings.get("SIEVE_CPU_THREADS")
+            if cpu_threads and self.is_las_command(command):
+                command, kwargs["env"] = self.cpu_sieving(command,
+                                                          cpu_threads)
+
             stdin = None
             if my_stdin_filename in files:
                 raise ValueError("I think that this code is dead"
@@ -912,8 +944,8 @@ class WorkunitProcessor(object):
 
             rc, stdout, stderr = run_command(command,
                                              stdin=stdin,
-                                             preexec_fn=renice_func,
-                                             statuschecker=wustatuscheck)
+                                             statuschecker=wustatuscheck,
+                                             **kwargs)
 
             # steal stdout/stderr, put them to files.
             out = files.get(my_stdout_filename)
@@ -1514,6 +1546,8 @@ class InputDownloader(object):
             # size, whatnot.
             options = dict(clientid=self.settings["CLIENTID"],
                            host=client_host(), ngpu=str(client_ngpu()))
+            if self.settings.get("SIEVE_CPU_THREADS"):
+                options["cpu"] = "1"
 
             # will not throw, or maybe NoMoreServers
             peer = self.get_missing_file(url,
@@ -1895,6 +1929,13 @@ OPTIONAL_SETTINGS = {
                                 "A number of seconds to wait between each "
                                 "check of the status of workunit. If set to "
                                 "None (the default) no check is performed"),
+    "SIEVE_CPU_THREADS":  (None,
+                           "Sieve on the CPU only, with this many las"
+                           " threads: the client asks for sieving"
+                           " workunits only, which the server hands out"
+                           " beside the one per GPU of the host, and runs"
+                           " las without the GPU (for the cores that the"
+                           " GPU sievers leave idle)"),
     }
 
 

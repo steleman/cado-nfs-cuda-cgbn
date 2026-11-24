@@ -530,11 +530,13 @@ recent than 3.1.3) fixes this.
             ngpu = int(flask.request.form.get('ngpu', ''))
         except ValueError:
             ngpu = None
+        # a CPU sieving client (cado-nfs-client.py --sieve_cpu_threads)
+        cpu = flask.request.form.get('cpu') == '1'
 
         # we might want to make the timeout dependent on the clientid.
         wu = self.get_wuaccess().assign(clientid,
                                         timeout_hint=self.timeout_hint,
-                                        host=host, ngpu=ngpu)
+                                        host=host, ngpu=ngpu, cpu=cpu)
 
         if not wu:
             # This flag is to downgrade the logging level. Ugly.
