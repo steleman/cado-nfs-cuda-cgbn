@@ -4,10 +4,13 @@
 #include <cstdlib>
 #include <cstdint>
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 #include <gmp.h>
 #include "fmt/base.h"
@@ -149,6 +152,24 @@ struct check_data {
         return A->vec_is_zero(ahead, nchecks);
     }
 };
+
+/* Every thread sees the failed check. exit() is not thread-safe: from
+ * all threads at once, the exit handlers (with CUDA/NCCL linked in, the
+ * runtime's __cudaUnregisterBinaryUtil) race and the process dies of a
+ * segfault instead of exiting with status 1. One thread prints and
+ * exits, the others wait for the process to end. */
+static void failed_check_exit(int iteration)
+{
+    static std::atomic_flag exiting = ATOMIC_FLAG_INIT;
+    if (!exiting.test_and_set()) {
+        fmt::print("Failed check at iteration {}\n", iteration);
+        fflush(stdout);
+        fflush(stderr);
+        exit(1);
+    }
+    for(;;)
+        pause();
+}
 
 static void * krylov_prog(parallelizing_info & pi, cxx_param_list & pl, void * arg MAYBE_UNUSED)
 {
@@ -371,11 +392,8 @@ static void * krylov_prog(parallelizing_info & pi, cxx_param_list & pl, void * a
         pi.interleaving_flip();
         pi.interleaving_flip();
 
-        if (C && !C->verify(ymy[0], gxvecs, nx)) {
-            fmt::print("Failed check at iteration {}\n",
-                    s + bw->interval);
-            exit(1);
-        }
+        if (C && !C->verify(ymy[0], gxvecs, nx))
+            failed_check_exit(s + bw->interval);
 
 
         mmt_vec_untwist(mmt, ymy[0]);
