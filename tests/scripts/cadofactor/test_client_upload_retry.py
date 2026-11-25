@@ -45,7 +45,8 @@ result = os.path.join(wdir, "result.txt")
 with open(result, "wb") as f:
     f.write(PAYLOAD)
 
-server = client.Server(0, f"http://127.0.0.1:{httpd.server_port}")
+settings = { "NO_CN_CHECK" : False }
+server = client.Server(0, f"http://127.0.0.1:{httpd.server_port}", settings)
 wu = types.SimpleNamespace(is_stale=lambda: False,
                            get_id=lambda: "fake_wu",
                            get_peer=lambda: server)

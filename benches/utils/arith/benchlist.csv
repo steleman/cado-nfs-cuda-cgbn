@@ -1,0 +1,44 @@
+Name,Command line,Type
+arith_mul_64,./arith bits=64 bench=mul walltime=5,Embedded
+arith_sqr_64,./arith bits=64 bench=sqr walltime=5,Embedded
+arith_add+sub_64,./arith bits=64 bench=add+sub walltime=5,Embedded
+arith_dadd_64,./arith bits=64 bench=dadd walltime=5,Embedded
+arith_div3_64,./arith bits=64 bench=div3 walltime=5,Embedded
+arith_pow_64,./arith bits=64 bench=pow walltime=5,Embedded
+arith_2pow_64,./arith bits=64 bench=2pow walltime=5,Embedded
+arith_inv_64,./arith bits=64 bench=inv walltime=5,Embedded
+arith_gcd_64,./arith bits=64 bench=gcd walltime=5,Embedded
+arith_isprime_64,./arith bits=64 bench=isprime walltime=5,Embedded
+
+arith_mul_96,./arith bits=96 bench=mul walltime=5,Embedded
+arith_sqr_96,./arith bits=96 bench=sqr walltime=5,Embedded
+arith_add+sub_96,./arith bits=96 bench=add+sub walltime=5,Embedded
+arith_dadd_96,./arith bits=96 bench=dadd walltime=5,Embedded
+arith_div3_96,./arith bits=96 bench=div3 walltime=5,Embedded
+arith_pow_96,./arith bits=96 bench=pow walltime=5,Embedded
+arith_2pow_96,./arith bits=96 bench=2pow walltime=5,Embedded
+arith_inv_96,./arith bits=96 bench=inv walltime=5,Embedded
+arith_gcd_96,./arith bits=96 bench=gcd walltime=5,Embedded
+arith_isprime_96,./arith bits=96 bench=isprime walltime=5,Embedded
+
+arith_mul_126,./arith bits=126 bench=mul walltime=5,Embedded
+arith_sqr_126,./arith bits=126 bench=sqr walltime=5,Embedded
+arith_add+sub_126,./arith bits=126 bench=add+sub walltime=5,Embedded
+arith_dadd_126,./arith bits=126 bench=dadd walltime=5,Embedded
+arith_div3_126,./arith bits=126 bench=div3 walltime=5,Embedded
+arith_pow_126,./arith bits=126 bench=pow walltime=5,Embedded
+arith_2pow_126,./arith bits=126 bench=2pow walltime=5,Embedded
+arith_inv_126,./arith bits=126 bench=inv walltime=5,Embedded
+arith_gcd_126,./arith bits=126 bench=gcd walltime=5,Embedded
+arith_isprime_126,./arith bits=126 bench=isprime walltime=5,Embedded
+
+arith_mul_150,./arith bits=150 bench=mul walltime=5,Embedded
+arith_sqr_150,./arith bits=150 bench=sqr walltime=5,Embedded
+arith_add+sub_150,./arith bits=150 bench=add+sub walltime=5,Embedded
+arith_dadd_150,./arith bits=150 bench=dadd walltime=5,Embedded
+arith_div3_150,./arith bits=150 bench=div3 walltime=5,Embedded
+arith_pow_150,./arith bits=150 bench=pow walltime=5,Embedded
+arith_2pow_150,./arith bits=150 bench=2pow walltime=5,Embedded
+arith_inv_150,./arith bits=150 bench=inv walltime=5,Embedded
+arith_gcd_150,./arith bits=150 bench=gcd walltime=5,Embedded
+arith_isprime_150,./arith bits=150 bench=isprime walltime=5,Embedded

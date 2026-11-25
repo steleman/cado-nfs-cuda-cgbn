@@ -63,69 +63,6 @@ endif()
 
 enable_language(ASM)
 
-# Optional NVIDIA GPU support (all the GPU code). On by default when
-# nvcc is found; -DENABLE_CUDA=OFF turns it off (with the top-level
-# Makefile: CMAKE_EXTRA_ARGS="-DENABLE_CUDA=OFF", in local.sh or the
-# environment). CMAKE_CUDA_ARCHITECTURES, if not given, is
-# $CADO_CUDA_ARCHITECTURES, else the GPUs of the build host, else (a
-# build host without a GPU, such as a cluster's login node) the
-# production GPUs: B200 (sm_100) and RTX PRO 6000 (sm_120), with PTX for
-# later ones.
-option(ENABLE_CUDA "Build the NVIDIA GPU code (bwc mm_impl=cuda)" ON)
-if(ENABLE_CUDA)
-    include(CheckLanguage)
-    check_language(CUDA)
-    if(CMAKE_CUDA_COMPILER)
-        if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-            if(DEFINED ENV{CADO_CUDA_ARCHITECTURES})
-                set(CMAKE_CUDA_ARCHITECTURES "$ENV{CADO_CUDA_ARCHITECTURES}")
-            else()
-                execute_process(COMMAND nvidia-smi --query-gpu=compute_cap
-                    --format=csv,noheader
-                    RESULT_VARIABLE cado_smi_result
-                    OUTPUT_VARIABLE cado_smi_caps ERROR_QUIET)
-                if(cado_smi_result EQUAL 0 AND cado_smi_caps MATCHES "[0-9]")
-                    set(CMAKE_CUDA_ARCHITECTURES native)
-                else()
-                    set(CMAKE_CUDA_ARCHITECTURES "100-real;120-real;120-virtual")
-                endif()
-            endif()
-        endif()
-        enable_language(CUDA)
-        set(CMAKE_CUDA_STANDARD 20)
-        set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-        find_package(CUDAToolkit REQUIRED)
-        set(HAVE_CUDA 1)
-        # CGBN (header only): the cofactor filter of las, the signs of
-        # characters. $CGBN_HOME/include, else the usual places.
-        find_path(CGBN_INCLUDE_DIR cgbn/cgbn.h
-            HINTS ENV CGBN_HOME PATH_SUFFIXES include
-            PATHS /usr/local/include /usr/include)
-        if(NOT CGBN_INCLUDE_DIR)
-            message(FATAL_ERROR "CUDA is enabled but cgbn/cgbn.h was not found;"
-                " set CGBN_HOME, or -DENABLE_CUDA=OFF")
-        endif()
-        message(STATUS "CGBN: ${CGBN_INCLUDE_DIR}")
-        message(STATUS "CUDA enabled: ${CMAKE_CUDA_COMPILER} (architectures ${CMAKE_CUDA_ARCHITECTURES})")
-        # NCCL: GPU to GPU exchanges in bwc with several MPI jobs
-        option(ENABLE_NCCL "Use NCCL for multi-GPU bwc" ON)
-        if(ENABLE_NCCL)
-            find_path(NCCL_INCLUDE_DIR nccl.h
-                HINTS ENV NCCL_HOME PATH_SUFFIXES include)
-            find_library(NCCL_LIBRARY nccl
-                HINTS ENV NCCL_HOME PATH_SUFFIXES lib lib64)
-            if(NCCL_INCLUDE_DIR AND NCCL_LIBRARY)
-                set(HAVE_NCCL 1)
-                message(STATUS "NCCL enabled: ${NCCL_LIBRARY}")
-            else()
-                message(STATUS "NCCL not found; multi-GPU bwc exchanges go through MPI")
-            endif()
-        endif()
-    else()
-        message(STATUS "CUDA not found; GPU code disabled")
-    endif()
-endif()
-
 # must be done early, but after project()
 include(config/xcode.cmake)
 
@@ -219,10 +156,6 @@ elseif(CMAKE_C_COMPILER_ID MATCHES "IntelLLVM")
     # way. We rarely depend on this in cado-nfs, so let's stick to usual
     # behavior.
     set (CMAKE_C_FLAGS   "-ffp-model=precise -std=c99 ${CMAKE_C_FLAGS}")
-elseif(CMAKE_C_COMPILER_ID MATCHES "Intel")
-    message(STATUS "Applying flags for icc")
-    set (CMAKE_C_FLAGS   "-W -Wall -wd13200,13203 ${CMAKE_C_FLAGS}")
-    set (CMAKE_C_FLAGS   "-std=c99 ${CMAKE_C_FLAGS}")
 elseif(CMAKE_C_COMPILER_ID MATCHES "AppleClang" OR CMAKE_HOST_SYSTEM_NAME
         STREQUAL "Darwin" AND CMAKE_C_COMPILER_ID MATCHES "Clang" )
     set (CMAKE_C_FLAGS   "-std=c99 -W -Wall ${CMAKE_C_FLAGS}")
@@ -274,8 +207,6 @@ elseif(CMAKE_C_COMPILER_ID MATCHES "IntelLLVM")
     endif()
     set (CMAKE_CXX_FLAGS "-ffp-model=precise -std=c++20 ${CMAKE_CXX_FLAGS}")
     message(STATUS "Enabling C++20 support")
-elseif(CMAKE_C_COMPILER_ID MATCHES "Intel")
-    message(FATAL_ERROR "cado-nfs requires icx and does not work with older icc")
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "AppleClang" OR CMAKE_HOST_SYSTEM_NAME
         STREQUAL "Darwin" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
     # 16 is probably a bit excessive. Vanilla clang-14 works, so it might
@@ -305,7 +236,7 @@ elseif(CMAKE_CXX_COMPILER_ID MATCHES "^Clang")
     endif()
     message(STATUS "Enabling C++20 support")
 else()
-    message(WARNING "C++ compiler not recognized. Setting -std=c++20 as a wild guess")
+    message(WARNING "C++ compiler (${CMAKE_CXX_COMPILER_ID}) not recognized. Setting -std=c++20 as a wild guess")
     set (CMAKE_CXX_FLAGS   "-std=c++20 ${CMAKE_CXX_FLAGS}")
 endif()
 
@@ -410,8 +341,9 @@ else()
     check_cpu_feature(popcnt PREREQUISITES HAVE_SSSE3)
     check_cpu_feature(avx PREREQUISITES HAVE_SSE41)
     check_cpu_feature(pclmul PREREQUISITES HAVE_SSE41)
+    check_cpu_feature(fma PREREQUISITES HAVE_AVX)
+    check_cpu_feature(avx2 PREREQUISITES HAVE_AVX)
     set(b USE_ONLY_ASSEMBLY_INSTRUCTIONS_THAT_VALGRIND_KNOWS_ABOUT)
-    check_cpu_feature(avx2 PREREQUISITES HAVE_AVX BLOCKERS ${b})
     check_cpu_feature(avx512f PREREQUISITES HAVE_AVX BLOCKERS ${b})
     include(config/bug30057.cmake)
     check_cpu_feature(avx512vl PREREQUISITES HAVE_AVX512F BLOCKERS ${b})
@@ -648,6 +580,7 @@ add_subdirectory (linalg/bwc)
 add_subdirectory (misc)
 add_subdirectory (scripts)
 add_subdirectory (tests EXCLUDE_FROM_ALL)
+add_subdirectory (benches EXCLUDE_FROM_ALL)
 
 add_custom_target(dist
     COMMAND scripts/dist.sh ${package_basename}

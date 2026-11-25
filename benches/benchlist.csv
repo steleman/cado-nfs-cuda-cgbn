@@ -1,0 +1,2 @@
+Name,Command line,Type,Environment
+full_c30, ../cado-nfs.py --server-threads 2 999073468111577057576445816581 slaves.downloadretry=1,External,OMP_DYNAMIC=true OMP_NUM_THREADS=16 OMP_THREAD_LIMIT=16

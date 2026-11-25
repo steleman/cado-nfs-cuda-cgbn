@@ -474,14 +474,7 @@ void cxx_param_list::print_command_line(FILE * stream) const
     }
     if (verbose_enabled(CADO_VERBOSE_PRINT_COMPILATION_INFO)) {
 #ifdef  __GNUC__
-#ifndef __ICC
         fmt::print(stream, "# Compiled with gcc " __VERSION__ "\n");
-#else
-        /* icc defines __GNUC__ too */
-        fmt::print(stream, "# Compiled with icc {}.{}.{} (gcc version {}.{}.{} compatibility)\n",
-                 __ICC / 100, __INTEL_COMPILER % 100, __INTEL_COMPILER_UPDATE,
-                 __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
-#endif
 
         /* Apple Clang (based on llvm) identifies itself as a flavour of GNUC 4.2.1
            but seems to compile CADO-NFS properly 

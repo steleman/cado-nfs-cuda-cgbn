@@ -476,7 +476,7 @@ class NoMoreServers(Exception):
 
 
 class Server(object):
-    def __init__(self, index, url, cafile=None, certdigest=None):
+    def __init__(self, index, url, settings, cafile=None, certdigest=None):
         print(f"url={url}")
         self.index = index
         self.url = url
@@ -489,6 +489,7 @@ class Server(object):
         self.ip, self.port = netloc.split(':')
         self.port = int(self.port)
         self.cert_downloaded = False
+        self.no_cn_check = settings["NO_CN_CHECK"]
 
     def disable(self):
         self.enable = False
@@ -582,7 +583,8 @@ class Server(object):
         return True
 
     def _req(self, req, ep, *args, **kwargs):
-        kwargs['verify'] = self.cafile if self.cafile else False
+        kwargs['verify'] = self.cafile \
+            if (self.cafile and not self.no_cn_check) else False
         logging.debug(f"arguments to {req} {ep}: %s", kwargs)
         resp = getattr(requests, req)(self.get_url(ep), *args, **kwargs)
         self.worked_once = True
@@ -612,7 +614,7 @@ class ServerPool(object):  # {{{
                 logging.warning("Option --certsha1 makes sense only with"
                                 " https URLs, ignoring it.")
             for i, ss in enumerate(settings["SERVER"]):
-                self.servers.append(Server(i, ss))
+                self.servers.append(Server(i, ss, settings))
             return
 
         if settings["CERTSHA1"] is None and not settings["NO_CN_CHECK"]:
@@ -625,7 +627,7 @@ class ServerPool(object):  # {{{
                             " but no --certsha1 option,"
                             " NO SSL VALIDATION WILL BE PERFORMED.")
             for i, ss in enumerate(settings["SERVER"]):
-                self.servers.append(Server(i, ss))
+                self.servers.append(Server(i, ss, settings))
             return
 
         if len(settings["CERTSHA1"]) != len(settings["SERVER"]):
@@ -641,7 +643,7 @@ class ServerPool(object):  # {{{
             if scheme == "https":
                 cafile = os.path.join(settings["DLDIR"],
                                       "server.%s.pem" % certsha1)
-            self.servers.append(Server(i, ss, cafile, certsha1))
+            self.servers.append(Server(i, ss, settings, cafile, certsha1))
 
             # Try downloading the certificate once. If connection is
             # refused, proceed to daemonizing - hopefully server will
@@ -1510,8 +1512,7 @@ class InputDownloader(object):
             url = self.settings["GETWUPATH"]
             # we could maybe add more options, like architecture, qrange
             # size, whatnot.
-            options = dict(clientid=self.settings["CLIENTID"],
-                           host=client_host(), ngpu=str(client_ngpu()))
+            options = dict(clientid=self.settings["CLIENTID"])
 
             # will not throw, or maybe NoMoreServers
             peer = self.get_missing_file(url,
@@ -1809,44 +1810,6 @@ REQUIRED_SETTINGS = {
     }
 
 
-def client_host():
-    """ The host name sent with workunit requests: with the GPU siever,
-    the server hands out at most as many sieving workunits at a time to
-    the clients of a host as it has GPUs. CADO_CLIENT_HOST overrides it
-    (testing several "hosts" on one machine). """
-    return os.environ.get("CADO_CLIENT_HOST") or socket.gethostname()
-
-
-_client_ngpu = None
-
-
-def client_ngpu():
-    """ The number of GPUs of this host: CADO_CLIENT_NGPU, else the
-    devices that CUDA_VISIBLE_DEVICES leaves, else nvidia-smi -L; 0 when
-    there is none or nvidia-smi is missing. """
-    global _client_ngpu
-    if _client_ngpu is not None:
-        return _client_ngpu
-    n = 0
-    e = os.environ.get("CADO_CLIENT_NGPU")
-    if e is not None and e.strip().isdigit():
-        n = int(e)
-    else:
-        try:
-            out = subprocess.run(["nvidia-smi", "-L"], capture_output=True,
-                                 text=True, timeout=30).stdout
-            n = sum(1 for line in out.splitlines()
-                    if line.startswith("GPU "))
-        except (OSError, subprocess.SubprocessError):
-            n = 0
-        v = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if v is not None:
-            v = [x for x in v.split(",") if x.strip() != ""]
-            n = min(n, len(v)) if n else 0
-    _client_ngpu = n
-    return n
-
-
 # Optional settings with defaults, overrideable on command line,
 # and a help text
 OPTIONAL_SETTINGS = {
@@ -1981,23 +1944,10 @@ if __name__ == '__main__':
         return options
 
     def makedirs(path, mode=None, exist_ok=False):
-        # Python 3.2 os.makedirs() has exist_ok, but older Python do not
-        if sys.version_info[0:2] >= (3, 2):
-            if mode is None:
-                os.makedirs(path, exist_ok=exist_ok)
-            else:
-                os.makedirs(path, mode=mode, exist_ok=exist_ok)
+        if mode is None:
+            os.makedirs(path, exist_ok=exist_ok)
         else:
-            try:
-                if mode is None:
-                    os.makedirs(path)
-                else:
-                    os.makedirs(path, mode=mode)
-            except OSError as e:
-                if e.errno == errno.EEXIST and exist_ok:
-                    pass
-                else:
-                    raise
+            os.makedirs(path, mode=mode, exist_ok=exist_ok)
 
     options = parse_cmdline()
 

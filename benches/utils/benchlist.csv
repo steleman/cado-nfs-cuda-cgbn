@@ -1,0 +1,5 @@
+Name,Command line,Type
+double_poly_roots_eval,./double_poly_roots bench=eval iters=100 walltime=5,Embedded
+double_poly_roots_legacy_eval,./double_poly_roots bench=legacy_eval iters=100 walltime=5,Embedded
+double_poly_roots_positive_roots,./double_poly_roots bench=positive_roots iters=100 walltime=5,Embedded
+double_poly_roots_legacy_positive_roots,./double_poly_roots bench=legacy_positive_roots iters=100 walltime=5,Embedded

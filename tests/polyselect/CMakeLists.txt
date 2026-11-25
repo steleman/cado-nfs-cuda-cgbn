@@ -245,8 +245,6 @@ cado_define_test(polyselect_alpha
     EXPECT_SHA1 8b201673b02315a04a5887453b636d5de95fead2
     TARGET_DEPENDENCIES skewness)
 
-cado_define_test(bench_lognorm.cpp ARGUMENTS -iter 100 -unit 100 LIBRARIES polyselect_common)
-
 # the pairs printed by dlpolyselect have a common root modulo N
 cado_define_test(test_dlpolyselect_pairs
     ENVIRONMENT

@@ -95,7 +95,7 @@ step_build1() {
         (cd $source_tree;
         nix-build shell.nix ${CFLAGS+ --argstr CFLAGS "$CFLAGS"} \
                   ${CXXFLAGS+ --argstr CXXFLAGS "$CXXFLAGS"}\
-                  ${MPI+ --argstr MPI "$MPI"}\
+                  ${MPI:+ --arg MPI true}\
                   ${LDFLAGS+ --argstr LDFLAGS "$LDFLAGS"}\
                   ${FLAGS_SIZE+ --argstr FLAGS_SIZE "$FLAGS_SIZE"}\
                   ${BWC_GF2_ARITHMETIC_BACKENDS+ --argstr BWC_GF2_ARITHMETIC_BACKENDS "$BWC_GF2_ARITHMETIC_BACKENDS"}\

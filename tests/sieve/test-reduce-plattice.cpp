@@ -73,11 +73,7 @@
 #include "reduce-plattice/las-reduce-plattice-reference2.hpp"
 
 #if defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM) &&                                \
-    !(defined(__APPLE_CC__) && defined(__llvm__) && __APPLE_CC__ == 5621) &&   \
-    !defined(__INTEL_COMPILER)
-/* icc can't compile the avx512 code if we happen to enable this code.
- * https://community.intel.com/t5/Intel-C-Compiler/asm-callq-and-kand-mask8-intrinsic-generate-vkmovb-quot-no-such/m-p/1140906
- */
+    !(defined(__APPLE_CC__) && defined(__llvm__) && __APPLE_CC__ == 5621)
 #define TEST_ASSEMBLY_CODE_DELETED_BY_5f258ce8b
 #endif
 

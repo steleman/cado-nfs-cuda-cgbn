@@ -6,6 +6,8 @@
   cc ? stdenv.cc,
   llvmPackages,
 
+  doBench ? false,
+
   doCheck ? false,
   ctestCheckHook,
 
@@ -15,12 +17,12 @@
   python3,
   bc,
   git,
-  hwloc, fmt, gmp, mpfr, libmpc, ecm,
+  hwloc, fmt, gmp, mpfr, libmpc, ecm, openmpi,
   openssh, rsync, gzip,
 
   CFLAGS ? null,
   CXXFLAGS ? null,
-  MPI ? null,
+  MPI ? false,
   LDFLAGS ? null,
   FLAGS_SIZE ? null,
   BWC_GF2_ARITHMETIC_BACKENDS ? null,
@@ -32,7 +34,8 @@
   #CHECKS_EXPENSIVE
   #TIMEOUT_SCALE
   ...}:
-let runtimeLookedUpBins = [openssh rsync gzip coreutils hostname]; in
+let runtimeLookedUpBins = [openssh rsync gzip coreutils hostname]
+++ lib.optionals MPI [ openmpi ]; in
 stdenvNoCC.mkDerivation {
   pname = "cado-nfs";
   version = "3.0.0";
@@ -46,7 +49,8 @@ stdenvNoCC.mkDerivation {
     bc
     hostname
     makeWrapper
-  ] ++ lib.optionals useNixCC [ cc ];
+  ] ++ lib.optionals useNixCC [ cc ]
+    ++ lib.optionals (MPI || false) [ openmpi ];
 
   CFLAGS = CFLAGS;
   CXXFLAGS = CXXFLAGS;
@@ -63,6 +67,9 @@ stdenvNoCC.mkDerivation {
     patchShebangs --build ./scripts/list_modified_files.sh
   '';
 
+  postBuild = if doBench then ''cmake --build . --target benchmarks -- -k''
+              else null;
+
   nativeCheckInputs = [ ctestCheckHook ];
 
   preCheck = ''
@@ -74,20 +81,31 @@ stdenvNoCC.mkDerivation {
   doCheck=doCheck;
   ctestFlags="--repeat after-timeout:3";
 
-  postInstall = ''
+  postInstall = (if doBench then
+  ''
+    cmake --install benches
+  '' else "") +
+  ''
     wrapProgram $out/bin/cado-nfs.py \
         --set PATH ${lib.makeBinPath runtimeLookedUpBins}
 
     wrapProgram $out/bin/cado-nfs-client.py \
         --set PATH ${lib.makeBinPath runtimeLookedUpBins}
 
+    wrapProgram $out/lib/cado-nfs-3.0.0/linalg/bwc/bwc.pl \
+        --set NEEDS_MPD 0 \
+        --set PATH ${lib.makeBinPath runtimeLookedUpBins}
+
     patchShebangs --host $out/lib
   ''; # We need to patchShebangs in lib too, because we install scripts there.
 
+    # The patch in bwc.pl is needed because the lack of ompi_info confuses
+    # its MPI detection logic. On the other hand, we know we're building against
+    # OpenMPI.
 
   buildInputs = [
     hwloc fmt gmp mpfr libmpc ecm perl
     (python3.withPackages (ps: [ ps.flask ps.requests ]))
   ] ++ runtimeLookedUpBins
-    ++ lib.optionals (cc.isClang or false) [ llvmPackages.openmp ];
+    ++ lib.optionals (cc.isClang || false) [ llvmPackages.openmp ];
 }

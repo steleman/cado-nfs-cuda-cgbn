@@ -1,0 +1,5 @@
+Name,Command line,Type
+lognorm_l2_lognorm, ./lognorm bits=60 iters=100 bench=l2_lognorm degree=6 walltime=5,Embedded
+lognorm_l2_skewness, ./lognorm bits=60 iters=100 bench=l2_skewness degree=6 walltime=5,Embedded
+lognorm_l2_combined_skewness2, ./lognorm bits=60 iters=100 bench=l2_combined_skewness2 degree=6 walltime=5,Embedded
+lognorm_l2_skew_lognorm, ./lognorm bits=60 iters=100 bench=l2_skew_lognorm degree=6 walltime=5,Embedded

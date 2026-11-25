@@ -1,7 +1,7 @@
-/* Some commonly used assembly helper macros for arithmetic on 
-   unsigned 64-bit integers. 
+/* Some commonly used assembly helper macros for arithmetic on
+   unsigned 64-bit integers.
    Defining U64ARITH_VERBOSE_ASM puts in the asm output a line for each
-   function call that shows what registers/memory locations the operands 
+   function call that shows what registers/memory locations the operands
    are in.
    Defining U64ARITH_NO_ASM avoids asm macros and uses the C fallback code
    where available. This can be used for testing the fallback code.
@@ -23,9 +23,9 @@ extern "C" {
 #endif
 
 /** Test whether a1:a2 > b1:b2
- * 
+ *
  * Let a = a1 + 2^64 * a2, b = b1 + 2^64 * b2. Return 1 if a > b,
- * and 0 otherwise. 
+ * and 0 otherwise.
  */
 CADO_INLINE int
 u64arith_gt_2_2(uint64_t a1, uint64_t a2, uint64_t b1, uint64_t b2) ATTRIBUTE((const));
@@ -33,18 +33,18 @@ CADO_INLINE int
 u64arith_gt_2_2(const uint64_t a1, const uint64_t a2,
                 const uint64_t b1, const uint64_t b2)
 {
-#if defined(GENUINE_GCC) && __GNUC__ >= 8 && defined(HAVE_INT128)
+#if defined(GENUINE_GNUC) && defined(HAVE_INT128)
     _u64arith_union2_t a = {{a1, a2}}, b = {{b1, b2}};
-    return a > b;
+    return a.y > b.y;
 #else
     return a2 > b2 || (a2 == b2 && a1 > b1);
 #endif
 }
 
 /** Test whether a1:a2 >= b1:b2
- * 
+ *
  * Let a = a1 + 2^64 * a2, b = b1 + 2^64 * b2. Return 1 if a >= b,
- * and 0 otherwise. 
+ * and 0 otherwise.
  */
 CADO_INLINE int
 u64arith_ge_2_2(uint64_t a1, uint64_t a2, uint64_t b1, uint64_t b2) ATTRIBUTE((const));
@@ -52,19 +52,19 @@ CADO_INLINE int
 u64arith_ge_2_2(const uint64_t a1, const uint64_t a2,
                 const uint64_t b1, const uint64_t b2)
 {
-#if defined(GENUINE_GCC) && __GNUC__ >= 8 && defined(HAVE_INT128)
-    _u64arith_union2_t a = {{a1, a2}, b = {b1, b2}};
-    return a >= b;
+#if defined(GENUINE_GNUC) && __GNUC__ >= 8 && defined(HAVE_INT128)
+    _u64arith_union2_t a = {{a1, a2}}, b = {{b1, b2}};
+    return a.y >= b.y;
 #else
   return a2 > b2 || (a2 == b2 && a1 >= b1);
 #endif
-    
+
 }
 
 /** Test whether a1:a2 < b1:b2
- * 
+ *
  * Let a = a1 + 2^64 * a2, b = b1 + 2^64 * b2. Return 1 if a < b,
- * and 0 otherwise. 
+ * and 0 otherwise.
  */
 CADO_INLINE int
 u64arith_lt_2_2(uint64_t a1, uint64_t a2, uint64_t b1, uint64_t b2) ATTRIBUTE((const));
@@ -72,19 +72,19 @@ CADO_INLINE int
 u64arith_lt_2_2(const uint64_t a1, const uint64_t a2,
                 const uint64_t b1, const uint64_t b2)
 {
-#if defined(GENUINE_GCC) && __GNUC__ >= 8 && defined(HAVE_INT128)
+#if defined(GENUINE_GNUC) && __GNUC__ >= 8 && defined(HAVE_INT128)
     _u64arith_union2_t a = {{a1, a2}}, b = {{b1, b2}};
-    return a < b;
+    return a.y < b.y;
 #else
   return a2 < b2 || (a2 == b2 && a1 < b1);
 #endif
-    
+
 }
 
 /** Test whether a1:a2 <= b1:b2
- * 
+ *
  * Let a = a1 + 2^64 * a2, b = b1 + 2^64 * b2. Return 1 if a <= b,
- * and 0 otherwise. 
+ * and 0 otherwise.
  */
 CADO_INLINE int
 u64arith_le_2_2(uint64_t a1, uint64_t a2, uint64_t b1, uint64_t b2) ATTRIBUTE((const));
@@ -92,45 +92,29 @@ CADO_INLINE int
 u64arith_le_2_2(const uint64_t a1, const uint64_t a2,
                 const uint64_t b1, const uint64_t b2)
 {
-#if defined(GENUINE_GCC) && __GNUC__ >= 8 && defined(HAVE_INT128)
+#if defined(GENUINE_GNUC) && defined(HAVE_INT128)
     _u64arith_union2_t a = {{a1, a2}}, b = {{b1, b2}};
-    return a <= b;
+    return a.y <= b.y;
 #else
   return a2 < b2 || (a2 == b2 && a1 <= b1);
 #endif
-    
+
 }
 
 /** Add r1:r2 += a1:a2 with carry propagation
- * 
+ *
  * Let r = r1 + 2^64 * r2, a = a1 + 2^64 * a2. Set r1:r2 := (r+a) mod 2^128.
  */
 CADO_INLINE void
-u64arith_add_2_2 (uint64_t *r1, uint64_t *r2, 
+u64arith_add_2_2 (uint64_t *r1, uint64_t *r2,
 		  const uint64_t a1, const uint64_t a2)
 {
-#if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM) \
-    && ( defined(GENUINE_GNUC) && __GNUC__ <= 7 || defined(__INTEL_COMPILER) )
-#ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_add_2_2 (%0, %1, %2, %3)\n" : : 
-           "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
-#endif
-  __asm__ __VOLATILE (
-    "addq %2, %0\n\t"
-    "adcq %3, %1\n"
-    : "+&r" (*r1), "+r" (*r2)
-    : "rme" (a1), "rme" (a2)
-    : "cc");
-#else
-  /* On x86_64, Clang 6.0, 7.0, 8.0, 9.0, gcc 8.0 and 9.0 produce good code
-   * from this. Intel icc however produces terrible code. */
   *r1 += a1;
   *r2 += a2 + (*r1 < a1);
-#endif
 }
 
 /** Add r1:r2 += a with carry propagation
- * 
+ *
  * Let r = r1 + 2^64 * r2. Set r1:r2 := (r+a) mod 2^128.
  */
 CADO_INLINE void
@@ -143,17 +127,17 @@ u64arith_add_1_2 (uint64_t *r1, uint64_t *r2, const uint64_t a)
 }
 
 
-/* Adds two uint64_t from two uint64_t with carry propagation 
-   from low word (r1) to high word (r2). Returns 1 if there was a carry out 
+/* Adds two uint64_t from two uint64_t with carry propagation
+   from low word (r1) to high word (r2). Returns 1 if there was a carry out
    from high word, otherwise returns 0. */
 
 CADO_INLINE char
-u64arith_add_2_2_cy (uint64_t *r1, uint64_t *r2, 
+u64arith_add_2_2_cy (uint64_t *r1, uint64_t *r2,
 		     const uint64_t a1, const uint64_t a2)
 {
   char cy;
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_add_2_2_cy (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_add_2_2_cy (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -177,7 +161,7 @@ u64arith_add_2_2_cy (uint64_t *r1, uint64_t *r2,
 
 
 /** Compute r = (a + b) % m
- * 
+ *
  * Requires a < m and b <= m, then r == a+b (mod m) and r < m.
  */
 CADO_INLINE void
@@ -209,15 +193,15 @@ u64arith_addmod_1_1 (uint64_t *r, const uint64_t a,
 
 
 /** Add r1:r2 -= a1:a2 with borrow propagation
- * 
+ *
  * Let r = r1 + 2^64 * r2, a = a1 + 2^64 * a2. Set r1:r2 := (r-a) mod 2^128.
  */
 CADO_INLINE void
-u64arith_sub_2_2 (uint64_t *r1, uint64_t *r2, 
+u64arith_sub_2_2 (uint64_t *r1, uint64_t *r2,
 		  const uint64_t a1, const uint64_t a2)
 {
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_sub_2_2 (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_sub_2_2 (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -236,28 +220,28 @@ u64arith_sub_2_2 (uint64_t *r1, uint64_t *r2,
 
 
 /** Add r1:r2 -= a with borrow propagation
- * 
+ *
  * Let r = r1 + 2^64 * r2. Set r1:r2 := (r-a) mod 2^128.
  */
 CADO_INLINE void
-u64arith_sub_1_2 (uint64_t *r1, uint64_t *r2, 
+u64arith_sub_1_2 (uint64_t *r1, uint64_t *r2,
                   const uint64_t a)
 {
     u64arith_sub_2_2(r1, r2, a, 0);
 }
 
 
-/* Subtract two uint64_t from two uint64_t with borrow propagation 
-   from low word (r1) to high word (r2). Returns 1 if there was a borrow out 
+/* Subtract two uint64_t from two uint64_t with borrow propagation
+   from low word (r1) to high word (r2). Returns 1 if there was a borrow out
    from high word, otherwise returns 0. */
 
 CADO_INLINE char
-u64arith_sub_2_2_cy (uint64_t *r1, uint64_t *r2, 
+u64arith_sub_2_2_cy (uint64_t *r1, uint64_t *r2,
                      const uint64_t a1, const uint64_t a2)
 {
   char cy;
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_sub_2_2_cy (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_sub_2_2_cy (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -286,7 +270,7 @@ u64arith_sub_1_1_ge (uint64_t *r, const uint64_t a)
 {
   uint64_t t = *r;
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_sub_1_1_ge (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_sub_1_1_ge (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -305,12 +289,12 @@ u64arith_sub_1_1_ge (uint64_t *r, const uint64_t a)
 
 /* Subtract only if result is non-negative */
 CADO_INLINE void
-u64arith_sub_2_2_ge (uint64_t *r1, uint64_t *r2, 
+u64arith_sub_2_2_ge (uint64_t *r1, uint64_t *r2,
                      const uint64_t a1, const uint64_t a2)
 {
   uint64_t t1 = *r1, t2 = *r2;
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_sub_2_2_ge (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_sub_2_2_ge (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a1), "X" (a2));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -333,7 +317,7 @@ u64arith_sub_2_2_ge (uint64_t *r1, uint64_t *r2,
 
 
 /** Compute r = (a - b) % m
- * 
+ *
  * Requires a < m and b < m, then r == a+b (mod m) and r < m.
  */
 CADO_INLINE void
@@ -367,15 +351,15 @@ u64arith_submod_1_1 (uint64_t *r, const uint64_t a,
 }
 
 
-/* Multiply two uint64_t "a" and "b" and put the result as 
+/* Multiply two uint64_t "a" and "b" and put the result as
    r2:r1 (r2 being the high word) */
 
 CADO_INLINE void
-u64arith_mul_1_1_2 (uint64_t *r1, uint64_t *r2, 
+u64arith_mul_1_1_2 (uint64_t *r1, uint64_t *r2,
 		    const uint64_t a, const uint64_t b)
 {
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_mul_1_1_2 (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_mul_1_1_2 (%0, %1, %2, %3)\n" : :
            "X" (*r1), "X" (*r2), "X" (a), "X" (b));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -404,18 +388,18 @@ u64arith_mul_1_1_2 (uint64_t *r1, uint64_t *r2,
   p1 = (p1 & mask) << 32;
   u64arith_add_2_2 (&t1, &t2, p1, p2);
   t2 += ah * bh;
-  *r1 = t1; 
+  *r1 = t1;
   *r2 = t2;
 #endif
 }
 
 
 CADO_INLINE void
-u64arith_sqr_1_2 (uint64_t *r1, uint64_t *r2, 
+u64arith_sqr_1_2 (uint64_t *r1, uint64_t *r2,
 		  const uint64_t a)
 {
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_sqr_1_2 (%0, %1, %2)\n" : : 
+  __asm__ ("# u64arith_sqr_1_2 (%0, %1, %2)\n" : :
            "X" (*r1), "X" (*r2), "X" (a));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -441,7 +425,7 @@ u64arith_sqr_1_2 (uint64_t *r1, uint64_t *r2,
   u64arith_add_2_2 (&t1, &t2, p1, p2);
   u64arith_add_2_2 (&t1, &t2, p1, p2);
   t2 += ah * ah;
-  *r1 = t1; 
+  *r1 = t1;
   *r2 = t2;
 #endif
 }
@@ -469,7 +453,7 @@ u64arith_shrd (uint64_t *r, const uint64_t hi, const uint64_t lo,
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
-  __asm__ ("# u64arith_shrd (*r=%0, hi=%1, lo=%2, i=%3)\n" : : 
+  __asm__ ("# u64arith_shrd (*r=%0, hi=%1, lo=%2, i=%3)\n" : :
            "X" (*r), "X" (hi), "X" (lo), "X" (i));
 #ifdef PRAGMA_GCC_DIAGNOSTIC && defined(GENUINE_GNUC)
 #pragma GCC diagnostic pop
@@ -513,7 +497,7 @@ u64arith_shld (uint64_t *r, const uint64_t lo, const uint64_t hi,
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
-  __asm__ ("# u64arith_shld (*r=%0, lo=%1, hi=%2, i=%3)\n" : : 
+  __asm__ ("# u64arith_shld (*r=%0, lo=%1, hi=%2, i=%3)\n" : :
            "X" (*r), "X" (lo), "X" (hi), "X" (i));
 #ifdef PRAGMA_GCC_DIAGNOSTIC
 #pragma GCC diagnostic pop
@@ -668,16 +652,16 @@ u64arith_reciprocal_for_div(const uint64_t d)
       d9 = d >> 55, /* 2^8 <= d9 < 2^9 */
       d40 = (d >> 24) + 1, /* 2^39 + 1 <= d40 < 2^40+1 */
       d63 = d / 2 + d0; /* ceil(d/2), 2^62 <= d63 <= 2^63 */
-  
+
   uint64_t
     v0 = lut[d9 - 256],
     v1 = (1<<11)*v0 - (v0*v0*d40 >> 40) - 1,
     v2 = (v1 << 13) + (v1 * ((one << 60) - v1 * d40) >> 47),
     p1, p2;
-  
+
   u64arith_mul_1_1_2(&p1, &p2, v2, ((v2 / 2) & (-d0)) - v2 * d63);
   uint64_t v3 = (v2 << 31) + p2 / 2;
-  
+
   u64arith_mul_1_1_2(&p1, &p2, v3, d);
   u64arith_add_2_2(&p1, &p2, d, d);
   uint64_t v4 = v3 - p2;
@@ -686,7 +670,7 @@ u64arith_reciprocal_for_div(const uint64_t d)
 }
 
 /* Given D=(d0,d1), compute (v, shift) such that
- * 2^shift * D in [2^127, 2^128) and 
+ * 2^shift * D in [2^127, 2^128) and
  * v + 2^64 = (2^192-1) / (2^shift*D)
  */
 CADO_INLINE uint64_t
@@ -789,7 +773,7 @@ u64arith_divqr_2_1_1 (uint64_t *q, uint64_t *r,
 {
   ASSERT(a2 < b); /* Or there will be quotient overflow */
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_divqr_2_1_1 (%0, %1, %2, %3, %4)\n" : : 
+  __asm__ ("# u64arith_divqr_2_1_1 (%0, %1, %2, %3, %4)\n" : :
            "X" (*q), "X" (*r), "X" (a1), "X" (a2), "X" (b));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -798,7 +782,7 @@ u64arith_divqr_2_1_1 (uint64_t *q, uint64_t *r,
     : "=a" (*q), "=d" (*r)
     : "0" (a1), "1" (a2), "rm" (b)
     : "cc");
-#else 
+#else
   u64arith_divqr_2_1_1_recip(q, r, a1, a2, b);
 #endif
 }
@@ -813,7 +797,7 @@ u64arith_divr_2_1_1 (uint64_t *r, uint64_t a1, const uint64_t a2,
 {
   ASSERT(a2 < b); /* Or there will be quotient overflow */
 #ifdef U64ARITH_VERBOSE_ASM
-  __asm__ ("# u64arith_divr_2_1_1 (%0, %1, %2, %3)\n" : : 
+  __asm__ ("# u64arith_divr_2_1_1 (%0, %1, %2, %3)\n" : :
            "X" (*r), "X" (a1), "X" (a2), "X" (b));
 #endif
 #if !defined (U64ARITH_NO_ASM) && defined(HAVE_GCC_STYLE_AMD64_INLINE_ASM)
@@ -893,9 +877,9 @@ u64arith_invmod (const uint64_t n)
   uint64_t r;
 
   ASSERT (n % 2 != 0);
-  
+
   /* Suggestion from PLM: initing the inverse to (3*n) XOR 2 gives the
-     correct inverse modulo 32, then 3 (for 32 bit) or 4 (for 64 bit) 
+     correct inverse modulo 32, then 3 (for 32 bit) or 4 (for 64 bit)
      Newton iterations are enough. */
   r = (3 * n) ^ 2;
   /* Newton iteration */
@@ -907,7 +891,7 @@ u64arith_invmod (const uint64_t n)
 #else
   /*
     r*n = k*2^32 + 1
-        
+
     r' = 2 * r - r * r * n
     r' = 2 * r - r * (k*2^32 + 1)
     r' = 2 * r - r * k*2^32 - r
@@ -977,10 +961,10 @@ u64arith_sqrt (const uint64_t n)
     }
 
   c = xs + s2;
-  xs >>= 1;   
-  if (d >= c) 
+  xs >>= 1;
+  if (d >= c)
     xs |= s2;
-  
+
   return xs;
 }
 

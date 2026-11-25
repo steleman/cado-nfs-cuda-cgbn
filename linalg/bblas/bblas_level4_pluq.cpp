@@ -50,11 +50,9 @@ static int PLUQ64_inner(int * phi, mat64 & l, mat64 & u, mat64 const & a, int co
         uint64_t const v = r^(r&(r-1));
         uint64_t const j = cado_ctz64(r);
         phi[i] = col_offset + j;
-#if defined(HAVE_SSE41) && !defined(VALGRIND) && !defined(__ICC)
+#if defined(HAVE_SSE41) && !defined(VALGRIND)
         /* This code is fine, except that there's nowhere we convey the
-         * information that we want mat64 objects 16-byte aligned. And
-         * with icc, this indeed fails (for test_bitlinalg_matops). We
-         * don't know exactly what to do here. 
+         * information that we want mat64 objects 16-byte aligned.
          */
         int k = i+1;
         if (k&1) {      // alignment call
@@ -88,7 +86,7 @@ static int PLUQ64_inner(int * phi, mat64 & l, mat64 & u, mat64 const & a, int co
         todo^=v;
         rank++;
     }
-#if defined(HAVE_SSE41) && !defined(VALGRIND) && !defined(__ICC)
+#if defined(HAVE_SSE41) && !defined(VALGRIND)
     _mm_empty();
 #endif
     return rank;
@@ -221,11 +219,9 @@ static void extract_cols_64_from_128(mat64 & t, mat64 const * m, int const * phi
     t = 0;
     uint64_t mask = 1;
     for(int j = 0 ; j < 64 ; j++, mask<<=1) {
-#if defined(HAVE_SSE41) && !defined(VALGRIND) && !defined(__ICC)
+#if defined(HAVE_SSE41) && !defined(VALGRIND)
         /* This code is fine, except that there's nowhere we convey the
-         * information that we want mat64 objects 16-byte aligned. And
-         * with icc, this indeed fails (for test_bitlinalg_matops). We
-         * don't know exactly what to do here. 
+         * information that we want mat64 objects 16-byte aligned.
          */
         __m128i const ss[2] = {
             _cado_mm_set1_epi64(s[0][j]),

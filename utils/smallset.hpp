@@ -298,7 +298,7 @@ public:
   }
 
   /* Returns true if "item" is in the set, and false otherwise */
-#if defined(__GNUC__) && !defined(__INTEL_COMPILER) && !defined(__clang__)
+#ifdef GENUINE_GNUC
   __attribute__((optimize("unroll-all-loops")))
 #endif
   bool contains(const storagetype pattern) const {

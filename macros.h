@@ -244,41 +244,6 @@ LEXLE3(__clang_major__,__clang_minor__,__clang_patchlevel__,(X),(Y),(Z))
 #endif
 #endif
 
-#ifndef INTEL_CC_VERSION
-#ifndef __INTEL_COMPILER
-#define INTEL_CC_VERSION(X, Y, Z) 0
-#else
-#define INTEL_CC_VERSION(X, Y, Z) \
-    (__INTEL_COMPILER == (X) && __INTEL_COMPILER_UPDATE == (Y) && \
-        __INTEL_COMPILER_BUILD_DATE == (Z))
-#endif
-#endif
-
-#ifndef INTEL_CC_VERSION_ATLEAST
-#ifndef __INTEL_COMPILER
-#define INTEL_CC_VERSION_ATLEAST(X, Y, Z) 0
-#else
-#define INTEL_CC_VERSION_ATLEAST(X, Y, Z) \
-    LEXGE3(__INTEL_COMPILER,    \
-            __INTEL_COMPILER_UPDATE,    \
-            __INTEL_COMPILER_BUILD_DATE,        \
-            (X),(Y),(Z))
-#endif
-#endif
-
-#ifndef INTEL_CC_VERSION_ATMOST
-#ifndef __INTEL_COMPILER
-#define INTEL_CC_VERSION_ATMOST(X, Y, Z) 0
-#else
-#define INTEL_CC_VERSION_ATMOST(X, Y, Z) \
-    LEXGE3(__INTEL_COMPILER,    \
-            __INTEL_COMPILER_UPDATE,    \
-            __INTEL_COMPILER_BUILD_DATE,        \
-            (X),(Y),(Z))
-#endif
-#endif
-
-
 #ifndef GMP_VERSION_ATLEAST
 #ifndef __GNU_MP_VERSION
 #define GMP_VERSION_ATLEAST(X,Y,Z) 0
@@ -302,7 +267,7 @@ LEXLE3(__GNU_MP_VERSION,__GNU_MP_VERSION_MINOR,__GNU_MP_VERSION_PATCHLEVEL,(X),(
    genuine GCC. Thus we define GENUINE_GNUC by explicitly testing that
    the compiler is neither icc nor Clang. */
 #ifndef GENUINE_GNUC
-#if defined(__GNUC__) && !defined(__INTEL_COMPILER) && !defined(__clang__)
+#if defined(__GNUC__) && !defined(__clang__)
 #define GENUINE_GNUC 1
 #endif
 #endif
@@ -537,36 +502,19 @@ LEXLE3(__GNU_MP_VERSION,__GNU_MP_VERSION_MINOR,__GNU_MP_VERSION_PATCHLEVEL,(X),(
  * another, but on top of that, coverity wants the corresponding lines to
  * be preceded by a coverity[unterminated_case] comment...
  */
-#if GNUC_VERSION_ATLEAST(7,0,0) && !defined(__ICC)
+#if GNUC_VERSION_ATLEAST(7,0,0)
 #define no_break() __attribute__ ((fallthrough))
 #else
 #define no_break()
 #endif
 
-/* as of version __INTEL_COMPILER==_ICC==1800, attribute assume_aligned
- * is not supported, even though the underlying gcc is 6.3...
- *
- * I'm flagging this as unsupported overall by icc. Maybe if someone
- * cares to check at some later point, we could have a finer grain test
- * case.
- */
-#if GNUC_VERSION_ATLEAST(4,9,0) && !defined(__ICC)
+#if GNUC_VERSION_ATLEAST(4,9,0)
 #define ATTR_ASSUME_ALIGNED(x) __attribute__((assume_aligned(x)))
 #else
 #define ATTR_ASSUME_ALIGNED(x)
 #endif
 
-/* On 64 bit gcc (Ubuntu/Linaro 4.6.3-1ubuntu5) with -O3, the inline
-   asm in ularith_div_2ul_ul_ul_r() is wrongly optimized (Alex Kruppa
-   finds that gcc optimizes away the whole asm block and simply
-   leaves a constant). */
-/* On gcc 4.8.0, ..., 4.8.2, asm() blocks can be optimized away erroneously
-   http://gcc.gnu.org/bugzilla/show_bug.cgi?id=58805 */
-/* In both cases we force gcc not to omit any asm() blocks by declaring them
-   volatile. */
-#if defined(VOLATILE_IF_GCC_UBUNTU_BUG) || defined(VOLATILE_IF_GCC_58805_BUG)
-#define __VOLATILE __volatile__
-#else
+#ifndef __VOLATILE
 #define __VOLATILE
 #endif
 
