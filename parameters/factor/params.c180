@@ -39,6 +39,14 @@ tasks.sieve.ncurves1 = 11
 
 tasks.sieve.qrange = 5000
 
+# Relation target. Without it cado-nfs.py asks for 0.81 * sum 2^lpb/ln(2^lpb)
+# = 237.8M relations, which is too few with three large primes on side 1
+# (mfb1 = 99): the c180 run filtered four times (237.9M, 249.8M, 263.5M raw:
+# not enough) and passed at 282.8M raw, 232.8M unique, i.e. 0.963 * sum.
+# Two large primes per side (c140, c160) need 0.86-0.88 * sum. 285M is
+# 0.971 * sum, so that filtering succeeds on the first attempt.
+tasks.sieve.rels_wanted = 285000000
+
 ###########################################################################
 # Filtering
 ###########################################################################
