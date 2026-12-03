@@ -1396,6 +1396,9 @@ class BWC(Program):
                  mm_impl: ParameterEq() = None,
                  # mpi or nccl: cado-nfs.py --mpi / --nccl (bwc.pl)
                  comm: ParameterEq() = None,
+                 # auto, 0 or k: mksol as independent iteration ranges,
+                 # one per GPU (bwc.pl)
+                 mksol_split: ParameterEq() = None,
                  cpubinding: ParameterEq(is_input_file=True) = None,
                  # lingen_threshold: ParameterEq() = None,
                  precmd: ParameterEq() = None,

@@ -246,6 +246,18 @@ my $nnodes = 0;
 #     krylov and mksol need half the products (not for matrices of fewer
 #     than 16*(m+n) rows, for which 64 stays);
 # gpu=0 keeps the CPU code; gpu=1 fails if there is no GPU.
+#
+# mksol_split=auto (default): when the products are on the GPU, this is
+# one node, no mpi= was asked for, and a whole copy of the matrix fits on
+# one GPU, mksol runs one process per GPU, each with its own copy of the
+# matrix and its own range of iterations (start=, end= on krylov's
+# checkpoints), and no communication at all; otherwise the matrix is
+# shared out over the GPUs as above. mksol_split=<k> runs k such processes
+# regardless (on one GPU they share it: testing); mksol_split=0 never.
+my $mksol_split_ngpu = 0;     # GPUs for mksol_split=auto, 0 = not eligible
+my $mksol_split = $param->{'mksol_split'} // 'auto';
+delete $param->{'mksol_split'};
+$mksol_split =~ /^(auto|\d+)$/ or die "mksol_split= must be auto or a number\n";
 {
     my $gpu = $param->{'gpu'} // 'auto';
     delete $param->{'gpu'};
@@ -286,6 +298,7 @@ my $nnodes = 0;
         $param->{'mm_impl'} = 'cuda';
         my $jobs = 1;
         $jobs *= $_ for (split /x/, $param->{'mpi'});
+        $mksol_split_ngpu = $ngpu if $jobs == 1 && $nnodes <= 1 && $ngpu > 1;
         if ($jobs == 1 && $nnodes > 1 && $gpn >= 1 && $mpiexec ne '') {
             # several nodes: a job per GPU on each (bwc.pl maps the jobs
             # by node, each takes the GPU of its local rank)
@@ -2433,9 +2446,111 @@ sub task_mksol {
         my @args = grep { !/^(ys|n?rhs|start|max_ram)/ } @main_args;
         push @args, split(' ', $t);
 
-        task_common_run 'mksol', @args;
+        if (@only_start || !subtask_mksol_split($t, $length, @args)) {
+            task_common_run 'mksol', @args;
+        }
     }
 }
+
+# {{{ subtask_mksol_split -- mksol as independent iteration ranges
+# Runs the mksol task $t ("solutions=... start=...") as k processes at
+# once, each on [a, b) with start=a end=b (the last one without end=, to
+# the end of the F files), each pinned to GPU i mod (number of GPUs) with
+# CADO_BWC_CUDA_DEVICE, with its own whole copy of the matrix and no
+# communication. The S files are the ones a single mksol writes (one per
+# interval), so gather is unchanged. Returns 1 if it ran, 0 if mksol is
+# to run as usual (mksol_split=0, one GPU, the matrix does not fit on one
+# GPU, too few iterations, or no krylov checkpoint where a range starts).
+sub subtask_mksol_split {
+    my ($t, $length, @args) = @_;
+    my $k;
+    if ($mksol_split eq 'auto') {
+        return 0 unless $mksol_split_ngpu > 1;
+        my $mtx = $param->{'matrix'};
+        my $msize = (defined($mtx) && -f $mtx) ? (stat $mtx)[7] : 0;
+        my $free = `"$bindir/cuda_devices" --min-free 2>/dev/null`;
+        chomp $free;
+        $free = 0 unless $free =~ /^\d+$/;
+        # c180: a 14.9 GB matrix file took 19 GB on the GPU in mksol
+        if (!$msize || 1.5 * $msize + 2e9 > $free) {
+            task_check_message 'ok', "mksol_split=auto: one matrix shared"
+                . " by the GPUs (matrix file $msize bytes, $free bytes free"
+                . " on the smallest GPU)";
+            return 0;
+        }
+        $k = $mksol_split_ngpu;
+    } else {
+        $k = $mksol_split;
+    }
+    return 0 unless $k > 1;
+
+    $t =~ /start=(\d+)/ or return 0;
+    my $start = $1;
+    my $interval = $param->{'interval'} // interval_default;
+    my $nint = int(($length - $start + $interval - 1) / $interval);
+    return 0 if $nint < 2;
+    $k = $nint if $k > $nint;
+    # the ranges start where every sequence has a krylov V checkpoint
+    my $vfiles = list_vfiles;
+    my %have;
+    my @keys = keys %$vfiles;
+    for my $key (@keys) { $have{$_}++ for @{$vfiles->{$key}}; }
+    my $per = int(($nint + $k - 1) / $k);
+    my @bounds;
+    for my $i (0..$k-1) {
+        my $a = $start + $i * $per * $interval;
+        last if $a >= $length;
+        if (($have{$a} // 0) != scalar @keys) {
+            task_check_message 'warning', "mksol_split: no krylov checkpoint"
+                . " V*.$a for every sequence; running mksol in one piece";
+            return 0;
+        }
+        push @bounds, $a;
+    }
+    return 0 if @bounds < 2;
+
+    my $ngpu = $mksol_split_ngpu > 0 ? $mksol_split_ngpu : 1;
+    # what task_common_run keeps for mksol, with one thread on one GPU
+    my @base = grep { !/^(start|end|thr|mpi|interval|lingen_mpi|lingen_thr)=/ } @args;
+    @base = grep { !/allow_zero_on_rhs|precmd|tolerate_failure/ } @base;
+    push @base, "thr=1x1", "mpi=1x1", "interval=$interval";
+    task_check_message 'ok', "mksol_split: " . scalar(@bounds)
+        . " ranges at once (" . join(" ", @bounds) . ", to $length),"
+        . " interval $interval, on $ngpu GPU(s)";
+    my %pids;
+    for my $i (0..$#bounds) {
+        my @a = @base;
+        push @a, "start=$bounds[$i]";
+        push @a, "end=$bounds[$i+1]" if $i < $#bounds;
+        my @cmd = ("$bindir/mksol", @a);
+        unshift @cmd, split(' ', $param->{'precmd'}) if $param->{'precmd'};
+        my $dev = $i % $ngpu;
+        print STDERR "$env_strings" . "CADO_BWC_CUDA_DEVICE=$dev @cmd\n"
+            if $my_verbose_flags->{'cmdline'};
+        if ($show_only) {
+            print "CADO_BWC_CUDA_DEVICE=$dev @cmd\n";
+            next;
+        }
+        my $pid = fork;
+        die "fork: $!" unless defined $pid;
+        if ($pid == 0) {
+            $ENV{'CADO_BWC_CUDA_DEVICE'} = $dev;
+            exec @cmd or die "exec $cmd[0]: $!";
+        }
+        $pids{$pid} = $bounds[$i];
+    }
+    my @failed;
+    while (%pids) {
+        my $pid = wait;
+        last if $pid < 0;
+        my $a = delete $pids{$pid};
+        push @failed, "range starting at $a (status " . ($? >> 8) . ")" if $?;
+    }
+    expire_cache_entry 'leadernode_filelist';
+    die "mksol_split: failed: @failed\n" if @failed;
+    return 1;
+}
+# }}}
 # }}}
 
 # {{{ determinant
