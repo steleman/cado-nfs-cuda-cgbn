@@ -1340,8 +1340,13 @@ class Task(patterns.Colleague, SimpleStatistics, HasState, DoesLogging,
         gzip --fast and decompresses about 10 times faster (c120: the
         six dup2 files, 3.45 s with gzip, 0.35 s), and filtering
         rereads its files in every round. Files that the clients write
-        (las output) take .zst only with tasks.compression=zst: "auto"
-        cannot know whether the clients' hosts have zstd. """
+        (las output) take .zst under "auto" when every host that
+        slaves.hostnames launches clients on is this host, whose zstd
+        we can see; with remote clients, only with tasks.compression=zst
+        (install zstd on every node; a client without it refuses .zst
+        workunits). On c180 relation files zstd -1 writes 3.1 times
+        faster than gzip --fast, is 14% smaller and reads 2.8 times
+        faster (1.7 times faster than pigz). """
         try:
             if not self.params.get("gzip", True):
                 return ""
@@ -1355,9 +1360,33 @@ class Task(patterns.Colleague, SimpleStatistics, HasState, DoesLogging,
         if c != "auto":
             raise ValueError("tasks.compression must be auto, gz or zst,"
                              " not %s" % c)
-        if not written_by_clients and shutil.which("zstd"):
+        if shutil.which("zstd") and (not written_by_clients
+                                     or self.clients_all_local()):
             return ".zst"
         return ".gz"
+
+    def clients_all_local(self):
+        """ True if slaves.hostnames (every slaves.*.hostnames) names
+        only this host, so that the clients see the same programs as we
+        do. Host lists read from a file (@file) count as remote. """
+        local = {"localhost", "127.0.0.1", "::1",
+                 socket.gethostname(), socket.getfqdn()}
+        try:
+            params = self.parameters.get_parameters()
+            found = params.find(['slaves'], 'hostnames')
+        except AttributeError:
+            return False
+        if not found:
+            return False
+        for path, _ in found:
+            hosts = params.myparams({'hostnames': str}, path).get(
+                'hostnames', "")
+            if hosts.startswith("@"):
+                return False
+            for h in hosts.split(","):
+                if h.strip() and h.strip() not in local:
+                    return False
+        return True
 
     @property
     def param_nodename(self):

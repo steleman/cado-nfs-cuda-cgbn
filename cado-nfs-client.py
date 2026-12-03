@@ -17,6 +17,7 @@ import copy
 import random
 import errno
 import stat
+import shutil
 import optparse
 import time
 import subprocess
@@ -902,6 +903,27 @@ class WorkunitProcessor(object):
                 fc['filename'] = self._locate_binary_file(f)
 
             files[fid] = fc
+
+        # A result file the programs write compressed needs the
+        # compressor on this host (las pipes its output through it).
+        # Fail the workunit with a clear message instead of letting the
+        # pipe fail; the server resubmits it.
+        compressors = {".zst": "zstd", ".bz2": "bzip2",
+                       ".xz": "xz", ".lzma": "lzma"}
+        for fid, f in files.items():
+            if not fid.startswith("RESULT"):
+                continue
+            for suffix, prog in compressors.items():
+                if f['filename'].endswith(suffix) and not shutil.which(prog):
+                    msg = ("result file %s needs %s, which is not in the"
+                           " PATH of this host; install it, or run the"
+                           " server with tasks.compression=gz"
+                           % (os.path.basename(f['filename']), prog))
+                    logging.error(msg)
+                    self.stdio["stderr"].append(msg.encode())
+                    self.failedcommand = 0
+                    self.errorcode = 127
+                    return False
 
         for (counter, command) in enumerate(self.workunit.get("commands", [])):
             command = command.replace("'", "")  # 21827
