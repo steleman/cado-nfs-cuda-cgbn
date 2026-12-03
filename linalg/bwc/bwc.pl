@@ -1647,8 +1647,10 @@ sub list_afiles {
         for my $k (keys %$f) {
             $k =~ /^(\d+)\.\.(\d+)$/ or die "Bad key $k returned by list_files_generic";
             # We can tolerate $2-$1 == $n, because we still have acollect
-            # around.
-            if ($2-$1 != $splitwidth && $2-$1 != $n) {
+            # around; and $2-$1 == $simd: with simd > splitwidth (the GPU's
+            # 128-bit blocks) and several sequences, krylov writes A files
+            # one sequence (simd) wide.
+            if ($2-$1 != $splitwidth && $2-$1 != $n && $2-$1 != $simd) {
                 die "Problem with the width of A files: $1-$2 is not good";
             }
             my $length = $m * ($2-$1) * ($f->{$k}->[0]->[1] - $f->{$k}->[0]->[0]);
@@ -1923,7 +1925,8 @@ sub subtask_krylov_todo {
                 $discard = 1;
             } elsif (!defined($start)) {
                 $start = $s;
-            } elsif ($s != $start) {
+            } elsif (($s =~ /^(\d+)/)[0] != ($start =~ /^(\d+)/)[0]) {
+                # (a finished range reads "<n> (DONE!)": compare the numbers)
                 task_check_message 'warning',
                 "Inconsistent start vectors for the "
                 . " sub-ranges from $yrange"
