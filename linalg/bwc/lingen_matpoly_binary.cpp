@@ -19,6 +19,11 @@
 #include "misc.h"
 #include "gf2x.h"
 #include "runtime_numeric_cast.hpp"
+#ifdef LINGEN_HAVE_GPU
+#include <vector>
+#include <cstdio>
+#include "lingen_gpu_polymat.h"
+#endif
 
 // NOLINTBEGIN(readability-static-accessed-through-instance)
 
@@ -654,6 +659,87 @@ void matpoly<true>::copy(matpoly<true>::view_t t, matpoly<true>::const_view_t a)
     }
 }
 
+#ifdef LINGEN_HAVE_GPU
+/* t ^= coefficients [u0, u0+nu) of t0 * t1, shifted down by u0, on the GPU
+ * if lingen_gpu_wants it (sizes La, Lb in coefficients; the sizes are
+ * private to matpoly, so the members pass them). With
+ * CADO_LINGEN_GPU_CHECK=1 the product is also computed here with
+ * gf2x_mul exactly as below, and a difference aborts. Returns false if
+ * the GPU did not do it. */
+static bool gpu_product(matpoly<true>::view_t t,
+        matpoly<true>::const_view_t t0, matpoly<true>::const_view_t t1,
+        size_t La, size_t Lb, size_t u0, size_t nu)
+{
+    unsigned int const p = t0.nrows(), q = t0.ncols(), r = t1.ncols();
+    if (!lingen_gpu_wants(p, q, r, La, Lb))
+        return false;
+    size_t const wa = BITS_TO_WORDS(La, ULONG_BITS);
+    size_t const wb = BITS_TO_WORDS(Lb, ULONG_BITS);
+    size_t const wc = BITS_TO_WORDS(nu, ULONG_BITS);
+    std::vector<unsigned long> A((size_t) p * q * wa), B((size_t) q * r * wb), C((size_t) p * r * wc, 0);
+#ifdef HAVE_OPENMP
+#pragma omp parallel for collapse(2)
+#endif
+    for (unsigned int i = 0 ; i < p ; i++)
+        for (unsigned int k = 0 ; k < q ; k++)
+            memcpy(&A[((size_t) i * q + k) * wa], t0.part(i, k), wa * sizeof(unsigned long));
+#ifdef HAVE_OPENMP
+#pragma omp parallel for collapse(2)
+#endif
+    for (unsigned int k = 0 ; k < q ; k++)
+        for (unsigned int j = 0 ; j < r ; j++)
+            memcpy(&B[((size_t) k * r + j) * wb], t1.part(k, j), wb * sizeof(unsigned long));
+    static_assert(sizeof(unsigned long) == sizeof(uint64_t), "64-bit words");
+    if (!lingen_gpu_polymat_mul((uint64_t *) C.data(), wc,
+                (const uint64_t *) A.data(), wa, (const uint64_t *) B.data(), wb,
+                p, q, r, La, Lb, u0, nu))
+        return false;
+    static int check = -1;
+    if (check < 0) check = getenv("CADO_LINGEN_GPU_CHECK") && atoi(getenv("CADO_LINGEN_GPU_CHECK"));
+    if (check) {
+        size_t bad = 0;
+#ifdef HAVE_OPENMP
+#pragma omp parallel
+#endif
+        {
+            std::vector<unsigned long> tmp(wa + wb), acc(wc);
+#ifdef HAVE_OPENMP
+#pragma omp for collapse(2) reduction(+:bad)
+#endif
+            for (unsigned int i = 0 ; i < p ; i++) {
+                for (unsigned int j = 0 ; j < r ; j++) {
+                    std::fill(acc.begin(), acc.end(), 0UL);
+                    for (unsigned int k = 0 ; k < q ; k++) {
+                        gf2x_mul(tmp.data(), t0.part(i, k), wa, t1.part(k, j), wb);
+                        if (u0) CopyBitsRsh(tmp.data(), tmp.data(), nu, u0);
+                        for (size_t w = 0 ; w < wc ; w++) acc[w] ^= tmp[w];
+                    }
+                    if (nu % ULONG_BITS)
+                        acc[wc - 1] &= (1UL << (nu % ULONG_BITS)) - 1;
+                    if (memcmp(acc.data(), &C[((size_t) i * r + j) * wc], wc * sizeof(unsigned long)))
+                        bad++;
+                }
+            }
+        }
+        if (bad) {
+            fprintf(stderr, "lingen GPU check: %zu of %u entries differ (%ux%ux%u, lengths %zu x %zu, [%zu, %zu))\n",
+                    bad, p * r, p, q, r, La, Lb, u0, u0 + nu);
+            abort();
+        }
+    }
+#ifdef HAVE_OPENMP
+#pragma omp parallel for collapse(2)
+#endif
+    for (unsigned int i = 0 ; i < p ; i++)
+        for (unsigned int j = 0 ; j < r ; j++) {
+            unsigned long * d = t.part(i, j);
+            unsigned long const * c = &C[((size_t) i * r + j) * wc];
+            for (size_t w = 0 ; w < wc ; w++) d[w] ^= c[w];
+        }
+    return true;
+}
+#endif
+
 void matpoly<true>::addmul(matpoly<true>::view_t t, matpoly<true>::const_view_t t0, matpoly<true>::const_view_t t1)/*{{{*/
 {
     unsigned int const nrows = t0.nrows();
@@ -666,6 +752,11 @@ void matpoly<true>::addmul(matpoly<true>::view_t t, matpoly<true>::const_view_t 
 
     if (t0.M.size == 0 || t1.M.size == 0)
         return;
+
+#ifdef LINGEN_HAVE_GPU
+    if (gpu_product(t, t0, t1, t0.M.size, t1.M.size, 0, csize))
+        return;
+#endif
 
 #ifdef HAVE_OPENMP
     unsigned int T = std::min((unsigned int) omp_get_max_threads(), t0.nrows() * t1.ncols());
@@ -737,6 +828,11 @@ void matpoly<true>::addmp(matpoly<true>::view_t t, matpoly<true>::const_view_t t
 
     if (t0.M.size == 0 || t1.M.size == 0)
         return;
+
+#ifdef LINGEN_HAVE_GPU
+    if (gpu_product(t, t0, t1, t0.M.size, t1.M.size, shift, nb))
+        return;
+#endif
 
 #ifdef HAVE_OPENMP
     unsigned int T = std::min((unsigned int) omp_get_max_threads(), t0.nrows() * t1.ncols());

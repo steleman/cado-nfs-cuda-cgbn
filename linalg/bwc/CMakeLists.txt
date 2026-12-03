@@ -587,6 +587,11 @@ foreach(v ${internal_arithmetic_backends_gfp} b64)
             lingen_matpoly_binary.cpp
             )
         list(APPEND our_compile_flags -DLINGEN_BINARY)
+        if(HAVE_CUDA)
+            # products of large matrices of polynomials on the GPU
+            # (lingen_gpu_polymat.h)
+            list(APPEND our_compile_flags -DLINGEN_HAVE_GPU)
+        endif()
     else()
         list(APPEND lingen_${v}_core_sources
             lingen_tune_cutoffs.cpp
@@ -632,6 +637,18 @@ foreach(v ${internal_arithmetic_backends_gfp} b64)
         install(TARGETS lingen_${v}_support DESTINATION ${LIBSUFFIX}/linalg/bwc)
     endif()
 
+    if(v STREQUAL "b64" AND HAVE_CUDA)
+        if(NOT TARGET lingen_gpu_polymat)
+            add_library(lingen_gpu_polymat ${CADO_SHARED} lingen_gpu_polymat.cu)
+            set_property(TARGET lingen_gpu_polymat PROPERTY POSITION_INDEPENDENT_CODE ON)
+            set_property(TARGET lingen_gpu_polymat PROPERTY CUDA_RUNTIME_LIBRARY Shared)
+            target_link_libraries(lingen_gpu_polymat PUBLIC CUDA::cudart CUDA::cublas)
+            if(ENABLE_SHARED)
+                install(TARGETS lingen_gpu_polymat DESTINATION ${LIBSUFFIX}/linalg/bwc)
+            endif()
+        endif()
+        target_link_libraries(lingen_${v}_support PUBLIC lingen_gpu_polymat)
+    endif()
     target_link_libraries(lingen_${v}_support PUBLIC lingen_common_support)
     target_link_libraries(lingen_${v}_core PUBLIC lingen_${v}_support)
 

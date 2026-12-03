@@ -38,6 +38,10 @@
 #include "select_mpi.h"
 #include "sha1.h"
 #include "timing.h"
+#ifdef LINGEN_HAVE_GPU
+#include <type_traits>
+#include "lingen_gpu_polymat.h"
+#endif
 #include "tree_stats.hpp"
 
 // some of our entry points are exported for tests
@@ -115,6 +119,14 @@ static matpoly_type
 generic_mp(matpoly_type & E, matpoly_type & pi_left, bmstatus<matpoly_type::is_binary> & bm, lingen_call_companion & C)
     requires matpoly_type::is_binary
 {
+#ifdef LINGEN_HAVE_GPU
+    /* products the GPU takes go through matpoly<true>::mp, which hands
+     * them to it (lingen_gpu_polymat.h), whatever transform was planned */
+    if constexpr (std::is_same_v<matpoly_type, matpoly<true>>) {
+        if (lingen_gpu_wants(E.m, E.n, pi_left.n, E.get_size(), pi_left.get_size()))
+            return matpoly_type::mp(bm.stats, E, pi_left, &C.mp);
+    }
+#endif
     switch (C.mp.S.fft_type) {
         case lingen_substep_schedule::FFT_NONE:
             return matpoly_type::mp(bm.stats, E, pi_left, &C.mp);
@@ -162,6 +174,12 @@ static matpoly_type
 generic_mul(matpoly_type & pi_left, matpoly_type & pi_right, bmstatus<matpoly_type::is_binary> & bm, lingen_call_companion & C)
     requires matpoly_type::is_binary
 {
+#ifdef LINGEN_HAVE_GPU
+    if constexpr (std::is_same_v<matpoly_type, matpoly<true>>) {
+        if (lingen_gpu_wants(pi_left.m, pi_left.n, pi_right.n, pi_left.get_size(), pi_right.get_size()))
+            return matpoly_type::mul(bm.stats, pi_left, pi_right, & C.mul);
+    }
+#endif
     switch (C.mul.S.fft_type) {
         case lingen_substep_schedule::FFT_NONE:
             return matpoly_type::mul(bm.stats, pi_left, pi_right, & C.mul);
