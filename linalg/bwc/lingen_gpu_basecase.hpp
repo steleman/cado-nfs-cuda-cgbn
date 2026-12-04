@@ -46,6 +46,16 @@ bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc *, unsigned int k, bool & nz);
  * the rest of the step goes on on the GPU. */
 bool lingen_gpu_bc_step(lingen_gpu_bc *, const uint64_t * Mcells, const uint64_t * Et_post,
                         unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext);
+/* The same step with M built on the GPU: from L (b x m bpack, as
+ * extract_LU leaves it: unit diagonal and the strictly lower part), M =
+ * Lhat^-1 P, Lhat = [[L_top, 0], [L_bot, I]] (what mul_lt_ge after
+ * invert_lower_triangular applies, the inverse being unique), P the row
+ * permutation given by sigma^-1 (M[i][k] = Lhat^-1[i][sigma^-1(k)],
+ * (P X)[i] = X[sigma(i)]). */
+bool lingen_gpu_bc_step_L(lingen_gpu_bc *, const uint64_t * Lcells, const uint32_t * sigma_inv, const uint64_t * Et_post,
+                          unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext);
+/* the M of the last step, as bpack cells (checks) */
+bool lingen_gpu_bc_get_M(lingen_gpu_bc *, uint64_t * Mcells);
 /* nk consecutive coefficients of a segment into bpack cells, in one transfer */
 bool lingen_gpu_bc_get_range(lingen_gpu_bc *, int seg, unsigned int k0, unsigned int nk, uint64_t * cells);
 /* waits for the queued steps; len = 1 + the highest non-zero coefficient of pi */
