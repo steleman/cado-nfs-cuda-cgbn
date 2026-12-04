@@ -8,13 +8,21 @@
  * B_{u-t} is one GEMM over K = La*q with a contiguous slice of B: all of them are one strided-batched INT8 GEMM
  * (INT32 accumulation, exact since the counts are below 2^31), then the low bits are packed.
  *
- * Long polynomials: an NTT of size N >= La + Lb - 1 modulo a prime P above the counts (7*2^20+1, 3 base-256
- * digits; else 15*2^27+1, 4 digits), in shared memory one polynomial per thread block (N <= 16384), written
- * contiguously and turned frequency-major by a tiled transpose; at every frequency the product of the matrices mod
- * P is d^2 INT8 GEMMs on balanced digits (those of equal weight 256^s accumulated in one INT32 output), batched over
- * the frequencies; the weights are combined mod P, the result transformed back, its low bits packed. A is
- * transformed once when it fits in GPU memory (the GEMMs then take row blocks inside A's planes), else per row
- * block. Butterflies use Shoup's multiplication (precomputed twiddle quotients).
+ * Long polynomials: a cyclic NTT of size N modulo a prime P above the counts (7*2^20+1, d = 3 balanced base-256
+ * digits; else 15*2^27+1, d = 4), N >= max(u0 + nu, La + Lb - 1 - u0) so that no coefficient of the product wraps
+ * onto the wanted ones (a middle product needs about La, half the full product's size). One polynomial per thread
+ * block in shared memory (N <= 16384), forward by decimation in frequency and inverse by decimation in time, so
+ * that neither needs a bit reversal (the frequency order does not matter to the frequency-wise products), the first
+ * forward stage on the load, the last inverse one on the packing; Shoup's multiplication. The transforms are turned
+ * frequency-major by tiled transposes into digit planes. At every frequency the product of the matrices mod P is
+ * sum_{a,b} 256^{a+b} A_a B_b = sum_e 256^e sum_b Y_{b,e} B_b, Y_{b,e} the digits of 256^b A mod P: d INT8 GEMMs
+ * with K = d q (A's digit planes laid out [Y_{0,e} | Y_{1,e} | ..], B's stacked [B_0; B_1; ..]), batched over the
+ * frequencies; their d weights are combined mod P on the transposition back, the result transformed back and its
+ * low bits packed. The output is computed in blocks; the block sizes and which operand stays resident (its blocks
+ * transformed once, the other's once per block) minimize a rough time model within the GPU's memory.
+ *
+ * The host side passes matrices whose entries are evenly spaced in place; they are compacted into pinned buffers,
+ * and the result comes back through one and is XORed into C by several threads.
  */
 
 #include "cado.h" // IWYU pragma: keep
@@ -26,6 +34,8 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <chrono>
+#include <thread>
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -51,6 +61,32 @@ int g_state = -1;                       /* -1 not initialized, 0 off, 1 on */
 int g_check = 0, g_verbose = 0, g_dev = 0;
 cublasHandle_t g_h;
 std::mutex g_mutex;
+u64 * g_pin = nullptr;                   /* pinned staging for the results */
+size_t g_pin_cap = 0;
+u64 * g_pin_in = nullptr;                /* and for the operands */
+size_t g_pin_in_cap = 0;
+
+/* a pinned buffer of at least n words (grown, kept) */
+bool pin_reserve(u64 *& buf, size_t & cap, size_t n)
+{
+    if (cap >= n) return true;
+    if (buf) cudaFreeHost(buf);
+    buf = nullptr; cap = 0;
+    if (cudaMallocHost(&buf, n * 8) != cudaSuccess) { cudaGetLastError(); buf = nullptr; return false; }
+    cap = n;
+    return true;
+}
+
+/* f(begin, end) on [0, n) split over up to 16 threads (one when small) */
+template<typename F> void parallel_for(size_t n, F f)
+{
+    unsigned nth = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    if (n < 4096) nth = 1;
+    if (nth == 1) { f(0, n); return; }
+    std::vector<std::thread> th;
+    for (unsigned t = 0 ; t < nth ; t++) th.emplace_back(f, n * t / nth, n * (t + 1) / nth);
+    for (auto & x : th) x.join();
+}
 
 struct devbufs {
     void * p[10] = {nullptr};
@@ -64,6 +100,7 @@ struct devbufs {
         }
         return p[slot];
     }
+    void release(int i) { if (p[i]) cudaFree(p[i]); p[i] = nullptr; cap[i] = 0; }
     void release_all() { for (int i = 0 ; i < 10 ; i++) { if (p[i]) cudaFree(p[i]); p[i] = nullptr; cap[i] = 0; } }
 } g_buf;
 
@@ -175,23 +212,48 @@ static bool mul_short(u64 * dC, size_t wc, const u64 * dA, size_t wa, const u64 
 
 /* ------------------------------------------------------------------ long polynomials: NTT + digit GEMMs */
 
-/* in-place radix-2 NTT of s[0..N) mod P; tw[k] = w^k and tw[N/2+k] = floor(w^k 2^32 / P), k < N/2 */
-__device__ static void ntt_shared(uint32_t * s, int N, int logN, const uint32_t * tw, uint32_t P)
+/* Shoup: x * w mod P, wq = floor(w 2^32 / P) */
+__device__ __forceinline__ uint32_t mulsh(uint32_t x, uint32_t w, uint32_t wq, uint32_t P)
 {
-    for (int i = threadIdx.x ; i < N ; i += blockDim.x) {
-        int j = __brev(i) >> (32 - logN);
-        if (i < j) { uint32_t t = s[i]; s[i] = s[j]; s[j] = t; }
+    uint32_t v = x * w - __umulhi(x, wq) * P;
+    return v >= P ? v - P : v;
+}
+
+/* Forward transforms are decimation in frequency from natural order (the output is in bit-reversed order), inverse
+ * ones decimation in time from bit-reversed order (the output is in natural order): the frequency order does not
+ * matter to the frequency-wise products, so neither needs a bit reversal. tw[k] = w^k and tw[N/2+k] = floor(w^k
+ * 2^32 / P), k < N/2. */
+
+/* DIF stages len = N/2 .. 2 on s (the stage len = N done by the caller) */
+__device__ static void dif_shared(uint32_t * s, int N, int logN, const uint32_t * tw, uint32_t P)
+{
+    int h = N >> 1;
+    for (int lh = logN - 2 ; lh >= 0 ; lh--) {
+        int half = 1 << lh, sh = logN - 1 - lh;        /* step = N / len = N / (2 half) = 2^sh */
+        for (int b = threadIdx.x ; b < h ; b += blockDim.x) {
+            int pos = b & (half - 1);
+            int i0 = ((b >> lh) << (lh + 1)) + pos, i1 = i0 + half;
+            int k = pos << sh;
+            uint32_t u = s[i0], v = s[i1];
+            uint32_t x = u + v; if (x >= P) x -= P;
+            uint32_t y = u + P - v; if (y >= P) y -= P;
+            s[i0] = x; s[i1] = mulsh(y, tw[k], tw[h + k], P);
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    for (int len = 2 ; len <= N ; len <<= 1) {
-        int half = len >> 1, step = N / len;
-        for (int b = threadIdx.x ; b < N / 2 ; b += blockDim.x) {
-            int grp = b / half, pos = b % half;
-            int i0 = grp * len + pos, i1 = i0 + half;
-            uint32_t w = tw[pos * step], wq = tw[(N >> 1) + pos * step];
-            uint32_t x1 = s[i1];
-            uint32_t v = x1 * w - __umulhi(x1, wq) * P; if (v >= P) v -= P;
-            uint32_t u = s[i0];
+}
+
+/* DIT stages len = 2 .. N/2 on s, bit-reversed input (the stage len = N done by the caller) */
+__device__ static void dit_shared(uint32_t * s, int N, int logN, const uint32_t * tw, uint32_t P)
+{
+    int h = N >> 1;
+    for (int lh = 0 ; lh <= logN - 2 ; lh++) {
+        int half = 1 << lh, sh = logN - 1 - lh;
+        for (int b = threadIdx.x ; b < h ; b += blockDim.x) {
+            int pos = b & (half - 1);
+            int i0 = ((b >> lh) << (lh + 1)) + pos, i1 = i0 + half;
+            int k = pos << sh;
+            uint32_t u = s[i0], v = mulsh(s[i1], tw[k], tw[h + k], P);
             uint32_t x = u + v; if (x >= P) x -= P;
             uint32_t y = u + P - v; if (y >= P) y -= P;
             s[i0] = x; s[i1] = y;
@@ -200,25 +262,38 @@ __device__ static void ntt_shared(uint32_t * s, int N, int logN, const uint32_t 
     }
 }
 
-/* forward transforms of entries e0 .. e0+ne of the nr x nc sub-matrix at (i0, j0): S[e - e0][f] */
+/* forward transforms of entries e0 .. e0+ne of the nr x nc sub-matrix at (i0, j0): S[e - e0][f] (f bit-reversed).
+ * The first stage (len = N) is done on the load: s[i] = a_i + a_{i+N/2}, s[i+N/2] = (a_i - a_{i+N/2}) w^i, the a
+ * being bits. */
 __global__ void k_ntt_fwd(uint32_t * S, const u64 * src, int srcw, size_t w, int i0, int j0, int nc, int e0,
                           size_t L, int N, int logN, const uint32_t * tw, uint32_t P)
 {
     extern __shared__ uint32_t s[];
     int e = e0 + blockIdx.x; int li = e / nc, lj = e % nc;
     const u64 * poly = src + ((size_t) (i0 + li) * srcw + (j0 + lj)) * w;
-    for (int t = threadIdx.x ; t < N ; t += blockDim.x)
-        s[t] = (t < (int) L) ? (uint32_t) ((poly[t / 64] >> (t % 64)) & 1) : 0;
+    int h = N >> 1;
+    for (int t = threadIdx.x ; t < h ; t += blockDim.x) {
+        uint32_t a = (t < (int) L) ? (uint32_t) ((poly[t / 64] >> (t % 64)) & 1) : 0;
+        int t2 = t + h;
+        uint32_t c = (t2 < (int) L) ? (uint32_t) ((poly[t2 / 64] >> (t2 % 64)) & 1) : 0;
+        s[t] = a + c;
+        uint32_t y = a + P - c; if (y >= P) y -= P;
+        s[t2] = mulsh(y, tw[t], tw[h + t], P);
+    }
     __syncthreads();
-    ntt_shared(s, N, logN, tw, P);
+    dif_shared(s, N, logN, tw, P);
     uint32_t * out = S + (size_t) blockIdx.x * N;
     for (int f = threadIdx.x ; f < N ; f += blockDim.x) out[f] = s[f];
 }
 
 #define TT 32
-/* S[e][f] (ne x N) -> digit planes D[d][f][e0 + e] (plane N x nent bytes), balanced base-256 digits of values
- * taken in (-P/2, P/2] */
-__global__ void k_tr_digits(int8_t * D, const uint32_t * S, int ne, int N, size_t nent, int e0, uint32_t P, int nd)
+/* S[e][f] (ne x N; entries e0 + e of a block of nent = nrow x q entries) -> digit planes, balanced base-256 digits of
+ * values taken in (-P/2, P/2].
+ * hat = 0 (the B side): D[f][d][e0 + e] (per frequency the nd planes stacked: the K = nd*q operand [B_0; B_1; ..]).
+ * hat = 1 (the A side, rows of q entries): for every db < nd, the digits ed of y = 256^db x mod P go to
+ * D[ed][f][i][db][k], e0 + e = i q + k (per frequency and ed the operand [Y_{0,ed} | Y_{1,ed} | ..], ld nd*q). */
+__global__ void k_tr_digits(int8_t * D, const uint32_t * S, int ne, int N, size_t nent, int e0, uint32_t P, int nd,
+                            int hat, int q, uint32_t w256, uint32_t w256q)
 {
     __shared__ uint32_t tile[TT][TT + 1];
     int f0 = blockIdx.x * TT, eb = blockIdx.y * TT;
@@ -227,44 +302,61 @@ __global__ void k_tr_digits(int8_t * D, const uint32_t * S, int ne, int N, size_
         tile[y][threadIdx.x] = (e < ne && f < N) ? S[(size_t) e * N + f] : 0;
     }
     __syncthreads();
-    size_t plane = (size_t) N * nent;
     for (int y = threadIdx.y ; y < TT ; y += blockDim.y) {
         int f = f0 + y, e = eb + threadIdx.x;
         if (f < N && e < ne) {
-            int64_t x = tile[threadIdx.x][y]; if (x > (int64_t) (P / 2)) x -= P;
-            size_t o = (size_t) f * nent + e0 + e;
-            for (int d = 0 ; d < nd ; d++) {
-                int64_t a = (d == nd - 1) ? x : ((x + 128) & 255) - 128;
-                D[(size_t) d * plane + o] = (int8_t) a;
-                x = (x - a) >> 8;
+            uint32_t xr = tile[threadIdx.x][y];
+            size_t ee = (size_t) e0 + e;
+            if (!hat) {
+                int64_t x = xr; if (x > (int64_t) (P / 2)) x -= P;
+                size_t o = (size_t) f * nd * nent + ee;
+                for (int d = 0 ; d < nd ; d++) {
+                    int64_t a = (d == nd - 1) ? x : ((x + 128) & 255) - 128;
+                    D[o + (size_t) d * nent] = (int8_t) a;
+                    x = (x - a) >> 8;
+                }
+            } else {
+                size_t i = ee / q, k = ee % q;
+                size_t plane = (size_t) N * nent * nd;
+                size_t o = (size_t) f * nent * nd + i * nd * q + k;
+                uint32_t yr = xr;
+                for (int db = 0 ; db < nd ; db++) {
+                    int64_t x = yr; if (x > (int64_t) (P / 2)) x -= P;
+                    for (int ed = 0 ; ed < nd ; ed++) {
+                        int64_t a = (ed == nd - 1) ? x : ((x + 128) & 255) - 128;
+                        D[(size_t) ed * plane + o + (size_t) db * q] = (int8_t) a;
+                        x = (x - a) >> 8;
+                    }
+                    yr = mulsh(yr, w256, w256q, P);
+                }
             }
         }
     }
 }
 
-/* Acc[f][e] = sum_s 256^s G_s[f][e] mod P */
-__global__ void k_combine(uint32_t * Acc, const int32_t * G, size_t n, int nw, uint32_t P)
-{
-    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
-    int64_t sum = 0, wgt = 1;
-    for (int s = 0 ; s < nw ; s++) {
-        int64_t g = G[(size_t) s * n + idx] % (int64_t) P;
-        sum = (sum + g * wgt) % (int64_t) P;
-        wgt = wgt * 256 % P;
-    }
-    if (sum < 0) sum += P;
-    Acc[idx] = (uint32_t) sum;
-}
-
-/* Acc[f][e0 + e] (N x nent) -> S[e][f] */
-__global__ void k_tr_back(uint32_t * S, const uint32_t * Acc, int ne, int N, size_t nent, int e0)
+/* S[e][f] = sum_s 256^s G_s[f][e0 + e] mod P (G_s: N x nent int32), for e < ne: the weights combined on the way
+ * through a tiled transposition. |G| < K P with K = koff, so G + K P is a non-negative 32-bit value. */
+struct comb_t { uint32_t wgt[8], wq[8]; uint32_t koffP; uint32_t minv; };
+__global__ void k_comb_tr(uint32_t * S, const int32_t * G, int nw, int ne, int N, size_t nent, int e0, uint32_t P,
+                          comb_t cb)
 {
     __shared__ uint32_t tile[TT][TT + 1];
     int eb = blockIdx.x * TT, f0 = blockIdx.y * TT;
+    size_t plane = (size_t) N * nent;
     for (int y = threadIdx.y ; y < TT ; y += blockDim.y) {
         int f = f0 + y, e = eb + threadIdx.x;
-        tile[y][threadIdx.x] = (f < N && e < ne) ? Acc[(size_t) f * nent + e0 + e] : 0;
+        uint32_t sum = 0;
+        if (f < N && e < ne) {
+            size_t o = (size_t) f * nent + e0 + e;
+            for (int sw = 0 ; sw < nw ; sw++) {
+                uint32_t g = (uint32_t) G[sw * plane + o] + cb.koffP;      /* in [0, 2 K P) */
+                uint32_t qq = __umulhi(g, cb.minv);
+                g -= qq * P; while (g >= P) g -= P;
+                uint32_t t = mulsh(g, cb.wgt[sw], cb.wq[sw], P);
+                sum += t; if (sum >= P) sum -= P;
+            }
+        }
+        tile[y][threadIdx.x] = sum;
     }
     __syncthreads();
     for (int y = threadIdx.y ; y < TT ; y += blockDim.y) {
@@ -273,8 +365,22 @@ __global__ void k_tr_back(uint32_t * S, const uint32_t * Acc, int ne, int N, siz
     }
 }
 
-/* inverse transform of entries e0 .. e0+ne of the RA x RB output block at (ci0, cj0) and packing of the low bits of
- * coefficients [u0, u0+nu) into C (r columns, wc words per entry), XOR */
+/* Acc = (first ? 0 : Acc) + w G mod P, |G| < koffP */
+__global__ void k_acc(uint32_t * Acc, const int32_t * G, size_t n, uint32_t P, uint32_t koffP, uint32_t minv,
+                      uint32_t w, uint32_t wq, int first)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n) return;
+    uint32_t g = (uint32_t) G[idx] + koffP;
+    g -= __umulhi(g, minv) * P; while (g >= P) g -= P;
+    uint32_t t = mulsh(g, w, wq, P);
+    if (!first) { t += Acc[idx]; if (t >= P) t -= P; }
+    Acc[idx] = t;
+}
+
+/* inverse transform of entries e0 .. e0+ne of the RA x RB output block at (ci0, cj0) (bit-reversed input) and packing
+ * of the low bits of coefficients [u0, u0+nu) into C (r columns, wc words per entry), XOR. The last stage (len = N)
+ * and the scaling by 1/N are done on the read. */
 __global__ void k_inv_pack(u64 * C, int r, size_t wc, const uint32_t * S, int e0, int RB, int ci0, int cj0,
                            int N, int logN, const uint32_t * itw, uint32_t ninv, size_t u0, size_t nu, uint32_t P)
 {
@@ -282,23 +388,38 @@ __global__ void k_inv_pack(u64 * C, int r, size_t wc, const uint32_t * S, int e0
     int e = e0 + blockIdx.x;
     for (int f = threadIdx.x ; f < N ; f += blockDim.x) s[f] = S[(size_t) blockIdx.x * N + f];
     __syncthreads();
-    ntt_shared(s, N, logN, itw, P);
+    dit_shared(s, N, logN, itw, P);
+    int h = N >> 1;
+    uint32_t nq = (uint32_t) (((u64) ninv << 32) / P);
     u64 * dst = C + ((size_t) (ci0 + e / RB) * r + (cj0 + e % RB)) * wc;
-    for (size_t w = threadIdx.x ; w < b2w(nu) ; w += blockDim.x) {
-        u64 acc = 0;
-        for (int bit = 0 ; bit < 64 ; bit++) {
-            size_t uu = w * 64 + bit; if (uu >= nu) break;
-            uint32_t c = (uint32_t) ((u64) s[u0 + uu] * ninv % P);
-            acc |= (u64) (c & 1) << bit;
+    /* coefficient c: c < h: (s[c] + v) / N, else (s[c-h] - v) / N, v = s[c'+h] w^{c'}; one coefficient a thread,
+     * 32 bits a warp (ballot), XORed into C as 32-bit halves of its words */
+    uint32_t * dst32 = reinterpret_cast<uint32_t *>(dst);
+    size_t nu32 = (nu + 31) & ~(size_t) 31;
+    for (size_t uu = threadIdx.x ; uu < nu32 ; uu += blockDim.x) {
+        int bitv = 0;
+        if (uu < nu) {
+            int c = (int) (u0 + uu), c0 = c & (h - 1);
+            uint32_t u = s[c0], v = mulsh(s[c0 + h], itw[c0], itw[h + c0], P);
+            uint32_t x;
+            if (c < h) { x = u + v; if (x >= P) x -= P; }
+            else { x = u + P - v; if (x >= P) x -= P; }
+            x = mulsh(x, ninv, nq, P);
+            bitv = x & 1;
         }
-        dst[w] ^= acc;
+        uint32_t mask = __ballot_sync(0xffffffffu, bitv);
+        if ((threadIdx.x & 31) == 0 && mask) dst32[uu / 32] ^= mask;
     }
 }
 
 static bool mul_ntt(u64 * dC, size_t wc, const u64 * dA, size_t wa, const u64 * dB, size_t wb,
                     int p, int q, int r, size_t La, size_t Lb, size_t u0, size_t nu)
 {
-    size_t Lc = La + Lb - 1; int logN = 0; while (((size_t) 1 << logN) < Lc) logN++;
+    /* a cyclic product of size N gives coefficients [u0, u0 + nu) exactly when N >= u0 + nu and no coefficient of
+     * the full product (degree < La + Lb - 1) wraps onto them: N >= La + Lb - 1 - u0 (the middle product: N >= La,
+     * half of the full product's size) */
+    size_t Lc = std::max(u0 + nu, La + Lb - 1 - u0); int logN = 0; while (((size_t) 1 << logN) < Lc) logN++;
+    if (logN < 6) logN = 6;
     if (logN > NTT_LOG_MAX) return false;
     int N = 1 << logN;
     u64 bound = (u64) q * std::min(La, Lb);
@@ -320,74 +441,126 @@ static bool mul_ntt(u64 * dC, size_t wc, const u64 * dA, size_t wa, const u64 * 
     cudaMemcpy(dtw, tw.data(), (size_t) N * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(ditw, itw.data(), (size_t) N * 4, cudaMemcpyHostToDevice);
     uint32_t ninv = powm(N, P - 2, P);
+    comb_t cb;
+    {
+        u64 gmax = (u64) q * 128 * 128 * nd;              /* |G_s| <= q * nd * 128^2 */
+        uint32_t K = (uint32_t) (gmax / P + 1);
+        if ((u64) 2 * K * P >= ((u64) 1 << 32)) return false;
+        cb.koffP = K * P;
+        cb.minv = (uint32_t) ((((u64) 1) << 32) / P);
+        uint32_t wg = 1;
+        for (int sw = 0 ; sw < nw ; sw++) {
+            cb.wgt[sw] = wg; cb.wq[sw] = (uint32_t) (((u64) wg << 32) / P);
+            wg = mulm(wg, 256, P);
+        }
+    }
 
-    /* block sizes: B in column blocks of RB, A in row blocks of RA; A transformed once if it fits */
+    /* Blocking. The output is done in RA x RB blocks; the transforms of one A row block (RA x q) and one B column
+     * block (q x RB) are resident as digit planes, with one int32 plane for the GEMMs and one for the residues the
+     * weights are combined into. One of the operands is the outer loop: its blocks are transformed once, the other
+     * operand's once per outer block. The sizes and the order are those that need the fewest transforms within the
+     * memory (ties: the larger output blocks). */
     size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+    /* what this call holds already counts as free */
+    for (int sl : { 3, 4, 5, 8, 9 }) fr += g_buf.cap[sl];
     size_t budget = fr > ((size_t) 1 << 30) ? fr - ((size_t) 1 << 30) : 0;
     size_t sch = std::max<size_t>(1, ((size_t) 512 << 20) / ((size_t) N * 4));      /* staging: 512 MB */
     size_t needS = sch * N * 4;
-    int RA = std::min(p, 256), RB = std::min(r, 256);
-    auto needG = [&](int ra, int rb) { return (size_t) (nw + 1) * N * ra * rb * 4; };
-    auto needDB = [&](int rb) { return (size_t) nd * N * q * rb; };
-    auto needDA = [&](int ra) { return (size_t) nd * N * ra * q; };
-    while ((RA > 16 || RB > 16) && needG(RA, RB) + needDB(RB) + needDA(RA) + needS > budget) {
-        if (RB >= RA) RB /= 2; else RA /= 2;
+    auto need = [&](size_t ra, size_t rb) {
+        return (size_t) N * q * ((size_t) nd * nd * ra + (size_t) nd * rb) + (size_t) nd * N * ra * rb * 4 + needS;
+    };
+    int RA = 0, RB = 0; bool a_outer = true;
+    double best = 1e300;
+    auto cands = [](int n) { std::vector<int> v; v.push_back(n); for (int x = 1 ; x < n ; x *= 2) if (x >= 16) v.push_back(x); return v; };
+    for (int ra : cands(p)) for (int rb : cands(r)) {
+        if (need(ra, rb) > budget) continue;
+        double nbA = (p + ra - 1) / ra, nbB = (r + rb - 1) / rb;
+        /* rough seconds on the development card: a transform (and its digits) ~0.36 us at N = 8192; the
+         * GEMMs ~180 TOPS at large blocks, worse at thin ones */
+        double t_tr = 0.36e-6 * (N / 8192.0) * (logN / 13.0);
+        double t_gemm = (double) nd * nd * 2 * N * p * q * r / 180e12 * (1 + 64.0 / std::min(ra, rb));
+        for (int ao = 0 ; ao < 2 ; ao++) {
+            double tr = ao ? (double) p * q + nbA * q * r : (double) q * r + nbB * p * q;
+            double cost = tr * t_tr + t_gemm - 1e-12 * ra * rb;
+            if (cost < best) { best = cost; RA = ra; RB = rb; a_outer = ao; }
+        }
     }
-    if (needG(RA, RB) + needDB(RB) + needDA(RA) + needS > budget) return false;
-    bool a_full = needDA(p) + needDB(RB) + needG(RA, RB) + needS <= budget;
-    size_t na_planes = a_full ? (size_t) p * q : (size_t) RA * q;
-    size_t nb = (size_t) q * RB, nc = (size_t) RA * RB;
-    auto * DA = (int8_t *) g_buf.get(3, (size_t) nd * N * na_planes);
-    auto * DB = (int8_t *) g_buf.get(4, (size_t) nd * N * nb);
-    auto * G = (int32_t *) g_buf.get(5, (size_t) nw * N * nc * 4);
-    auto * Acc = (uint32_t *) g_buf.get(8, (size_t) N * nc * 4);
+    if (!RA) return false;
+    size_t cmax = (size_t) RA * RB;
+    {
+        /* the budget counted the slots' current allocations as free: if one has to grow, free them all first
+         * (a slot that does not grow would otherwise keep its old size while another grows) */
+        size_t want3 = (size_t) nd * nd * N * RA * q, want4 = (size_t) nd * N * q * RB, want5 = (size_t) nd * N * cmax * 4;
+        if (g_buf.cap[3] < want3 || g_buf.cap[4] < want4 || g_buf.cap[5] < want5 || g_buf.cap[9] < needS || g_buf.cap[8])
+            for (int sl : { 3, 4, 5, 8, 9 }) g_buf.release(sl);
+    }
+    auto * DA = (int8_t *) g_buf.get(3, (size_t) nd * nd * N * RA * q);
+    auto * DB = (int8_t *) g_buf.get(4, (size_t) nd * N * q * RB);
+    auto * G = (int32_t *) g_buf.get(5, (size_t) nd * N * cmax * 4);
     auto * S = (uint32_t *) g_buf.get(9, needS);
-    if (!DA || !DB || !G || !Acc || !S) return false;
+    if (!DA || !DB || !G || !S) return false;
+    uint32_t w256 = 256 % P, w256q = (uint32_t) (((u64) w256 << 32) / P);
+    if (g_verbose)
+        fprintf(stderr, "# lingen GPU NTT: N=%d P=%u blocks %d x %d, %s outer\n", N, P, RA, RB, a_outer ? "A" : "B");
     size_t shm = (size_t) N * 4;
+    /* about 1536 threads an SM whatever the shared memory per block (N * 4 bytes) allows */
+    const int NTHR = std::max(128, std::min(1024, N / 16));
     cudaFuncSetAttribute(k_ntt_fwd, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm);
     cudaFuncSetAttribute(k_inv_pack, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm);
 
-    auto transform_into = [&](int8_t * D, const u64 * src, int srcw, size_t ww, int i0, int nr, int j0, int ncol, size_t L) {
+    auto transform_into = [&](int8_t * D, const u64 * src, int srcw, size_t ww, int i0, int nr, int j0, int ncol, size_t L,
+                              int hat) {
         size_t nent = (size_t) nr * ncol;
         for (size_t e0 = 0 ; e0 < nent ; e0 += sch) {
             int ne = (int) std::min(sch, nent - e0);
-            k_ntt_fwd<<<ne, 256, shm>>>(S, src, srcw, ww, i0, j0, ncol, (int) e0, L, N, logN, dtw, P);
+            k_ntt_fwd<<<ne, NTHR, shm>>>(S, src, srcw, ww, i0, j0, ncol, (int) e0, L, N, logN, dtw, P);
             dim3 tb(TT, 8), gr((N + TT - 1) / TT, (ne + TT - 1) / TT);
-            k_tr_digits<<<gr, tb>>>(D, S, ne, N, nent, (int) e0, P, nd);
+            k_tr_digits<<<gr, tb>>>(D, S, ne, N, nent, (int) e0, P, nd, hat, q, w256, w256q);
         }
     };
 
-    if (a_full) transform_into(DA, dA, q, wa, 0, p, 0, q, La);
-    for (int j0 = 0 ; j0 < r ; j0 += RB) {
-        int rb = std::min(RB, r - j0);
-        transform_into(DB, dB, r, wb, 0, q, j0, rb, Lb);
+    auto block = [&](int i0, int ra, int j0, int rb) -> bool {
+        size_t aplane = (size_t) ra * q, bplane = (size_t) q * rb, cplane = (size_t) ra * rb;
+        /* per frequency and weight 256^ed: C_f (ra x rb) = [Y_{0,ed} | .. ]_f (ra x nd q) [B_0; ..]_f (nd q x rb),
+         * row-major; column-major C^T = B^T A^T */
+        (void) aplane; (void) bplane;
+        int K = nd * q;
+        for (int ed = 0 ; ed < nd ; ed++) {
+            int32_t one = 1, zero = 0;
+            if (cublasGemmStridedBatchedEx(g_h, CUBLAS_OP_N, CUBLAS_OP_N, rb, ra, K, &one,
+                    DB, CUDA_R_8I, rb, (long long) K * rb,
+                    DA + (size_t) ed * N * ra * K, CUDA_R_8I, K, (long long) ra * K,
+                    &zero, G + (size_t) ed * N * cplane, CUDA_R_32I, rb, (long long) cplane,
+                    N, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+                return false;
+        }
+        for (size_t e0 = 0 ; e0 < cplane ; e0 += sch) {
+            int ne = (int) std::min(sch, cplane - e0);
+            dim3 tb(TT, 8), gr((ne + TT - 1) / TT, (N + TT - 1) / TT);
+            k_comb_tr<<<gr, tb>>>(S, G, nd, ne, N, cplane, (int) e0, P, cb);
+            k_inv_pack<<<ne, NTHR, shm>>>(dC, r, wc, S, (int) e0, rb, i0, j0, N, logN, ditw, ninv, u0, nu, P);
+        }
+        return true;
+    };
+
+    if (a_outer) {
         for (int i0 = 0 ; i0 < p ; i0 += RA) {
             int ra = std::min(RA, p - i0);
-            if (!a_full) transform_into(DA, dA, q, wa, i0, ra, 0, q, La);
-            const int8_t * Abase = DA + (a_full ? (size_t) i0 * q : 0);
-            size_t aplane = a_full ? (size_t) p * q : (size_t) ra * q;
-            size_t bplane = (size_t) q * rb, cplane = (size_t) ra * rb;
-            for (int sw = 0 ; sw < nw ; sw++) {
-                int first = 1;
-                for (int da = 0 ; da < nd ; da++) {
-                    int db = sw - da; if (db < 0 || db >= nd) continue;
-                    int32_t one = 1, beta = first ? 0 : 1; first = 0;
-                    /* per frequency: C_f (ra x rb) = A_f (ra x q) B_f (q x rb), row-major; column-major C^T = B^T A^T */
-                    if (cublasGemmStridedBatchedEx(g_h, CUBLAS_OP_N, CUBLAS_OP_N, rb, ra, q, &one,
-                            DB + (size_t) db * N * bplane, CUDA_R_8I, rb, (long long) bplane,
-                            Abase + (size_t) da * N * aplane, CUDA_R_8I, q, (long long) aplane,
-                            &beta, G + (size_t) sw * N * cplane, CUDA_R_32I, rb, (long long) cplane,
-                            N, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
-                        return false;
-                }
+            transform_into(DA, dA, q, wa, i0, ra, 0, q, La, 1);
+            for (int j0 = 0 ; j0 < r ; j0 += RB) {
+                int rb = std::min(RB, r - j0);
+                if (RB < r || i0 == 0) transform_into(DB, dB, r, wb, 0, q, j0, rb, Lb, 0);
+                if (!block(i0, ra, j0, rb)) return false;
             }
-            size_t n = (size_t) N * cplane;
-            k_combine<<<(n + 255) / 256, 256>>>(Acc, G, n, nw, P);
-            for (size_t e0 = 0 ; e0 < cplane ; e0 += sch) {
-                int ne = (int) std::min(sch, cplane - e0);
-                dim3 tb(TT, 8), gr((ne + TT - 1) / TT, (N + TT - 1) / TT);
-                k_tr_back<<<gr, tb>>>(S, Acc, ne, N, cplane, (int) e0);
-                k_inv_pack<<<ne, 256, shm>>>(dC, r, wc, S, (int) e0, rb, i0, j0, N, logN, ditw, ninv, u0, nu, P);
+        }
+    } else {
+        for (int j0 = 0 ; j0 < r ; j0 += RB) {
+            int rb = std::min(RB, r - j0);
+            transform_into(DB, dB, r, wb, 0, q, j0, rb, Lb, 0);
+            for (int i0 = 0 ; i0 < p ; i0 += RA) {
+                int ra = std::min(RA, p - i0);
+                if (RA < p || j0 == 0) transform_into(DA, dA, q, wa, i0, ra, 0, q, La, 1);
+                if (!block(i0, ra, j0, rb)) return false;
             }
         }
     }
@@ -419,17 +592,33 @@ extern "C" int lingen_gpu_polymat_mul(uint64_t * C, size_t wc,
     std::lock_guard<std::mutex> lock(g_mutex);
     cudaSetDevice(g_dev);
     size_t nwc = b2w(nu);
-    if (wc < nwc) return 0;
-    auto * dA = (u64 *) g_buf.get(0, (size_t) p * q * wa * 8);
-    auto * dB = (u64 *) g_buf.get(1, (size_t) q * r * wb * 8);
+    /* the host entries may be spaced wider than they need (wa, wb, wc words); the device copies are compact */
+    size_t wa0 = b2w(La), wb0 = b2w(Lb);
+    if (wc < nwc || wa < wa0 || wb < wb0) return 0;
+    auto * dA = (u64 *) g_buf.get(0, (size_t) p * q * wa0 * 8);
+    auto * dB = (u64 *) g_buf.get(1, (size_t) q * r * wb0 * 8);
     auto * dC = (u64 *) g_buf.get(2, (size_t) p * r * nwc * 8);
     if (!dA || !dB || !dC) { cudaGetLastError(); return 0; }
-    cudaMemcpy(dA, A, (size_t) p * q * wa * 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(dB, B, (size_t) q * r * wb * 8, cudaMemcpyHostToDevice);
+    auto t0 = std::chrono::steady_clock::now();
+    /* compacted into a pinned buffer by several threads, then one copy each */
+    auto upload = [&](u64 * dst, const u64 * src, size_t ne, size_t w, size_t w0) -> bool {
+        size_t n = ne * w0;
+        if (!pin_reserve(g_pin_in, g_pin_in_cap, n))
+            return cudaMemcpy2D(dst, w0 * 8, src, w * 8, w0 * 8, ne, cudaMemcpyHostToDevice) == cudaSuccess;
+        u64 * stage = g_pin_in;
+        parallel_for(ne, [=](size_t e0, size_t e1) {
+            if (w == w0) memcpy(stage + e0 * w0, src + e0 * w, (e1 - e0) * w0 * 8);
+            else for (size_t e = e0 ; e < e1 ; e++) memcpy(stage + e * w0, src + e * w, w0 * 8);
+        });
+        return cudaMemcpy(dst, stage, n * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+    };
+    if (!upload(dA, A, (size_t) p * q, wa, wa0) || !upload(dB, B, (size_t) q * r, wb, wb0)) { cudaGetLastError(); return 0; }
     cudaMemset(dC, 0, (size_t) p * r * nwc * 8);
+    cudaDeviceSynchronize();
+    auto t1 = std::chrono::steady_clock::now();
     bool ok = (std::min(La, Lb) <= SHORT_MAX)
-        ? mul_short(dC, nwc, dA, wa, dB, wb, p, q, r, La, Lb, u0, nu)
-        : mul_ntt(dC, nwc, dA, wa, dB, wb, p, q, r, La, Lb, u0, nu);
+        ? mul_short(dC, nwc, dA, wa0, dB, wb0, p, q, r, La, Lb, u0, nu)
+        : mul_ntt(dC, nwc, dA, wa0, dB, wb0, p, q, r, La, Lb, u0, nu);
     if (ok) ok = cudaDeviceSynchronize() == cudaSuccess;
     if (!ok) {
         fprintf(stderr, "# lingen GPU: %s on %ux%ux%u, lengths %zu x %zu failed (%s); computing it on the CPU\n",
@@ -438,13 +627,23 @@ extern "C" int lingen_gpu_polymat_mul(uint64_t * C, size_t wc,
         g_buf.release_all();
         return 0;
     }
-    std::vector<u64> R((size_t) p * r * nwc);
-    cudaMemcpy(R.data(), dC, R.size() * 8, cudaMemcpyDeviceToHost);
-    for (size_t e = 0 ; e < (size_t) p * r ; e++)
-        for (size_t w = 0 ; w < nwc ; w++)
-            C[e * wc + w] ^= R[e * nwc + w];
+    auto t2 = std::chrono::steady_clock::now();
+    /* back through a pinned buffer (reused), then XORed into C by several threads */
+    size_t nC = (size_t) p * r * nwc;
+    std::vector<u64> R;
+    u64 * src = pin_reserve(g_pin, g_pin_cap, nC) ? g_pin : nullptr;
+    if (!src) { R.resize(nC); src = R.data(); }
+    cudaMemcpy(src, dC, nC * 8, cudaMemcpyDeviceToHost);
+    parallel_for((size_t) p * r, [=](size_t e0, size_t e1) {
+        for (size_t e = e0 ; e < e1 ; e++)
+            for (size_t w = 0 ; w < nwc ; w++)
+                C[e * wc + w] ^= src[e * nwc + w];
+    });
+    auto t3 = std::chrono::steady_clock::now();
+    auto sec = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
     if (g_verbose)
-        fprintf(stderr, "# lingen GPU: %ux%ux%u, lengths %zu x %zu -> [%zu, %zu) (%s)\n", p, q, r, La, Lb, u0, u0 + nu,
-                std::min(La, Lb) <= SHORT_MAX ? "batched GEMM" : "NTT");
+        fprintf(stderr, "# lingen GPU: %ux%ux%u, lengths %zu x %zu -> [%zu, %zu) (%s): in %.3f, gpu %.3f, out %.3f s\n",
+                p, q, r, La, Lb, u0, u0 + nu, std::min(La, Lb) <= SHORT_MAX ? "batched GEMM" : "NTT",
+                sec(t0, t1), sec(t1, t2), sec(t2, t3));
     return 1;
 }

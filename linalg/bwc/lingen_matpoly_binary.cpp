@@ -673,29 +673,58 @@ static bool gpu_product(matpoly<true>::view_t t,
     unsigned int const p = t0.nrows(), q = t0.ncols(), r = t1.ncols();
     if (!lingen_gpu_wants(p, q, r, La, Lb))
         return false;
+    static int check = -1;
+    if (check < 0) check = getenv("CADO_LINGEN_GPU_CHECK") && atoi(getenv("CADO_LINGEN_GPU_CHECK"));
     size_t const wa = BITS_TO_WORDS(La, ULONG_BITS);
     size_t const wb = BITS_TO_WORDS(Lb, ULONG_BITS);
     size_t const wc = BITS_TO_WORDS(nu, ULONG_BITS);
-    std::vector<unsigned long> A((size_t) p * q * wa), B((size_t) q * r * wb), C((size_t) p * r * wc, 0);
+    /* A view whose entries are evenly spaced (stride words, row after
+     * row) is handed over as it is: no copies on this side, and the
+     * product is XORed straight into t */
+    auto even = [](auto const & v, unsigned int nr, unsigned int nc, size_t & stride) {
+        unsigned long const * b = v.part(0, 0);
+        if (nr * nc == 1) return false;
+        ptrdiff_t const s = nc > 1 ? v.part(0, 1) - b : v.part(1, 0) - b;
+        if (s <= 0) return false;
+        if (nr > 1 && v.part(1, 0) - b != (ptrdiff_t) nc * s) return false;
+        if (v.part(nr - 1, nc - 1) - b != ((ptrdiff_t) (nr - 1) * nc + nc - 1) * s) return false;
+        stride = s;
+        return true;
+    };
+    size_t sa = 0, sb = 0, sc = 0;
+    bool const da = even(t0, p, q, sa) && sa >= wa;
+    bool const db = even(t1, q, r, sb) && sb >= wb;
+    bool const dc = !check && even(t, p, r, sc) && sc >= wc;
+    std::unique_ptr<unsigned long[]> Abuf, Bbuf;
+    std::vector<unsigned long> C;
+    if (!da) {
+        Abuf.reset(new unsigned long[(size_t) p * q * wa]);
+        sa = wa;
 #ifdef HAVE_OPENMP
 #pragma omp parallel for collapse(2)
 #endif
-    for (unsigned int i = 0 ; i < p ; i++)
+        for (unsigned int i = 0 ; i < p ; i++)
+            for (unsigned int k = 0 ; k < q ; k++)
+                memcpy(&Abuf[((size_t) i * q + k) * wa], t0.part(i, k), wa * sizeof(unsigned long));
+    }
+    if (!db) {
+        Bbuf.reset(new unsigned long[(size_t) q * r * wb]);
+        sb = wb;
+#ifdef HAVE_OPENMP
+#pragma omp parallel for collapse(2)
+#endif
         for (unsigned int k = 0 ; k < q ; k++)
-            memcpy(&A[((size_t) i * q + k) * wa], t0.part(i, k), wa * sizeof(unsigned long));
-#ifdef HAVE_OPENMP
-#pragma omp parallel for collapse(2)
-#endif
-    for (unsigned int k = 0 ; k < q ; k++)
-        for (unsigned int j = 0 ; j < r ; j++)
-            memcpy(&B[((size_t) k * r + j) * wb], t1.part(k, j), wb * sizeof(unsigned long));
+            for (unsigned int j = 0 ; j < r ; j++)
+                memcpy(&Bbuf[((size_t) k * r + j) * wb], t1.part(k, j), wb * sizeof(unsigned long));
+    }
+    if (!dc) { C.assign((size_t) p * r * wc, 0); sc = wc; }
     static_assert(sizeof(unsigned long) == sizeof(uint64_t), "64-bit words");
-    if (!lingen_gpu_polymat_mul((uint64_t *) C.data(), wc,
-                (const uint64_t *) A.data(), wa, (const uint64_t *) B.data(), wb,
+    if (!lingen_gpu_polymat_mul(dc ? (uint64_t *) t.part(0, 0) : (uint64_t *) C.data(), sc,
+                (const uint64_t *) (da ? t0.part(0, 0) : Abuf.get()), sa,
+                (const uint64_t *) (db ? t1.part(0, 0) : Bbuf.get()), sb,
                 p, q, r, La, Lb, u0, nu))
         return false;
-    static int check = -1;
-    if (check < 0) check = getenv("CADO_LINGEN_GPU_CHECK") && atoi(getenv("CADO_LINGEN_GPU_CHECK"));
+    if (dc) return true;
     if (check) {
         size_t bad = 0;
 #ifdef HAVE_OPENMP
