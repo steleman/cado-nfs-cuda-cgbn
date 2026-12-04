@@ -10,6 +10,9 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include <thread>
+#include <cerrno>
+#include <unistd.h>
 
 #include <gmp.h>
 #include "fmt/base.h"
@@ -25,6 +28,7 @@
 #include "matmul_top_comm.hpp"
 #include "matmul_top_vec.hpp"
 #include "misc.h"
+#include "timing.h"
 #include "mmt_vector_pair.hpp"
 #include "parallelizing_info.hpp"
 #include "params.hpp"
@@ -35,6 +39,131 @@
 #ifdef HAVE_CUDA
 #include "matmul-cuda-kernels.h"
 #endif
+
+/* Checkpoint I/O in the background, for mksol on one GPU in one process
+ * and one thread (the case of mksol_split): while the GPU runs the
+ * iterations of checkpoint s, a thread saves S of the previous
+ * checkpoint and reads (and twists) the V vectors of the next one, so
+ * that the GPU does not wait for them (2.8 s every 1024 iterations at
+ * c180). The twist and untwist (permutations, which go through the pi
+ * collectives and so cannot run beside the main thread) are captured
+ * once as gather maps by applying them to vectors of labels. The
+ * vectors and files are those of mmt_vec_load + mmt_vec_twist and
+ * mmt_vec_untwist + mmt_vec_save, byte for byte: mmt_vec_load
+ * overwrites the first `unpadded` items only, the others keep the
+ * previous (twisted) contents, and so does this. */
+struct mksol_async_io {
+    bool on = false;
+    size_t n = 0;                   /* items of vi and y */
+    size_t unpadded = 0;
+    unsigned int nv = 0;            /* number of vi (64-bit items) */
+    unsigned int yw = 0;            /* words per item of y */
+    std::vector<uint32_t> tw, um;   /* twisted[j] = X[tw[j] - 1], untwisted[k] = y[um[k] - 1]; 0: zero */
+    std::vector<std::vector<uint64_t>> next;
+    std::vector<uint64_t> ysave;
+    std::thread th;
+    unsigned int next_s = UINT_MAX; /* checkpoint whose vectors are in next */
+    bool next_ok = false;
+    bool save_pending = false;
+    bool save_failed = false;
+    std::string save_pattern;
+    unsigned int save_block = 0;
+
+    ~mksol_async_io() { if (th.joinable()) th.join(); }
+    mksol_async_io() = default;
+    mksol_async_io(mksol_async_io const &) = delete;
+    mksol_async_io & operator=(mksol_async_io const &) = delete;
+
+    void join()
+    {
+        if (th.joinable()) th.join();
+        if (save_failed) throw cado::error("mksol: saving S in the background failed");
+    }
+
+    /* vi[i]: the current (twisted) vectors, read for the tail */
+    bool prefetch(unsigned int s, std::vector<mmt_vec> const & vi, int splitwidth)
+    {
+        auto pat = bwc_V_file::pattern(s);
+        std::vector<uint64_t> raw(unpadded);
+        for(unsigned int i = 0 ; i < nv ; i++) {
+            unsigned int const b0 = i * splitwidth;
+            auto fn = fmt::format(fmt::runtime(pat), b0, b0 + splitwidth);
+            double tt = -wct_seconds();
+            FILE * f = fopen(fn.c_str(), "rb");
+            if (!f) return false;
+            size_t const got = fread(raw.data(), sizeof(uint64_t), unpadded, f);
+            fclose(f);
+            if (got != unpadded) return false;
+            const uint64_t * prev = (const uint64_t *) vi[i].v;
+            uint64_t * out = next[i].data();
+            for(size_t j = 0 ; j < n ; j++) {
+                uint32_t const l = tw[j];
+                out[j] = !l ? 0 : (l - 1 < unpadded ? raw[l - 1] : prev[l - 1]);
+            }
+            tt += wct_seconds();
+            fmt::print("Loading {} (in the background) ... done [{} in {:.2f}]\n", fn,
+                    size_disp(unpadded * sizeof(uint64_t)), tt);
+        }
+        return true;
+    }
+
+    bool save()
+    {
+        std::vector<uint64_t> out(unpadded);
+        bool ok = true;
+        for(unsigned int b = 0 ; b < yw ; b++) {
+            unsigned int const b0 = save_block + b * 64;
+            auto fn = fmt::format(fmt::runtime(save_pattern), b0, b0 + 64);
+            auto tmp = fn + ".tmp";
+            double tt = -wct_seconds();
+            for(size_t k = 0 ; k < unpadded ; k++) {
+                uint32_t const l = um[k];
+                out[k] = l ? ysave[(size_t) (l - 1) * yw + b] : 0;
+            }
+            FILE * f = fopen(tmp.c_str(), "wb");
+            bool fok = f && fwrite(out.data(), sizeof(uint64_t), unpadded, f) == unpadded;
+            if (f) fok = (fclose(f) == 0) && fok;
+            fok = fok && rename(tmp.c_str(), fn.c_str()) == 0;
+            tt += wct_seconds();
+            if (!fok) {
+                fmt::print(stderr, "ERROR: failed to save {}: {}\n", fn, strerror(errno));
+                unlink(tmp.c_str());
+                ok = false;
+            } else {
+                fmt::print("Saving {} (in the background) ... done [{} in {:.2f}]\n", fn,
+                        size_disp(unpadded * sizeof(uint64_t)), tt);
+            }
+        }
+        return ok;
+    }
+
+    /* save what is pending, then prefetch checkpoint s (UINT_MAX: none) */
+    void start(unsigned int s, std::vector<mmt_vec> const & vi, int splitwidth)
+    {
+        join();
+        bool const do_save = save_pending;
+        save_pending = false;
+        next_s = s;
+        next_ok = false;
+        th = std::thread([this, s, &vi, splitwidth, do_save]() {
+            if (do_save && !save())
+                save_failed = true;
+            if (s != UINT_MAX)
+                next_ok = prefetch(s, vi, splitwidth);
+        });
+    }
+
+    bool take(unsigned int s, std::vector<mmt_vec> & vi)
+    {
+        join();
+        if (!next_ok || next_s != s) return false;
+        for(unsigned int i = 0 ; i < nv ; i++)
+            memcpy(vi[i].v, next[i].data(), n * sizeof(uint64_t));
+        next_ok = false;
+        return true;
+    }
+};
+
 
 static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * arg MAYBE_UNUSED)
 {
@@ -247,6 +376,8 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
     }
     /* }}} */
 
+    mksol_async_io aio;
+
 #ifdef HAVE_CUDA
     /* One GPU does the whole product: keep y, the vi and the F
      * coefficients of a window on it. */
@@ -273,6 +404,39 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
             fmt::print("mksol: vectors kept on GPU {} (communication: {})\n",
                     bwc_cuda_mat_device(G), gpu.comm_name());
     }
+    {
+        const char * e = getenv("CADO_BWC_MKSOL_ASYNC_IO");
+        bool const want = !(e && *e && atoi(e) == 0);
+        size_t const n = vi.empty() ? 0 : vi[0].i1 - vi[0].i0;
+        if (want && G && !fake && char2 && pi.m.totalsize == 1
+                && Av->vec_elt_stride(1) == sizeof(uint64_t)
+                && As->vec_elt_stride(1) % sizeof(uint64_t) == 0
+                && ymy[0].d == vi[0].d && ymy[0].i1 - ymy[0].i0 == n
+                && n < UINT32_MAX && unpadded <= n)
+        {
+            aio.on = true;
+            aio.n = n;
+            aio.unpadded = unpadded;
+            aio.nv = vi.size();
+            aio.yw = As->vec_elt_stride(1) / sizeof(uint64_t);
+            /* the maps, by twisting / untwisting labels */
+            mmt_vec lab(mmt, Av.get(), Av_pi, bw->dir, 1, mptr->n[bw->dir]);
+            auto label = [&]() {
+                auto * x = (uint64_t *) lab.v;
+                for(size_t k = 0 ; k < n ; k++) x[k] = k + 1;
+                lab.consistency = 2;
+            };
+            aio.tw.resize(n); aio.um.resize(n);
+            label(); mmt_vec_twist(mmt, lab);
+            for(size_t k = 0 ; k < n ; k++) aio.tw[k] = ((uint64_t *) lab.v)[k];
+            label(); mmt_vec_untwist(mmt, lab);
+            for(size_t k = 0 ; k < n ; k++) aio.um[k] = ((uint64_t *) lab.v)[k];
+            aio.next.assign(aio.nv, std::vector<uint64_t>(n));
+            aio.ysave.resize(n * aio.yw);
+            if (tcan_print)
+                fmt::print("mksol: checkpoint I/O in the background\n");
+        }
+    }
     auto clean_gpu = call_dtor([&]() {
         if (!G) return;
         bwc_cuda_free(G, gpu_y[0]);
@@ -290,7 +454,8 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
         const bwc_iteration_range nrange { s, s + bw->checkpoint_precious };
 
         pi.m.serialize(__FILE__, __LINE__);
-        for(int i = 0 ; i < bw->n / splitwidth ; i++) {
+        bool const prefetched = aio.on && aio.take(s, vi);
+        for(int i = 0 ; !prefetched && i < bw->n / splitwidth ; i++) {
             int const ys[2] = { i * splitwidth, (i + 1) * splitwidth };
             auto pat = bwc_V_file::pattern(s);
             if (fake) {
@@ -457,12 +622,29 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
                         bwc_cuda_upload(G, gpu_f[i], fcoeffs[i * As_multiplex], gpu_fbytes);
                     }
                     bwc_cuda_upload(G, gpu_y[0], ymy[0].v, gpu_ybytes);
+                    if (aio.on && i_window == 0) {
+                        /* vi is on the GPU: the thread may read it for
+                         * the next checkpoint */
+                        unsigned int const sn = s + bw->checkpoint_precious;
+                        aio.start(sn < bw_end_copy ? sn : UINT_MAX, vi, splitwidth);
+                    }
                     for(unsigned int k = 0 ; k < s1 - s0 ; k++) {
-                        for(unsigned int i = 0 ; i < Av_multiplex ; i++) {
-                            bwc_cuda_addmul_tiny(G, gpu_y[0], gpu_vi[i],
-                                    (char *) gpu_f[i] + As->vec_elt_stride(
-                                        (s1 - s0 - 1 - k) * Av->simd_groupsize()),
+                        /* all the vi at once: one pass over y */
+                        const void * us[4], * fs[4];
+                        for(unsigned int i = 0 ; i < Av_multiplex && i < 4 ; i++) {
+                            us[i] = gpu_vi[i];
+                            fs[i] = (char *) gpu_f[i] + As->vec_elt_stride(
+                                        (s1 - s0 - 1 - k) * Av->simd_groupsize());
+                        }
+                        if (Av_multiplex <= 4) {
+                            bwc_cuda_addmul_tiny_multi(G, gpu_y[0], us, fs, Av_multiplex,
                                     gpu.vitems, K, L);
+                        } else {
+                            for(unsigned int i = 0 ; i < Av_multiplex ; i++)
+                                bwc_cuda_addmul_tiny(G, gpu_y[0], gpu_vi[i],
+                                        (char *) gpu_f[i] + As->vec_elt_stride(
+                                            (s1 - s0 - 1 - k) * Av->simd_groupsize()),
+                                        gpu.vitems, K, L);
                         }
                         /* see below */
                         if (i_window < n_windows-1 || k < s1 - s0 - 1) {
@@ -538,6 +720,16 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
             timing_disp_collective_oneline(pi, timing, s + sx - s0, tcan_print, "mksol");
         }
 
+        if (aio.on) {
+            /* the thread saves it, beside the next checkpoint's work */
+            aio.join();
+            memcpy(aio.ysave.data(), ymy[0].v, aio.ysave.size() * sizeof(uint64_t));
+            aio.save_pattern = bwc_S_file::pattern(nrange);
+            aio.save_block = solutions[0];
+            aio.save_pending = true;
+            continue;
+        }
+
         mmt_vec_untwist(mmt, ymy[0]);
 
         if (!fake) {
@@ -550,6 +742,12 @@ static void * mksol_prog(parallelizing_info & pi, cxx_param_list & pl, void * ar
             mmt_vec_save(ymy[0], pat, unpadded,
                     solutions[0] + j * As_width);
         }
+    }
+
+    if (aio.on) {
+        /* the last S */
+        aio.start(UINT_MAX, vi, splitwidth);
+        aio.join();
     }
 
     timing->end_mark = bw->start + bw->interval * iceildiv(bw_end_copy - bw->start, bw->interval);

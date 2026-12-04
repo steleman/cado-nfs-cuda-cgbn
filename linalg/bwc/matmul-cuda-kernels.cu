@@ -865,6 +865,83 @@ extern "C" void bwc_cuda_addmul_tiny(struct bwc_cuda_mat * M, void * w,
 }
 /* }}} */
 
+/* several (u, F) pairs, one pass over w; tables for all of them in shared
+ * memory */
+struct amt_multi_args { const uint64_t * u[4]; const uint64_t * F[4]; };
+template<int K, int L, int NU>
+static __global__ void __launch_bounds__(256)
+addmul_tiny_multi_kernel(uint64_t * __restrict__ w, amt_multi_args a, size_t n)
+{
+    extern __shared__ uint64_t tab[];
+    constexpr unsigned int TS = 16 * K * 16 * L;
+    for (unsigned int e = threadIdx.x ; e < NU * TS ; e += blockDim.x) {
+        unsigned int const i = e / TS, ee = e % TS;
+        unsigned int const l = ee % L;
+        unsigned int const x = (ee / L) % 16;
+        unsigned int const t = ee / (16 * L);
+        uint64_t v = 0;
+        for (unsigned int b = 0 ; b < 4 ; b++)
+            if (x >> b & 1) v ^= a.F[i][(size_t) (4 * t + b) * L + l];
+        tab[e] = v;
+    }
+    __syncthreads();
+    for (size_t j = (size_t) blockIdx.x * blockDim.x + threadIdx.x ; j < n ;
+            j += (size_t) gridDim.x * blockDim.x) {
+        uint64_t acc[L];
+#pragma unroll
+        for (int l = 0 ; l < L ; l++) acc[l] = 0;
+#pragma unroll
+        for (int i = 0 ; i < NU ; i++) {
+#pragma unroll
+            for (int k = 0 ; k < K ; k++) {
+                uint64_t x = a.u[i][j * K + k];
+#pragma unroll
+                for (int nib = 0 ; nib < 16 ; nib++, x >>= 4) {
+                    const uint64_t * e = tab + i * TS + ((k * 16 + nib) * 16 + (x & 15)) * L;
+#pragma unroll
+                    for (int l = 0 ; l < L ; l++) acc[l] ^= e[l];
+                }
+            }
+        }
+#pragma unroll
+        for (int l = 0 ; l < L ; l++) w[j * L + l] ^= acc[l];
+    }
+}
+
+extern "C" void bwc_cuda_addmul_tiny_multi(struct bwc_cuda_mat * M, void * w,
+        const void * const * u, const void * const * F, unsigned int nu,
+        size_t n, unsigned int K, unsigned int L)
+{
+    CUDA_CHECK(cudaSetDevice(M->dev));
+    if (!n || !nu) return;
+    amt_multi_args a;
+    for (unsigned int i = 0 ; i < 4 ; i++) {
+        a.u[i] = (const uint64_t *) (i < nu ? u[i] : nullptr);
+        a.F[i] = (const uint64_t *) (i < nu ? F[i] : nullptr);
+    }
+    int dev_sms = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, M->dev));
+    size_t const want = (n + 255) / 256;
+    unsigned int const blocks = (unsigned int)
+        (want < (size_t) dev_sms * 8 ? want : (size_t) dev_sms * 8);
+    size_t const shm = (size_t) nu * 16 * K * 16 * L * sizeof(uint64_t);
+    cudaStream_t const s = M->stream;
+    auto * xw = (uint64_t *) w;
+#define AMM(k_, l_, nu_) else if (K == k_ && L == l_ && nu == nu_) {           \
+        CUDA_CHECK(cudaFuncSetAttribute(addmul_tiny_multi_kernel<k_, l_, nu_>,  \
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shm));   \
+        addmul_tiny_multi_kernel<k_, l_, nu_><<<blocks, 256, shm, s>>>(xw, a, n); }
+    if (0) {}
+    AMM(1,1,2) AMM(1,2,2) AMM(1,4,2) AMM(1,1,4) AMM(1,2,4) AMM(1,4,4)
+    AMM(2,2,2) AMM(2,4,2)
+    else {
+        for (unsigned int i = 0 ; i < nu ; i++)
+            bwc_cuda_addmul_tiny(M, w, u[i], F[i], n, K, L);
+    }
+#undef AMM
+    CUDA_CHECK(cudaGetLastError());
+}
+
 extern "C" int bwc_cuda_mat_device(const struct bwc_cuda_mat * M)
 {
     return M->dev;

@@ -78,6 +78,13 @@ void bwc_cuda_xdot(struct bwc_cuda_mat * M, void * dst, const uint32_t * pos,
 void bwc_cuda_addmul_tiny(struct bwc_cuda_mat * M, void * w, const void * u,
         const void * F, size_t n, unsigned int K, unsigned int L);
 
+/* addmul_tiny on several u at once, one pass over w: w[j] ^= sum_i
+ * u_i[j] * F_i, i < nu (at most 4), each u_i of 64K bits, F_i of 64K rows
+ * of L words. Device pointers. */
+void bwc_cuda_addmul_tiny_multi(struct bwc_cuda_mat * M, void * w,
+        const void * const * u, const void * const * F, unsigned int nu,
+        size_t n, unsigned int K, unsigned int L);
+
 /* Device in use, and accumulated seconds in the kernel and in copies. */
 int bwc_cuda_mat_device(const struct bwc_cuda_mat * M);
 void bwc_cuda_mat_times(const struct bwc_cuda_mat * M, double * kernel,
