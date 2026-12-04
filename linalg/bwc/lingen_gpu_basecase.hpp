@@ -35,4 +35,17 @@ bool lingen_gpu_bc_shift(lingen_gpu_bc *, unsigned int ps, unsigned int t, unsig
 /* whether coefficient k of pi has a non-zero bit */
 bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc *, unsigned int k, bool & nz);
 
+/* One whole step, queued on the GPU's stream: E_t <- Et_post (E_t as the
+ * PLE left it), then apply (M, on pi_0 .. pi_{u-1} and E_{t+1} ..) and
+ * shift (ps, t, u, full) as above, u being an upper bound on pi's length
+ * (coefficients beyond the length are zero, which M and the shift keep
+ * zero). Before that work, E_{t+1} as it will be after the step (rows
+ * < ps from Et_post, the others from M E_{t+1}) is computed and copied to
+ * Enext (when t + 1 < L); the call returns once Enext is there, while
+ * the rest of the step goes on on the GPU. */
+bool lingen_gpu_bc_step(lingen_gpu_bc *, const uint64_t * Mcells, const uint64_t * Et_post,
+                        unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext);
+/* waits for the queued steps; len = 1 + the highest non-zero coefficient of pi */
+bool lingen_gpu_bc_pi_length(lingen_gpu_bc *, unsigned int & len);
+
 #endif	/* CADO_LINGEN_GPU_BASECASE_HPP */

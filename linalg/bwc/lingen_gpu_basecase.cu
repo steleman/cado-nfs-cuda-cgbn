@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <algorithm>
+#include <cstring>
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -25,7 +26,33 @@ struct lingen_gpu_bc {
     uint64_t * cells = nullptr; /* staging, b*b bits */
     int * flag = nullptr;
     cublasHandle_t h;
+    /* the pipelined step */
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev_next = nullptr;
+    uint64_t * hM = nullptr, * hEt = nullptr, * hEn = nullptr;   /* pinned host staging */
+    uint64_t * dM = nullptr, * dEt = nullptr, * dEn = nullptr;   /* device staging (cells) */
+    int8_t * En = nullptr;                                        /* E_{t+1} after the step, b x m bytes */
+    int32_t * Yn = nullptr;                                       /* b x m */
 };
+
+/* dst rows r < ps <- E coefficient t rows (bytes), the others stay (E_{t+1} after the shift) */
+__global__ void bc_k_merge_rows(int8_t * dst, const int8_t * E, size_t ldE, size_t col_t, unsigned int m, unsigned int ps)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t) ps * m;
+    if (idx >= tot) return;
+    size_t r = idx / m, c = idx % m;
+    dst[r * m + c] = E[r * ldE + col_t + c];
+}
+
+/* highest coefficient k < DX of pi with a non-zero byte, into *hi (atomicMax), -1 if none */
+__global__ void bc_k_highest(int * hi, const int8_t * pi, size_t ld, unsigned int b, unsigned int DX)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    size_t tot = (size_t) b * DX * b;
+    if (idx >= tot) return;
+    if (pi[(idx / ((size_t) DX * b)) * ld + idx % ((size_t) DX * b)]) atomicMax(hi, (int) ((idx % ((size_t) DX * b)) / b));
+}
 
 /* expand nk coefficients of bpack cells (b rows x w columns each) into dst rows (row stride ld bytes), columns from
  * col0 + kk*w */
@@ -106,7 +133,18 @@ lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned in
            && cudaMalloc(&g->Y, (size_t) b * wmax * 4) == cudaSuccess
            && cudaMalloc(&g->cells, (size_t) b * b / 8) == cudaSuccess
            && cudaMalloc(&g->flag, sizeof(int)) == cudaSuccess
-           && cublasCreate(&g->h) == CUBLAS_STATUS_SUCCESS;
+           && cublasCreate(&g->h) == CUBLAS_STATUS_SUCCESS
+           && cudaStreamCreateWithFlags(&g->st, cudaStreamNonBlocking) == cudaSuccess
+           && cudaEventCreateWithFlags(&g->ev_next, cudaEventDisableTiming) == cudaSuccess
+           && cudaMallocHost(&g->hM, (size_t) b * b / 8) == cudaSuccess
+           && cudaMallocHost(&g->hEt, (size_t) b * m / 8) == cudaSuccess
+           && cudaMallocHost(&g->hEn, (size_t) b * m / 8) == cudaSuccess
+           && cudaMalloc(&g->dM, (size_t) b * b / 8) == cudaSuccess
+           && cudaMalloc(&g->dEt, (size_t) b * m / 8) == cudaSuccess
+           && cudaMalloc(&g->dEn, (size_t) b * m / 8) == cudaSuccess
+           && cudaMalloc(&g->En, (size_t) b * m) == cudaSuccess
+           && cudaMalloc(&g->Yn, (size_t) b * m * 4) == cudaSuccess
+           && cublasSetStream(g->h, g->st) == CUBLAS_STATUS_SUCCESS;
     if (!ok) { cudaGetLastError(); lingen_gpu_bc_destroy(g); return nullptr; }
     cudaMemset(g->pi, 0, (size_t) b * DX * b);
     return g;
@@ -115,7 +153,12 @@ lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned in
 void lingen_gpu_bc_destroy(lingen_gpu_bc * g)
 {
     if (!g) return;
+    if (g->st) cudaStreamSynchronize(g->st);
     cudaFree(g->pi); cudaFree(g->E); cudaFree(g->M); cudaFree(g->Y); cudaFree(g->cells); cudaFree(g->flag);
+    cudaFree(g->dM); cudaFree(g->dEt); cudaFree(g->dEn); cudaFree(g->En); cudaFree(g->Yn);
+    cudaFreeHost(g->hM); cudaFreeHost(g->hEt); cudaFreeHost(g->hEn);
+    if (g->ev_next) cudaEventDestroy(g->ev_next);
+    if (g->st) cudaStreamDestroy(g->st);
     cublasDestroy(g->h);
     delete g;
 }
@@ -130,10 +173,11 @@ bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned in
     unsigned int per = (unsigned int) std::max<size_t>(1, ((size_t) g->b * g->b / 64) / ncell_words);
     for (unsigned int k = 0 ; k < nk ; k += per) {
         unsigned int n = std::min(per, nk - k);
-        if (cudaMemcpy(g->cells, cells + (size_t) k * ncell_words, n * ncell_words * 8, cudaMemcpyHostToDevice) != cudaSuccess)
+        if (cudaMemcpyAsync(g->cells, cells + (size_t) k * ncell_words, n * ncell_words * 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess)
             return false;
         size_t tot = (size_t) n * g->b * w;
-        bc_k_expand<<<nblk(tot), 256>>>(X, ld, (size_t) (k0 + k) * w, g->b, w, n, g->cells);
+        bc_k_expand<<<nblk(tot), 256, 0, g->st>>>(X, ld, (size_t) (k0 + k) * w, g->b, w, n, g->cells);
+        if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;   /* the host buffer may change */
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -144,15 +188,17 @@ bool lingen_gpu_bc_get(lingen_gpu_bc * g, int seg, unsigned int k, uint64_t * ce
     size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
     const int8_t * X = seg ? g->E : g->pi;
     size_t tot = (size_t) g->b * (w / 64);
-    bc_k_pack<<<nblk(tot), 256>>>(g->cells, X, ld, (size_t) k * w, g->b, w);
-    return cudaMemcpy(cells, g->cells, (size_t) g->b * w / 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+    bc_k_pack<<<nblk(tot), 256, 0, g->st>>>(g->cells, X, ld, (size_t) k * w, g->b, w);
+    if (cudaMemcpyAsync(cells, g->cells, (size_t) g->b * w / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+    return cudaStreamSynchronize(g->st) == cudaSuccess;
 }
 
 bool lingen_gpu_bc_apply(lingen_gpu_bc * g, const uint64_t * Mcells, unsigned int t, unsigned int pi_len)
 {
     unsigned int b = g->b;
-    if (cudaMemcpy(g->cells, Mcells, (size_t) b * b / 8, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-    bc_k_expand<<<nblk((size_t) b * b), 256>>>(g->M, b, 0, b, b, 1, g->cells);
+    if (cudaMemcpyAsync(g->cells, Mcells, (size_t) b * b / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
+    bc_k_expand<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->M, b, 0, b, b, 1, g->cells);
     int32_t one = 1, zero = 0;
     struct { int8_t * X; size_t ld; size_t col0; size_t n; } parts[2] = {
         { g->pi, (size_t) g->DX * b, 0, (size_t) pi_len * b },
@@ -167,7 +213,7 @@ bool lingen_gpu_bc_apply(lingen_gpu_bc * g, const uint64_t * Mcells, unsigned in
                     &zero, g->Y, CUDA_R_32I, (int) P.n,
                     CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
             return false;
-        bc_k_parity<<<nblk((size_t) b * P.n), 256>>>(P.X, P.ld, P.col0, g->Y, b, P.n);
+        bc_k_parity<<<nblk((size_t) b * P.n), 256, 0, g->st>>>(P.X, P.ld, P.col0, g->Y, b, P.n);
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -178,22 +224,88 @@ bool lingen_gpu_bc_shift(lingen_gpu_bc * g, unsigned int ps, unsigned int t, uns
     unsigned int b = g->b;
     /* pi: d from pi_len - full - 1 down to 0 moves up by one; pi_0 <- 0 */
     unsigned int dhi = pi_len - (full ? 1 : 0);
-    bc_k_shift<<<nblk((size_t) ps * b), 256>>>(g->pi, (size_t) g->DX * b, b, ps, 0, dhi);
+    bc_k_shift<<<nblk((size_t) ps * b), 256, 0, g->st>>>(g->pi, (size_t) g->DX * b, b, ps, 0, dhi);
     /* E: d from L - 2 down to t moves up by one; E_t <- 0 */
     if (t + 1 < g->L)
-        bc_k_shift<<<nblk((size_t) ps * g->m), 256>>>(g->E, (size_t) g->L * g->m, g->m, ps, t, g->L - 1);
+        bc_k_shift<<<nblk((size_t) ps * g->m), 256, 0, g->st>>>(g->E, (size_t) g->L * g->m, g->m, ps, t, g->L - 1);
     else
-        bc_k_shift<<<nblk((size_t) ps * g->m), 256>>>(g->E, (size_t) g->L * g->m, g->m, ps, t, t);
+        bc_k_shift<<<nblk((size_t) ps * g->m), 256, 0, g->st>>>(g->E, (size_t) g->L * g->m, g->m, ps, t, t);
     return cudaGetLastError() == cudaSuccess;
 }
 
 bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc * g, unsigned int k, bool & nz)
 {
     unsigned int b = g->b;
-    cudaMemset(g->flag, 0, sizeof(int));
-    bc_k_nonzero<<<nblk((size_t) b * b), 256>>>(g->flag, g->pi, (size_t) g->DX * b, (size_t) k * b, b, b);
+    cudaMemsetAsync(g->flag, 0, sizeof(int), g->st);
+    bc_k_nonzero<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, (size_t) k * b, b, b);
     int f = 0;
-    if (cudaMemcpy(&f, g->flag, sizeof(int), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(&f, g->flag, sizeof(int), cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
     nz = f != 0;
+    return true;
+}
+
+bool lingen_gpu_bc_step(lingen_gpu_bc * g, const uint64_t * Mcells, const uint64_t * Et_post,
+                        unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext)
+{
+    unsigned int b = g->b, m = g->m;
+    size_t ldE = (size_t) g->L * m, ldP = (size_t) g->DX * b;
+    /* the host buffers are those of the previous step: their copies were queued before that step's event, which the
+     * previous call waited for */
+    memcpy(g->hM, Mcells, (size_t) b * b / 8);
+    memcpy(g->hEt, Et_post, (size_t) b * m / 8);
+    if (cudaMemcpyAsync(g->dM, g->hM, (size_t) b * b / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(g->dEt, g->hEt, (size_t) b * m / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+    bc_k_expand<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->M, b, 0, b, b, 1, g->dM);
+    bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->E, ldE, (size_t) t * m, b, m, 1, g->dEt);
+    int32_t one = 1, zero = 0;
+    bool have_next = t + 1 < g->L;
+    if (have_next) {
+        /* E_{t+1} after the step: M E_{t+1} with rows < ps from E_t (the shift) */
+        if (cublasGemmEx(g->h, CUBLAS_OP_N, CUBLAS_OP_N, (int) m, (int) b, (int) b, &one,
+                    g->E + (size_t) (t + 1) * m, CUDA_R_8I, (int) ldE, g->M, CUDA_R_8I, (int) b,
+                    &zero, g->Yn, CUDA_R_32I, (int) m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            return false;
+        bc_k_parity<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->En, m, 0, g->Yn, b, m);
+        if (ps) bc_k_merge_rows<<<nblk((size_t) ps * m), 256, 0, g->st>>>(g->En, g->E, ldE, (size_t) t * m, m, ps);
+        bc_k_pack<<<nblk((size_t) b * (m / 64)), 256, 0, g->st>>>(g->dEn, g->En, m, 0, b, m);
+        if (cudaMemcpyAsync(g->hEn, g->dEn, (size_t) b * m / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+        cudaEventRecord(g->ev_next, g->st);
+    }
+    /* the step itself, as apply + shift */
+    struct { int8_t * X; size_t ld; size_t col0; size_t n; } parts[2] = {
+        { g->pi, ldP, 0, (size_t) u * b },
+        { g->E, ldE, (size_t) (t + 1) * m, have_next ? (size_t) (g->L - t - 1) * m : 0 },
+    };
+    for (auto const & P : parts) {
+        if (!P.n) continue;
+        if (cublasGemmEx(g->h, CUBLAS_OP_N, CUBLAS_OP_N, (int) P.n, (int) b, (int) b, &one,
+                    P.X + P.col0, CUDA_R_8I, (int) P.ld, g->M, CUDA_R_8I, (int) b,
+                    &zero, g->Y, CUDA_R_32I, (int) P.n, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            return false;
+        bc_k_parity<<<nblk((size_t) b * P.n), 256, 0, g->st>>>(P.X, P.ld, P.col0, g->Y, b, P.n);
+    }
+    if (ps) {
+        unsigned int dhi = u - (full ? 1 : 0);
+        bc_k_shift<<<nblk((size_t) ps * b), 256, 0, g->st>>>(g->pi, ldP, b, ps, 0, dhi);
+        bc_k_shift<<<nblk((size_t) ps * m), 256, 0, g->st>>>(g->E, ldE, m, ps, t, have_next ? g->L - 1 : t);
+    }
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (have_next) {
+        if (cudaEventSynchronize(g->ev_next) != cudaSuccess) return false;
+        memcpy(Enext, g->hEn, (size_t) b * m / 8);
+    }
+    return true;
+}
+
+bool lingen_gpu_bc_pi_length(lingen_gpu_bc * g, unsigned int & len)
+{
+    unsigned int b = g->b;
+    int hi = -1;
+    cudaMemcpyAsync(g->flag, &hi, sizeof(int), cudaMemcpyHostToDevice, g->st);
+    bc_k_highest<<<nblk((size_t) b * g->DX * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, b, g->DX);
+    if (cudaMemcpyAsync(&hi, g->flag, sizeof(int), cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
+    len = (unsigned int) (hi + 1);
     return true;
 }

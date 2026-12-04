@@ -909,12 +909,19 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
     auto & delta(bm.delta);
     auto & lucky(bm.lucky);
     unsigned int const luck_mini = expected_pi_length(bm.d);
-    unsigned int pi_len = 1;
+    /* pi's length: an upper bound u during the loop (the GPU applies M
+     * to pi_0 .. pi_{u-1}; the coefficients past the true length are
+     * zero and stay zero), the exact value (1 + its highest non-zero
+     * coefficient, which is what the CPU code's increments track) at the
+     * end */
+    unsigned int u = 1;
     unsigned int t = 0;
     mat64::vector_type Et(bb * mb), Mv(bb * bb);
+    if (!lingen_gpu_bc_get(g, 1, 0, (uint64_t *) Et.data()))
+        ok = false;
 
-    for( ; t < L ; t++, bm.t++) {
-        if (!lingen_gpu_bc_get(g, 1, t, (uint64_t *) Et.data())) { ok = false; break; }
+    for( ; ok && t < L ; t++, bm.t++) {
+        /* Et is E_t, as the previous step left it */
         bpack_view<uint64_t> E_t(Et.data(), bb, mb);
 
         if (generator_found(bm.t, E_t, lucky, luck_mini))
@@ -936,19 +943,20 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
         Mview.propagate_row_permutations(p);
         bpack<uint64_t>::mul_lt_ge(LL.const_view(), Mview);
 
-        int const full = pi_len == DX;
-        ok = lingen_gpu_bc_apply(g, (const uint64_t *) Mv.data(), t, pi_len)
-          && lingen_gpu_bc_load(g, 1, t, 1, (const uint64_t *) Et.data())
-          && lingen_gpu_bc_shift(g, p.size(), t, pi_len, full);
-        if (ok && !full) {
-            bool nz = false;
-            ok = lingen_gpu_bc_pi_nonzero(g, pi_len, nz);
-            pi_len += nz;
-        }
+        int const full = u == DX;
+        /* queues the step on the GPU and comes back with E_{t+1} (into
+         * Et, which E_t has been copied out of first) while the GPU goes
+         * on with the rest of the step */
+        mat64::vector_type Etpost(Et);
+        ok = lingen_gpu_bc_step(g, (const uint64_t *) Mv.data(), (const uint64_t *) Etpost.data(),
+                t, p.size(), u, full, (uint64_t *) Et.data());
         if (!ok) break;
+        if (p.size() && u < DX) u++;
         for(unsigned int k = 0 ; k < p.size() ; k++)
             delta[k]++;
     }
+    unsigned int pi_len = 0;
+    if (ok) ok = lingen_gpu_bc_pi_length(g, pi_len);
     if (!ok) {
         /* bm's delta, lucky and t have moved: no clean fallback */
         fprintf(stderr, "lingen GPU basecase: a GPU operation failed at t=%u\n", t);
