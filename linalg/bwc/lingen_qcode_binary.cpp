@@ -26,6 +26,9 @@
 #include "tree_stats.hpp"
 #include "lingen_expected_pi_length.hpp"
 #include "bblas.hpp"
+#ifdef LINGEN_HAVE_GPU
+#include "lingen_gpu_basecase.hpp"
+#endif
 
 static_assert(std::is_same_v<matpoly<true>::elt, unsigned long>, "wrong flags");
 static_assert(std::is_same_v<matpoly<true>::ptr, unsigned long *>, "wrong flags");
@@ -846,8 +849,136 @@ static matpoly<true> bw_lingen_basecase_raw_fast(bmstatus<true> & bm, matpoly<tr
     return mp_pi;
 }/*}}}*/
 
+#ifdef LINGEN_HAVE_GPU
+/* bw_lingen_basecase_raw_fast with the matrix work on the GPU: every
+ * decision (generator_found, the PLE of E_t, the inverse of its L part)
+ * is the CPU code above on the CPU's copy of E_t; each step's row
+ * permutation and inverse become one explicit b x b matrix
+ * M = mul_lt_ge(LL, P), computed by the same CPU routines on the
+ * identity, and the GPU applies M to pi_0 .. pi_{len-1} and E_{t+1} ..
+ * E_{L-1} (INT8 GEMMs), receives E_t as the PLE left it, and shifts the
+ * pivot rows (lingen_gpu_basecase.hpp). The result is the CPU's.
+ * Returns false (nothing done) if the GPU cannot take it. */
+static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const & mp_E, matpoly<true> & result)/*{{{*/
+{
+    bw_dimensions<true> & d = bm.d;
+    unsigned int const m = d.m;
+    unsigned int const n = d.n;
+    unsigned int const b = m + n;
+    unsigned int const L = mp_E.get_size();
+    size_t const D = 1 + mp_E.get_size();
+    matpoly<true>::arith_hard * ab = &d.ab;
+    constexpr const unsigned int B = mat64::width;
+    unsigned int const bb = iceildiv(b, B);
+    unsigned int const bX = bb * B;
+    unsigned int const mb = iceildiv(m, B);
+    unsigned int const mX = mb * B;
+    unsigned int const Lb = iceildiv(L, 64);
+    unsigned int const LX = Lb * 64;
+    unsigned int const Db = iceildiv(D, B);
+    unsigned int const DX = Db * B;
+
+    static int want = -1;
+    if (want < 0) {
+        const char * e = getenv("CADO_LINGEN_GPU_BASECASE");
+        want = !(e && *e && atoi(e) == 0);
+    }
+    /* small dimensions or lengths: the CPU is as fast */
+    if (!want || mX != m || bX != b || b < 256 || L < 8)
+        return false;
+    if (Lb * sizeof(uint64_t) != mp_E.data_entry_alloc_size_in_bytes())
+        return false;
+
+    lingen_gpu_bc * g = lingen_gpu_bc_create(bX, mX, L, DX);
+    if (!g) return false;
+
+    mat64::vector_type E(bb*mb*LX);
+    binary_matpoly_transpose_to_polmat(E.data(),
+            (unsigned long const *) mp_E.data_area(),
+            mX, bX, LX);
+    static_assert(sizeof(mat64) == 64 * sizeof(uint64_t), "mat64 layout");
+    bool ok = lingen_gpu_bc_load(g, 1, 0, L, (const uint64_t *) E.data());
+    {
+        mat64::vector_type id(bb * bb);
+        bpack_view<uint64_t>(id.data(), bb, bb).set(1);
+        ok = ok && lingen_gpu_bc_load(g, 0, 0, 1, (const uint64_t *) id.data());
+    }
+    if (!ok) { lingen_gpu_bc_destroy(g); return false; }
+    E = mat64::vector_type();
+
+    auto & delta(bm.delta);
+    auto & lucky(bm.lucky);
+    unsigned int const luck_mini = expected_pi_length(bm.d);
+    unsigned int pi_len = 1;
+    unsigned int t = 0;
+    mat64::vector_type Et(bb * mb), Mv(bb * bb);
+
+    for( ; t < L ; t++, bm.t++) {
+        if (!lingen_gpu_bc_get(g, 1, t, (uint64_t *) Et.data())) { ok = false; break; }
+        bpack_view<uint64_t> E_t(Et.data(), bb, mb);
+
+        if (generator_found(bm.t, E_t, lucky, luck_mini))
+            break;
+
+        std::vector<unsigned int> p = E_t.ple(delta);
+        for(unsigned int ii = 0 ; ii < p.size() ; ii++) {
+            std::swap(delta[ii], delta[p[ii]]);
+            std::swap(lucky[ii], lucky[p[ii]]);
+        }
+
+        bpack<uint64_t> LL(bX, mX);
+        bpack<uint64_t>::extract_LU(LL.view(), E_t.view());
+        LL.invert_lower_triangular();
+
+        /* M = (what mul_lt_ge(LL, .) does) o (what propagate_row_permutations(p) does), as a matrix */
+        bpack_view<uint64_t> Mview(Mv.data(), bb, bb);
+        Mview.set(1);
+        Mview.propagate_row_permutations(p);
+        bpack<uint64_t>::mul_lt_ge(LL.const_view(), Mview);
+
+        int const full = pi_len == DX;
+        ok = lingen_gpu_bc_apply(g, (const uint64_t *) Mv.data(), t, pi_len)
+          && lingen_gpu_bc_load(g, 1, t, 1, (const uint64_t *) Et.data())
+          && lingen_gpu_bc_shift(g, p.size(), t, pi_len, full);
+        if (ok && !full) {
+            bool nz = false;
+            ok = lingen_gpu_bc_pi_nonzero(g, pi_len, nz);
+            pi_len += nz;
+        }
+        if (!ok) break;
+        for(unsigned int k = 0 ; k < p.size() ; k++)
+            delta[k]++;
+    }
+    if (!ok) {
+        /* bm's delta, lucky and t have moved: no clean fallback */
+        fprintf(stderr, "lingen GPU basecase: a GPU operation failed at t=%u\n", t);
+        abort();
+    }
+
+    mat64::vector_type pi(bb * bb * DX);
+    for(unsigned int k = 0 ; k < DX ; k++)
+        if (!lingen_gpu_bc_get(g, 0, k, (uint64_t *) &pi[(size_t) k * bb * bb])) abort();
+    lingen_gpu_bc_destroy(g);
+
+    matpoly<true> mp_pi(ab, m+n, m+n, DX);
+    binary_polmat_to_matpoly_transpose(
+            (unsigned long *) mp_pi.data_area(),
+            pi.data(),
+            bX, bX, DX);
+    mp_pi.set_size(pi_len);
+    bm.done = t < L;
+    result = std::move(mp_pi);
+    return true;
+}/*}}}*/
+#endif
+
 static matpoly<true> bw_lingen_basecase_raw(bmstatus<true> & bm, matpoly<true> & E)/*{{{*/
 {
+#ifdef LINGEN_HAVE_GPU
+    matpoly<true> pi;
+    if (bw_lingen_basecase_raw_gpu(bm, E, pi))
+        return pi;
+#endif
     return bw_lingen_basecase_raw_fast(bm, E);
 }/*}}}*/
 

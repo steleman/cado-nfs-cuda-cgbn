@@ -1,0 +1,38 @@
+#ifndef CADO_LINGEN_GPU_BASECASE_HPP
+#define CADO_LINGEN_GPU_BASECASE_HPP
+
+/* Device side of lingen's binary basecase on the GPU (lingen_qcode_binary.cpp).
+ *
+ * The CPU keeps every decision (generator detection, the PLE of E_t, the
+ * inverse of its L part) and turns each step's row permutation and inverse
+ * into one explicit b x b bit matrix M; the GPU keeps pi (b x b, DX
+ * coefficients) and E (b x m, L coefficients) resident as 0/1 bytes and
+ * does the expensive part, M [pi_0 | ... | pi_{len-1} | E_{t+1} | ... ],
+ * as INT8 GEMMs, then the shift by X of the pivot rows.
+ *
+ * Bit matrices cross the interface in bblas's bpack layout: 64 x 64
+ * cells of 64 uint64_t rows, cell (bi, bj) at bi * nb + bj, element
+ * (r, c) at bit c % 64 of row r % 64 of cell (r / 64, c / 64). */
+
+#include <cstddef>
+#include <cstdint>
+
+struct lingen_gpu_bc;
+
+/* NULL if there is no usable GPU or not enough memory */
+lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned int L, unsigned int DX);
+void lingen_gpu_bc_destroy(lingen_gpu_bc *);
+
+/* seg 0: pi (coefficients of b columns), seg 1: E (m columns). Load nk
+ * consecutive coefficients from bpack cells (each coefficient b x width) */
+bool lingen_gpu_bc_load(lingen_gpu_bc *, int seg, unsigned int k0, unsigned int nk, const uint64_t * cells);
+/* coefficient k of a segment into bpack cells */
+bool lingen_gpu_bc_get(lingen_gpu_bc *, int seg, unsigned int k, uint64_t * cells);
+/* pi_k <- M pi_k for k < pi_len, E_k <- M E_k for t < k < L (M: b x b bpack) */
+bool lingen_gpu_bc_apply(lingen_gpu_bc *, const uint64_t * Mcells, unsigned int t, unsigned int pi_len);
+/* rows r < ps: pi_{d+1} <- pi_d for d < pi_len - full, pi_0 <- 0; E_{d+1} <- E_d for t <= d < L - 1, E_t <- 0 */
+bool lingen_gpu_bc_shift(lingen_gpu_bc *, unsigned int ps, unsigned int t, unsigned int pi_len, int full);
+/* whether coefficient k of pi has a non-zero bit */
+bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc *, unsigned int k, bool & nz);
+
+#endif	/* CADO_LINGEN_GPU_BASECASE_HPP */

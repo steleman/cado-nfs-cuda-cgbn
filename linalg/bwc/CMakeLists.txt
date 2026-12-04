@@ -639,7 +639,7 @@ foreach(v ${internal_arithmetic_backends_gfp} b64)
 
     if(v STREQUAL "b64" AND HAVE_CUDA)
         if(NOT TARGET lingen_gpu_polymat)
-            add_library(lingen_gpu_polymat ${CADO_SHARED} lingen_gpu_polymat.cu)
+            add_library(lingen_gpu_polymat ${CADO_SHARED} lingen_gpu_polymat.cu lingen_gpu_basecase.cu)
             set_property(TARGET lingen_gpu_polymat PROPERTY POSITION_INDEPENDENT_CODE ON)
             set_property(TARGET lingen_gpu_polymat PROPERTY CUDA_RUNTIME_LIBRARY Shared)
             target_link_libraries(lingen_gpu_polymat PUBLIC CUDA::cudart CUDA::cublas)
