@@ -33,6 +33,10 @@ struct lingen_gpu_bc {
     uint64_t * dM = nullptr, * dEt = nullptr, * dEn = nullptr;   /* device staging (cells) */
     int8_t * En = nullptr;                                        /* E_{t+1} after the step, b x m bytes */
     int32_t * Yn = nullptr;                                       /* b x m */
+    /* reuse across calls: capacities, and bulk staging for loading E and reading pi */
+    unsigned int capL = 0, capDX = 0;
+    uint64_t * dbulk = nullptr;
+    size_t bulk_bytes = 0;
 };
 
 /* dst rows r < ps <- E coefficient t rows (bytes), the others stay (E_{t+1} after the shift) */
@@ -82,6 +86,23 @@ __global__ void bc_k_pack(uint64_t * cells, const int8_t * src, size_t ld, size_
     cells[((size_t) (r / 64) * nbw + bj) * 64 + r % 64] = x;
 }
 
+/* pack nk consecutive coefficients (width w, from column col0) into bpack cells, coefficient after coefficient */
+__global__ void bc_k_pack_n(uint64_t * cells, const int8_t * src, size_t ld, size_t col0, unsigned int b, unsigned int w,
+                            unsigned int nk)
+{
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int nbw = w / 64;
+    size_t per = (size_t) b * nbw;
+    size_t tot = per * nk;
+    if (idx >= tot) return;
+    unsigned int kk = idx / per; size_t rest = idx % per;
+    unsigned int r = rest / nbw, bj = rest % nbw;
+    const int8_t * s = src + (size_t) r * ld + col0 + (size_t) kk * w + (size_t) bj * 64;
+    uint64_t x = 0;
+    for (int j = 0 ; j < 64 ; j++) x |= (uint64_t) (s[j] & 1) << j;
+    cells[(size_t) kk * (b / 64) * nbw * 64 + ((size_t) (r / 64) * nbw + bj) * 64 + r % 64] = x;
+}
+
 /* dst[r][col0 + c] = Y[r][c] & 1, c < n */
 __global__ void bc_k_parity(int8_t * dst, size_t ld, size_t col0, const int32_t * Y, unsigned int b, size_t n)
 {
@@ -115,7 +136,9 @@ __global__ void bc_k_nonzero(int * flag, const int8_t * X, size_t ld, size_t col
 
 static inline unsigned int nblk(size_t n) { return (unsigned int) ((n + 255) / 256); }
 
-lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned int L, unsigned int DX)
+static void bc_free(lingen_gpu_bc * g);
+
+static lingen_gpu_bc * bc_alloc(unsigned int b, unsigned int m, unsigned int L, unsigned int DX)
 {
     const char * e = getenv("CADO_LINGEN_GPU");
     if (e && *e && atoi(e) == 0) return nullptr;
@@ -145,18 +168,51 @@ lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned in
            && cudaMalloc(&g->En, (size_t) b * m) == cudaSuccess
            && cudaMalloc(&g->Yn, (size_t) b * m * 4) == cudaSuccess
            && cublasSetStream(g->h, g->st) == CUBLAS_STATUS_SUCCESS;
-    if (!ok) { cudaGetLastError(); lingen_gpu_bc_destroy(g); return nullptr; }
-    cudaMemset(g->pi, 0, (size_t) b * DX * b);
+    g->capL = L; g->capDX = DX;
+    g->bulk_bytes = std::max((size_t) L * b * m, (size_t) DX * b * b) / 8;
+    ok = ok && cudaMalloc(&g->dbulk, g->bulk_bytes) == cudaSuccess;
+    if (!ok) { cudaGetLastError(); bc_free(g); return nullptr; }
+    return g;
+}
+
+/* One context is kept between calls (the allocations of pi, E and the GEMM output take longer than a short
+ * basecase); it is reused when the dimensions match and L, DX fit. */
+static lingen_gpu_bc * g_cached = nullptr;
+static void bc_release_cached() { bc_free(g_cached); g_cached = nullptr; }
+
+lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned int L, unsigned int DX)
+{
+    lingen_gpu_bc * g = g_cached;
+    g_cached = nullptr;
+    if (g && (g->b != b || g->m != m || L > g->capL || DX > g->capDX)) { bc_free(g); g = nullptr; }
+    if (!g) {
+        static bool registered = false;
+        if (!registered) { atexit(bc_release_cached); registered = true; }
+        /* some room, so that the next calls of the same depth fit */
+        g = bc_alloc(b, m, L + L / 8, DX + 64);
+        if (!g) g = bc_alloc(b, m, L, DX);
+        if (!g) return nullptr;
+    }
+    g->L = L; g->DX = DX;
+    cudaMemsetAsync(g->pi, 0, (size_t) b * DX * b, g->st);
     return g;
 }
 
 void lingen_gpu_bc_destroy(lingen_gpu_bc * g)
 {
     if (!g) return;
+    cudaStreamSynchronize(g->st);
+    if (g_cached) bc_free(g_cached);
+    g_cached = g;
+}
+
+static void bc_free(lingen_gpu_bc * g)
+{
+    if (!g) return;
     if (g->st) cudaStreamSynchronize(g->st);
     cudaFree(g->pi); cudaFree(g->E); cudaFree(g->M); cudaFree(g->Y); cudaFree(g->cells); cudaFree(g->flag);
     cudaFree(g->dM); cudaFree(g->dEt); cudaFree(g->dEn); cudaFree(g->En); cudaFree(g->Yn);
-    cudaFreeHost(g->hM); cudaFreeHost(g->hEt); cudaFreeHost(g->hEn);
+    cudaFreeHost(g->hM); cudaFreeHost(g->hEt); cudaFreeHost(g->hEn); cudaFree(g->dbulk);
     if (g->ev_next) cudaEventDestroy(g->ev_next);
     if (g->st) cudaStreamDestroy(g->st);
     cublasDestroy(g->h);
@@ -169,6 +225,13 @@ bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned in
     size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
     int8_t * X = seg ? g->E : g->pi;
     size_t ncell_words = (size_t) g->b * w / 64;       /* uint64 words per coefficient */
+    if ((size_t) nk * ncell_words * 8 <= g->bulk_bytes) {
+        if (cudaMemcpyAsync(g->dbulk, cells, (size_t) nk * ncell_words * 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess)
+            return false;
+        size_t tot = (size_t) nk * g->b * w;
+        bc_k_expand<<<nblk(tot), 256, 0, g->st>>>(X, ld, (size_t) k0 * w, g->b, w, nk, g->dbulk);
+        return cudaStreamSynchronize(g->st) == cudaSuccess;
+    }
     /* in pieces of at most b*b bits through the staging buffer */
     unsigned int per = (unsigned int) std::max<size_t>(1, ((size_t) g->b * g->b / 64) / ncell_words);
     for (unsigned int k = 0 ; k < nk ; k += per) {
@@ -308,4 +371,22 @@ bool lingen_gpu_bc_pi_length(lingen_gpu_bc * g, unsigned int & len)
     if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
     len = (unsigned int) (hi + 1);
     return true;
+}
+
+bool lingen_gpu_bc_get_range(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned int nk, uint64_t * cells)
+{
+    unsigned int w = seg ? g->m : g->b;
+    size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
+    const int8_t * X = seg ? g->E : g->pi;
+    size_t bytes = (size_t) nk * g->b * w / 8;
+    if (!nk) return true;
+    if (bytes > g->bulk_bytes) {
+        for (unsigned int k = 0 ; k < nk ; k++)
+            if (!lingen_gpu_bc_get(g, seg, k0 + k, cells + (size_t) k * g->b * w / 64)) return false;
+        return true;
+    }
+    size_t tot = (size_t) nk * g->b * (w / 64);
+    bc_k_pack_n<<<nblk(tot), 256, 0, g->st>>>(g->dbulk, X, ld, (size_t) k0 * w, g->b, w, nk);
+    if (cudaMemcpyAsync(cells, g->dbulk, bytes, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+    return cudaStreamSynchronize(g->st) == cudaSuccess;
 }

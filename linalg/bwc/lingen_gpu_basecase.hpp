@@ -19,7 +19,8 @@
 
 struct lingen_gpu_bc;
 
-/* NULL if there is no usable GPU or not enough memory */
+/* NULL if there is no usable GPU or not enough memory. The context is
+ * kept for the next call (destroy parks it) and reused when it fits. */
 lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned int L, unsigned int DX);
 void lingen_gpu_bc_destroy(lingen_gpu_bc *);
 
@@ -45,6 +46,8 @@ bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc *, unsigned int k, bool & nz);
  * the rest of the step goes on on the GPU. */
 bool lingen_gpu_bc_step(lingen_gpu_bc *, const uint64_t * Mcells, const uint64_t * Et_post,
                         unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext);
+/* nk consecutive coefficients of a segment into bpack cells, in one transfer */
+bool lingen_gpu_bc_get_range(lingen_gpu_bc *, int seg, unsigned int k0, unsigned int nk, uint64_t * cells);
 /* waits for the queued steps; len = 1 + the highest non-zero coefficient of pi */
 bool lingen_gpu_bc_pi_length(lingen_gpu_bc *, unsigned int & len);
 

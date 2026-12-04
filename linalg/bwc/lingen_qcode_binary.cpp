@@ -963,9 +963,10 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
         abort();
     }
 
+    /* the coefficients from pi_len on are zero */
     mat64::vector_type pi(bb * bb * DX);
-    for(unsigned int k = 0 ; k < DX ; k++)
-        if (!lingen_gpu_bc_get(g, 0, k, (uint64_t *) &pi[(size_t) k * bb * bb])) abort();
+    std::fill_n(std::begin(pi), pi.size(), 0);
+    if (!lingen_gpu_bc_get_range(g, 0, 0, std::min(pi_len, DX), (uint64_t *) pi.data())) abort();
     lingen_gpu_bc_destroy(g);
 
     matpoly<true> mp_pi(ab, m+n, m+n, DX);
