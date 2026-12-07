@@ -360,13 +360,17 @@ bool fill_in_buckets_toplevel_gpu(nfs_work & ws, nfs_aux & aux,
         return fill_side<emptyhint_t>(ws, aux, Q, pool, side, w);
 }
 
+/* per q-range, as las_sieve_gpu_report() */
 void las_fill_gpu_report()
 {
     std::lock_guard<std::mutex> const dummy(stats_lock);
-    if (!stats_calls) return;
-    verbose_fmt_print(0, 1, "# GPU bucket fill: {} side fills, {:.2f} s"
-            " (GPU and copies), {} updates\n", stats_calls, stats_wall,
-            stats_updates);
+    if (stats_calls)
+        verbose_fmt_print(0, 1, "# GPU bucket fill: {} side fills, {:.2f} s"
+                " (GPU and copies), {} updates\n", stats_calls, stats_wall,
+                stats_updates);
+    stats_calls = 0;
+    stats_wall = 0;
+    stats_updates = 0;
 }
 
 #else

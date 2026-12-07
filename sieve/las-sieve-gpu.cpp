@@ -698,20 +698,29 @@ void las_sieve_gpu_check_region(nfs_work const & ws, int side, unsigned int N,
     n_regions++;
 }
 
+/* Called at the end of each q-range: the figures are those of the range,
+ * and the counters start again from zero for the next one (-wu-stream). */
 void las_sieve_gpu_report()
 {
+    std::lock_guard<std::mutex> const dummy(stats_lock);
     if (real_mode() && !check_mode() && stats_calls) {
         verbose_fmt_print(0, 1, "# GPU siever: {} special-q, {:.2f} s"
                 " (GPU and copies), {} survivors, {} rejected by the GPU"
                 " cofactor filter\n", stats_calls, stats_wall,
                 stats_survivors, stats_cof_rejected);
-        return;
+    } else if (check_mode()) {
+        verbose_fmt_print(0, 1, "# GPU sieve check: {} side-regions, {} coprime"
+                " positions compared, {} mismatches; GPU {} calls, {:.2f} s\n",
+                n_regions.load(), n_compared.load(), n_mismatch.load(),
+                stats_calls, stats_wall);
     }
-    if (!check_mode()) return;
-    verbose_fmt_print(0, 1, "# GPU sieve check: {} side-regions, {} coprime"
-            " positions compared, {} mismatches; GPU {} calls, {:.2f} s\n",
-            n_regions.load(), n_compared.load(), n_mismatch.load(),
-            stats_calls, stats_wall);
+    stats_calls = 0;
+    stats_wall = 0;
+    stats_survivors = 0;
+    stats_cof_rejected = 0;
+    n_regions = 0;
+    n_compared = 0;
+    n_mismatch = 0;
 }
 
 #else

@@ -18,6 +18,7 @@
 #include <array>
 #include <condition_variable>
 #include <fstream>
+#include <iostream>
 #include <functional>
 #include <list>
 #include <map>
@@ -163,6 +164,7 @@ static void declare_usage(cxx_param_list & pl)/*{{{*/
     pl.declare_usage("file-cofact", "provide file with strategies for the cofactorization step");
     pl.declare_usage("prepend-relation-time", "prefix all relation produced with time offset since beginning of special-q processing");
     pl.declare_usage("sync", "synchronize all threads at each special-q");
+    pl.declare_usage("wu-stream", "after the -q0/-q1 range, read more ranges from this file (- for stdin), one line \"q0 q1 outfile\" each, and sieve them in the same process; \"done outfile rc\" goes to stdout after each range (needs -out)");
     pl.declare_usage("sync-thread-pool", "synchronize the thread pool (requires -t 1 !!)");
     where_am_I::decl_usage(pl);
     if (dlp_descent) {
@@ -1599,195 +1601,13 @@ int main (int argc0, char const * argv0[])
     return cado::main_wrapper(las_main, argc0, argv0);
 }
 
-static int las_main (int argc0, char const * argv0[])/*{{{*/
+/* One q-range: the subjobs, the batch step if any, the statistics.
+ * The factor base, the GPU state and the bucket multipliers stay in
+ * [las] for the next range (-wu-stream). */
+static int sieve_one_range(las_info & las)/*{{{*/
 {
     double t0, wct;
-    int argc = argc0;
-    char const **argv = argv0;
-
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    setvbuf(stderr, nullptr, _IONBF, 0);
-
-    cxx_param_list pl;
-    cado_sighandlers_install();
-
-#ifdef HAVE_CUDA
-    choose_gpu_device();
-#endif
-
-    configure(pl);
-
-    argv++, argc--;
-    for( ; argc ; ) {
-        if (pl.update_cmdline(argc, argv))
-            continue;
-        /* Could also be a file */
-        FILE * f = fopen(argv[0], "r");
-        if (f) {
-            pl.read(f, false);
-            fclose(f);
-            argv++,argc--;
-            continue;
-        }
-        pl.fail("Unhandled parameter {}", argv[0]);
-    }
-
-    pl.parse("-allow-largesq", allow_largesq);
-    if (dlp_descent)
-        pl.parse("-recursive-descent", recursive_descent);
-
-    pl.parse("-prepend-relation-time", prepend_relation_time);
-    pl.parse("-sync", sync_at_special_q);
-    pl.parse("-sync-thread-pool", sync_thread_pool);
-    pl.parse("-never-discard", never_discard);
-
-    pl.parse("trialdiv-first-side", trialdiv_first_side);
-    pl.parse("print-slice-statistics", print_slice_statistics);
-    pl.parse("exit-early", exit_after_rel_found);
-    if (dlp_descent)
-        pl.parse("grace-time-ratio", general_grace_time_ratio);
-    pl.parse("log-bucket-region", LOG_BUCKET_REGION);
-    /* With two bucket levels, the level-1 primes are filled once per
-     * level-2 bucket, so that the size of a level-2 bucket is also the
-     * window of the level-1 fill. With the default step of 8, that is
-     * 256 level-1 buckets, over which the primes near bkthresh1 write a
-     * fraction of an update, and the fixed cost of each pass dominates.
-     * With a step of 12, two-level sieving costs about half as much with
-     * the RSA-240 and RSA-250 parameters. With three levels, level-3
-     * buckets would then be 2^40 positions, so the default stays there.
-     */
-    if (!pl.lookup_old("log-bucket-region-step")
-            && pl.lookup_old("bkthresh1") && !pl.lookup_old("bkthresh2"))
-        LOG_BUCKET_REGION_step = 12;
-    pl.parse("log-bucket-region-step", LOG_BUCKET_REGION_step);
-    pl.parse("bucket-pass-log-updates", BUCKET_PASS_LOG_UPDATES);
-    pl.parse("bucket-pass-ratio", BUCKET_PASS_RATIO);
-    pl.parse("bucket-pass-max-window", BUCKET_PASS_MAX_LOG_WINDOW);
-    if (BUCKET_PASS_RATIO <= 1)
-        throw cado::error("-bucket-pass-ratio must be > 1");
-    set_LOG_BUCKET_REGION();
-
-    tdict::interpret_parameters(pl);
-    chronograms::interpret_parameters(pl);
-
-    /* fix the lifetime of this object to this function only, so that we
-     * don't get killed by the static destruction order fiasco */
-    las_output main_output_obj(pl);
-    main_output = &main_output_obj;
-
-    las_info las(pl, ALGO{});    /* side effects: prints cmdline and flags */
-#ifdef SAFE_BUCKET_ARRAYS
-      verbose_fmt_print(0, 0, "# WARNING: SAFE_BUCKET_ARRAYS is on !\n");
-#endif
-#ifdef SAFE_BUCKETS_SINGLE
-      verbose_fmt_print(0, 0, "# WARNING: SAFE_BUCKETS_SINGLE is on !\n");
-#endif
-
-    if (las.cpoly.nsides() > 2) {
-        fmt::print(stderr, "las is only working with poly files with 1 or 2 sides\n");
-        return EXIT_FAILURE;
-    }
-
-    where_am_I::interpret_parameters(pl);
-
-    base_memory = Memusage() << 10U;
-
-    if (las.tree->todo->should_todo_list_be_printed()) {
-        /* printing the todo list takes only a very small amount of ram.
-         * In all likelihood, nsubjobs will be total number of cores (or
-         * the number of threads that were requested on command line)
-         */
-        las.set_parallel(pl, double_ratio(base_memory, 1U << 30U));
-        las.tree->todo->print_todo_list(pl, las.number_of_threads_total());
-        return EXIT_SUCCESS;
-
-    }
-
-    /* First have a guess at our memory usage in single-threaded mode,
-     * and see how many threads must be together. This means more memory
-     * per job than our estimate, and then, maybe more threads together
-     * as a consequence. This will converge eventually (of course, if
-     * there is an explicit number of threads that is supplied, the
-     * result is immediate).
-     *
-     * The significant subtlety is that the las_parallel setting matters
-     * more than marginally: all subjobs within a given binding will
-     * supposedly share the factor base, so we must take that into
-     * account, while the las_parallel ctor will only grok a per-subjob
-     * estimate.
-     */
-    try {
-        las.set_parallel(pl);
-    } catch (las_parallel_desc::needs_job_ram & e) {
-        if (las.config_pool.default_config_ptr) {
-            verbose_fmt_print(0, 2, "# No --job-memory option given, relying on automatic memory estimate\n");
-            siever_config const & sc0(las.config_pool.base);
-            const size_t ram0 = expected_memory_usage_per_binding_zone(sc0, las, false);
-            for(int z = 1, s = 1 << 30, n = 1, spin=0 ; ; spin++) {
-                if (spin > 10) {
-                    fmt::print(stderr, "Warning: computation of expected memory does not stabilize after {} attempts, picking the situation as it is\n", spin);
-                    break;
-                }
-                const size_t ram1 = expected_memory_usage_per_subjob_worst_logI(sc0, las, n, false);
-                const size_t jobram = (base_memory / z + ram0) / s + ram1;
-                /*
-                std::ostringstream os;
-                os << z << " " << s << " " << n
-                    << " " << (double) ram0 / (1 << 30)
-                    << " " << (double) ram1 / (1 << 30)
-                    << " " << (double) jobram / (1 << 30);
-                fmt::print(stderr, "{}\n", os.str());
-                */
-                las.set_parallel(pl, double_ratio(jobram, 1U << 30U));
-                const int nz = las.number_of_memory_binding_zones();
-                const int ns = las.number_of_subjobs_per_memory_binding_zone();
-                const int nn = las.number_of_threads_per_subjob();
-                if (s == ns && n == nn && z == nz)
-                    break;
-                z = nz; s = ns; n = nn;
-            }
-        } else {
-            verbose_fmt_print(0, 0, "# No --job-memory option given. Job placement needs either an explicit placement with -t, a complete siever config with a factor base to allow automatic ram estimates, or a --job-memory option\n");
-            exit(EXIT_FAILURE);
-        }
-    } catch (las_parallel_desc::bad_specification & e) {
-        verbose_fmt_print(0, 0, "# Error reported by the cpu binding layer: {}\n", e.what());
-        verbose_fmt_print(0, 0, "# The parallelism specification for this job and/or the specifics of the hardware make it difficult for us to decide on what to do on an automatic basis with respect to CPU binding. Please stick to simple \"-t <number of threads>\". More advanced specifications like \"-t auto\" cannot be supported for this hardware.\n");
-        exit(EXIT_FAILURE);
-    }
-
-
-    /* These are sometimes looked up a bit late in the process */
-    sieve_shared_data::lookup_parameters(pl, las.cpoly.nsides());
-    batch_side_config::lookup_parameters(pl, las.cpoly.nsides());
-
-    pl.warn_unused();
-
-    /* In the random-sample + relation cache case, we're going to proceed
-     * through a special case, as this will spare us the need to load the
-     * factor base.
-     * The computation of the needed memory (which in itself is cheap)
-     * also seems overkill, but we have a slight difficulty: if doing
-     * duplicate checking, we need cofac strategies. And these are placed
-     * in a cache, which is accessed depending on the memory binding.
-     * Note that building strategies is done only when needed.
-     * Nevertheless, this strategies stuff can easily become the dominant
-     * factor in cached relations processing.
-     */
-    if (las.rel_cache.active()) {
-        quick_subjob_loop_using_cache(las);
-        return EXIT_SUCCESS;
-    }
-
-    ASSERT_ALWAYS(las.number_of_threads_total() > 0);
-
-    las.display_binding_info();
-    if (las.config_pool.default_config_ptr)
-        expected_memory_usage(las.config_pool.base, las, true, base_memory);
-
-    // already done below set_parallel
-    // las.prepare_sieve_shared_data(pl);
-    las.load_factor_base(pl);
+    size_t const created0 = las.tree->todo->ncreated();
 
     /* The global timer and global report structures are not active for
      * now.  Most of the accounting is done per special_q, and this will
@@ -1828,6 +1648,8 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
         for(auto & t : subjobs) t.join();
 
         chronograms::display(las.chronogram_map);
+        /* the next range (-wu-stream) fills it anew */
+        las.chronogram_map.clear();
 
         las.tree->display_summary(0, 0);
 
@@ -1983,7 +1805,7 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
                 las.get_bk_multiplier().print_all());
     }
     verbose_fmt_print (2, 1, "# Discarded {} special-q's out of {} pushed\n",
-            global_rt.rep.nr_sq_discarded, las.tree->todo->ncreated());
+            global_rt.rep.nr_sq_discarded, las.tree->todo->ncreated() - created0);
 
     auto D = global_rt.timer.filter_by_category();
     timetree_t::timer_data_type const tcpu = global_rt.timer.total_counted_time();
@@ -2085,6 +1907,287 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
     /*}}}*/
 
     las.cofac_stats.print();
+
+    return EXIT_SUCCESS;
+}/*}}}*/
+
+/* -wu-stream: sieve further q-ranges in this process, read from
+ * [fname] as lines "q0 q1 outfile". The first range (-q0, -q1, -out)
+ * has been done when this is called. After each range, a line
+ * "done <outfile> <rc>" goes to stdout, so that whoever feeds the
+ * ranges knows when the file is complete. */
+static int wu_stream_loop(las_info & las, std::string const & fname)/*{{{*/
+{
+    std::ifstream file;
+    std::istream * in = &std::cin;
+    if (fname != "-") {
+        file.open(fname);
+        if (!file) {
+            verbose_fmt_print(0, 0, "# -wu-stream: cannot open {}\n", fname);
+            return EXIT_FAILURE;
+        }
+        in = &file;
+    }
+    auto ack = [](std::string const & out, int rc) {
+        fmt::print(stdout, "done {} {}\n", out, rc);
+        fflush(stdout);
+    };
+    ack(main_output->outputname, EXIT_SUCCESS);
+
+    int status = EXIT_SUCCESS;
+    for(std::string line ; !global_exit_semaphore && std::getline(*in, line) ; ) {
+        std::istringstream is(line);
+        std::string q0s, q1s, out;
+        if (!(is >> q0s) || q0s[0] == '#')
+            continue;
+        if (q0s == "quit")
+            break;
+        cxx_mpz q0, q1;
+        if (!(is >> q1s >> out)
+                || mpz_set_str(q0, q0s.c_str(), 10) != 0
+                || mpz_set_str(q1, q1s.c_str(), 10) != 0) {
+            verbose_fmt_print(0, 0, "# -wu-stream: bad line: {}\n", line);
+            ack(out.empty() ? "-" : out, EXIT_FAILURE);
+            continue;
+        }
+        if (!las.tree->todo->set_qrange(q0, q1)) {
+            verbose_fmt_print(0, 0, "# -wu-stream: cannot sieve [{}, {}) next\n", q0, q1);
+            ack(out, EXIT_FAILURE);
+            continue;
+        }
+        if (auto * S = dynamic_cast<special_q_task_collection_simple *>(las.tree.get()))
+            S->forget_history();
+        try {
+            main_output->reopen(out);
+        } catch (std::exception const & e) {
+            verbose_fmt_print(0, 0, "# -wu-stream: {}\n", e.what());
+            /* the new range is set but has nowhere to go: stop */
+            ack(out, EXIT_FAILURE);
+            return EXIT_FAILURE;
+        }
+        verbose_fmt_print(0, 1, "# -wu-stream: q-range [{}, {})\n", q0, q1);
+        int const rc = sieve_one_range(las);
+        main_output->fflush();
+        ack(out, rc);
+        if (rc != EXIT_SUCCESS) {
+            status = rc;
+            break;
+        }
+    }
+    return status;
+}/*}}}*/
+
+static int las_main (int argc0, char const * argv0[])/*{{{*/
+{
+    int argc = argc0;
+    char const **argv = argv0;
+
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+
+    cxx_param_list pl;
+    cado_sighandlers_install();
+
+#ifdef HAVE_CUDA
+    choose_gpu_device();
+#endif
+
+    configure(pl);
+
+    argv++, argc--;
+    for( ; argc ; ) {
+        if (pl.update_cmdline(argc, argv))
+            continue;
+        /* Could also be a file */
+        FILE * f = fopen(argv[0], "r");
+        if (f) {
+            pl.read(f, false);
+            fclose(f);
+            argv++,argc--;
+            continue;
+        }
+        pl.fail("Unhandled parameter {}", argv[0]);
+    }
+
+    pl.parse("-allow-largesq", allow_largesq);
+    if (dlp_descent)
+        pl.parse("-recursive-descent", recursive_descent);
+
+    pl.parse("-prepend-relation-time", prepend_relation_time);
+    pl.parse("-sync", sync_at_special_q);
+    pl.parse("-sync-thread-pool", sync_thread_pool);
+    pl.parse("-never-discard", never_discard);
+
+    std::string wu_stream;
+    if (char const * w = pl.lookup_old("wu-stream"))
+        wu_stream = w;
+
+    pl.parse("trialdiv-first-side", trialdiv_first_side);
+    pl.parse("print-slice-statistics", print_slice_statistics);
+    pl.parse("exit-early", exit_after_rel_found);
+    if (dlp_descent)
+        pl.parse("grace-time-ratio", general_grace_time_ratio);
+    pl.parse("log-bucket-region", LOG_BUCKET_REGION);
+    /* With two bucket levels, the level-1 primes are filled once per
+     * level-2 bucket, so that the size of a level-2 bucket is also the
+     * window of the level-1 fill. With the default step of 8, that is
+     * 256 level-1 buckets, over which the primes near bkthresh1 write a
+     * fraction of an update, and the fixed cost of each pass dominates.
+     * With a step of 12, two-level sieving costs about half as much with
+     * the RSA-240 and RSA-250 parameters. With three levels, level-3
+     * buckets would then be 2^40 positions, so the default stays there.
+     */
+    if (!pl.lookup_old("log-bucket-region-step")
+            && pl.lookup_old("bkthresh1") && !pl.lookup_old("bkthresh2"))
+        LOG_BUCKET_REGION_step = 12;
+    pl.parse("log-bucket-region-step", LOG_BUCKET_REGION_step);
+    pl.parse("bucket-pass-log-updates", BUCKET_PASS_LOG_UPDATES);
+    pl.parse("bucket-pass-ratio", BUCKET_PASS_RATIO);
+    pl.parse("bucket-pass-max-window", BUCKET_PASS_MAX_LOG_WINDOW);
+    if (BUCKET_PASS_RATIO <= 1)
+        throw cado::error("-bucket-pass-ratio must be > 1");
+    set_LOG_BUCKET_REGION();
+
+    tdict::interpret_parameters(pl);
+    chronograms::interpret_parameters(pl);
+
+    /* fix the lifetime of this object to this function only, so that we
+     * don't get killed by the static destruction order fiasco */
+    las_output main_output_obj(pl);
+    main_output = &main_output_obj;
+
+    las_info las(pl, ALGO{});    /* side effects: prints cmdline and flags */
+#ifdef SAFE_BUCKET_ARRAYS
+      verbose_fmt_print(0, 0, "# WARNING: SAFE_BUCKET_ARRAYS is on !\n");
+#endif
+#ifdef SAFE_BUCKETS_SINGLE
+      verbose_fmt_print(0, 0, "# WARNING: SAFE_BUCKETS_SINGLE is on !\n");
+#endif
+
+    if (las.cpoly.nsides() > 2) {
+        fmt::print(stderr, "las is only working with poly files with 1 or 2 sides\n");
+        return EXIT_FAILURE;
+    }
+
+    where_am_I::interpret_parameters(pl);
+
+    base_memory = Memusage() << 10U;
+
+    if (las.tree->todo->should_todo_list_be_printed()) {
+        /* printing the todo list takes only a very small amount of ram.
+         * In all likelihood, nsubjobs will be total number of cores (or
+         * the number of threads that were requested on command line)
+         */
+        las.set_parallel(pl, double_ratio(base_memory, 1U << 30U));
+        las.tree->todo->print_todo_list(pl, las.number_of_threads_total());
+        return EXIT_SUCCESS;
+
+    }
+
+    /* First have a guess at our memory usage in single-threaded mode,
+     * and see how many threads must be together. This means more memory
+     * per job than our estimate, and then, maybe more threads together
+     * as a consequence. This will converge eventually (of course, if
+     * there is an explicit number of threads that is supplied, the
+     * result is immediate).
+     *
+     * The significant subtlety is that the las_parallel setting matters
+     * more than marginally: all subjobs within a given binding will
+     * supposedly share the factor base, so we must take that into
+     * account, while the las_parallel ctor will only grok a per-subjob
+     * estimate.
+     */
+    try {
+        las.set_parallel(pl);
+    } catch (las_parallel_desc::needs_job_ram & e) {
+        if (las.config_pool.default_config_ptr) {
+            verbose_fmt_print(0, 2, "# No --job-memory option given, relying on automatic memory estimate\n");
+            siever_config const & sc0(las.config_pool.base);
+            const size_t ram0 = expected_memory_usage_per_binding_zone(sc0, las, false);
+            for(int z = 1, s = 1 << 30, n = 1, spin=0 ; ; spin++) {
+                if (spin > 10) {
+                    fmt::print(stderr, "Warning: computation of expected memory does not stabilize after {} attempts, picking the situation as it is\n", spin);
+                    break;
+                }
+                const size_t ram1 = expected_memory_usage_per_subjob_worst_logI(sc0, las, n, false);
+                const size_t jobram = (base_memory / z + ram0) / s + ram1;
+                /*
+                std::ostringstream os;
+                os << z << " " << s << " " << n
+                    << " " << (double) ram0 / (1 << 30)
+                    << " " << (double) ram1 / (1 << 30)
+                    << " " << (double) jobram / (1 << 30);
+                fmt::print(stderr, "{}\n", os.str());
+                */
+                las.set_parallel(pl, double_ratio(jobram, 1U << 30U));
+                const int nz = las.number_of_memory_binding_zones();
+                const int ns = las.number_of_subjobs_per_memory_binding_zone();
+                const int nn = las.number_of_threads_per_subjob();
+                if (s == ns && n == nn && z == nz)
+                    break;
+                z = nz; s = ns; n = nn;
+            }
+        } else {
+            verbose_fmt_print(0, 0, "# No --job-memory option given. Job placement needs either an explicit placement with -t, a complete siever config with a factor base to allow automatic ram estimates, or a --job-memory option\n");
+            exit(EXIT_FAILURE);
+        }
+    } catch (las_parallel_desc::bad_specification & e) {
+        verbose_fmt_print(0, 0, "# Error reported by the cpu binding layer: {}\n", e.what());
+        verbose_fmt_print(0, 0, "# The parallelism specification for this job and/or the specifics of the hardware make it difficult for us to decide on what to do on an automatic basis with respect to CPU binding. Please stick to simple \"-t <number of threads>\". More advanced specifications like \"-t auto\" cannot be supported for this hardware.\n");
+        exit(EXIT_FAILURE);
+    }
+
+
+    /* These are sometimes looked up a bit late in the process */
+    sieve_shared_data::lookup_parameters(pl, las.cpoly.nsides());
+    batch_side_config::lookup_parameters(pl, las.cpoly.nsides());
+
+    pl.warn_unused();
+
+    /* In the random-sample + relation cache case, we're going to proceed
+     * through a special case, as this will spare us the need to load the
+     * factor base.
+     * The computation of the needed memory (which in itself is cheap)
+     * also seems overkill, but we have a slight difficulty: if doing
+     * duplicate checking, we need cofac strategies. And these are placed
+     * in a cache, which is accessed depending on the memory binding.
+     * Note that building strategies is done only when needed.
+     * Nevertheless, this strategies stuff can easily become the dominant
+     * factor in cached relations processing.
+     */
+    if (las.rel_cache.active()) {
+        quick_subjob_loop_using_cache(las);
+        return EXIT_SUCCESS;
+    }
+
+    ASSERT_ALWAYS(las.number_of_threads_total() > 0);
+
+    if (!wu_stream.empty()) {
+        char const * why = nullptr;
+        if (main_output->outputname.empty())
+            why = "-out is needed (stdout carries the done lines)";
+        else if (las.batch || las.batch_print_survivors.filename)
+            why = "not with -batch or -batch-print-survivors";
+        else if (!dynamic_cast<special_q_task_collection_simple *>(las.tree.get()))
+            why = "not for the descent";
+        if (why) {
+            verbose_fmt_print(0, 0, "# -wu-stream: {}\n", why);
+            return EXIT_FAILURE;
+        }
+    }
+
+    las.display_binding_info();
+    if (las.config_pool.default_config_ptr)
+        expected_memory_usage(las.config_pool.base, las, true, base_memory);
+
+    // already done below set_parallel
+    // las.prepare_sieve_shared_data(pl);
+    las.load_factor_base(pl);
+
+    int rc = sieve_one_range(las);
+    if (rc != EXIT_SUCCESS || wu_stream.empty())
+        return rc;
+    return wu_stream_loop(las, wu_stream);
 
 
     return EXIT_SUCCESS;

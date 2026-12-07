@@ -46,6 +46,9 @@ struct las_cofac_gpu::impl {
     /* statistics */
     unsigned long ncand = 0, ncpu = 0, nbatches = 0;
     double busy = 0;
+    /* the engine's totals at the last report (per q-range figures) */
+    double ks_reported = 0;
+    unsigned long nj_reported = 0;
 
     void loop();
     void process(std::vector<entry> & b);
@@ -157,6 +160,7 @@ void las_cofac_gpu::impl::process(std::vector<entry> & b)
     ncpu += cpu;
 }
 
+/* per q-range, as las_sieve_gpu_report() */
 void las_cofac_gpu::report()
 {
     las_cofac_gpu * l = get();
@@ -167,8 +171,12 @@ void las_cofac_gpu::report()
     std::lock_guard<std::mutex> const lk(l->d->m);
     verbose_fmt_print(0, 1, "# GPU cofactorization: {} candidates ({} on the"
             " CPU), {} batches, {} GPU jobs, kernels {:.2f} s, batch thread"
-            " busy {:.2f} s\n", l->d->ncand, l->d->ncpu, l->d->nbatches, nj,
-            ks, l->d->busy);
+            " busy {:.2f} s\n", l->d->ncand, l->d->ncpu, l->d->nbatches,
+            nj - l->d->nj_reported, ks - l->d->ks_reported, l->d->busy);
+    l->d->ncand = l->d->ncpu = l->d->nbatches = 0;
+    l->d->busy = 0;
+    l->d->ks_reported = ks;
+    l->d->nj_reported = nj;
 }
 
 /* vim: set sw=4: */

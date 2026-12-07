@@ -65,6 +65,7 @@ void las_output::fflush() const
 }
 
 las_output::las_output(cxx_param_list & pl)
+    : pl(&pl)
 {
     ASSERT_ALWAYS(output == nullptr);
     output = stdout;
@@ -82,6 +83,36 @@ las_output::las_output(cxx_param_list & pl)
     las_verbose_enter(pl, output, verbose);
 
     pl.print_command_line(output);
+    las_display_config_flags();
+}
+
+void las_output::reopen(std::string const & name)
+{
+    fflush();
+    if (!outputname.empty())
+        fclose_maybe_compressed(output, outputname.c_str());
+    las_verbose_leave();
+    /* if the new file cannot be opened (fopen_maybe_compressed may
+     * throw or return null), go on with stderr, never with the file
+     * just closed; stdout is for -wu-stream's done lines */
+    output = stderr;
+    outputname.clear();
+    FILE * f = nullptr;
+    try {
+        f = fopen_maybe_compressed(name.c_str(), "w");
+    } catch (...) {
+        las_verbose_enter(*pl, output, verbose);
+        throw;
+    }
+    if (!f) {
+        las_verbose_enter(*pl, output, verbose);
+        throw cado::error("Could not open {} for writing", name);
+    }
+    output = f;
+    outputname = name;
+    setvbuf(output, nullptr, _IOLBF, 0);
+    las_verbose_enter(*pl, output, verbose);
+    pl->print_command_line(output);
     las_display_config_flags();
 }
 

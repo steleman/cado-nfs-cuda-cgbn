@@ -133,6 +133,13 @@ struct special_q_task_collection_simple : public special_q_task_collection_base 
     public:
     special_q_task * pull() override;
     void postprocess(special_q_task *, int, timetree_t &) override {};
+
+    /* -wu-stream: the special-q's of a finished range are not looked at
+     * again; without this, a long-lived las keeps one per special-q. */
+    void forget_history() {
+        const std::lock_guard<std::mutex> lock(history_lock);
+        history.clear();
+    }
 };
 
 struct special_q_task_collection_tree : public special_q_task_collection_base {
