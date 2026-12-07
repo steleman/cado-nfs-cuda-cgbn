@@ -1178,6 +1178,9 @@ class Cado_NFS_toplevel(object):
         # GPU sieving workunits to these alone (wudb.py), so the regular
         # clients (many, for the polynomial selection) never each hold a
         # GPU las -- that exhausted the GPU memory at c140.
+        # On by default with the GPU siever (c140: sieving -8.3%, total
+        # -6.3%); slaves.las_persistent=0 turns it off.
+        self.parameters.set_if_unset("slaves.las_persistent", True)
         if self.parameters.get_or_set_default("slaves.las_persistent",
                                               False):
             self.parameters.set_if_unset("slaves.gpu_sieve_clients", ngpu)
