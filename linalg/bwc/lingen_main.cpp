@@ -1,6 +1,9 @@
 #include "cado.h" // IWYU pragma: keep
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <string>
 
 #include <array>
 
@@ -27,6 +30,9 @@
 #include "portability.h"
 #include "cado_main.hpp"
 #include "utils_cxx.hpp"
+#ifdef LINGEN_HAVE_GPU
+#include "lingen_gpu_polymat.h"
+#endif
 
 /* If non-zero, then reading from A is actually replaced by reading from
  * a random generator */
@@ -44,8 +50,87 @@ static int rank0_exit_code = EXIT_SUCCESS;
 static cxx_gmp_randstate rstate;
 
 
+/* {{{ GPU switches: each one sets the CADO_LINGEN_GPU* environment
+ * variable that the GPU code reads, unless that variable is already set
+ * (then the environment wins, and a note says so). */
+struct lingen_gpu_switch {
+    const char * key;
+    const char * env;
+    const char * what;
+    bool tristate;      /* auto|0|1, else 0|1 */
+    bool numeric;       /* a device number */
+};
+
+static lingen_gpu_switch const lingen_gpu_switches[] = {
+    { "lingen_gpu", "CADO_LINGEN_GPU",
+        "GPU use in lingen_b64, all parts: auto (default: the GPU where it"
+        " pays), 0 (none), 1 (required: stop if there is no usable GPU)."
+        " Env: CADO_LINGEN_GPU", true, false },
+    { "lingen_gpu_basecase", "CADO_LINGEN_GPU_BASECASE",
+        "GPU basecase (quadratic part) of lingen_b64: auto (default), 0, 1."
+        " Env: CADO_LINGEN_GPU_BASECASE", true, false },
+    { "lingen_gpu_basecase_m", "CADO_LINGEN_GPU_BASECASE_M",
+        "with the GPU basecase, build M on the GPU: auto (default), 0, 1."
+        " Env: CADO_LINGEN_GPU_BASECASE_M", true, false },
+    { "lingen_gpu_check", "CADO_LINGEN_GPU_CHECK",
+        "1: redo every GPU computation of lingen_b64 on the CPU and stop on"
+        " a difference (slow). Env: CADO_LINGEN_GPU_CHECK", false, false },
+    { "lingen_gpu_verbose", "CADO_LINGEN_GPU_VERBOSE",
+        "1: print every GPU product of lingen_b64."
+        " Env: CADO_LINGEN_GPU_VERBOSE", false, false },
+    { "lingen_gpu_device", "CADO_LINGEN_GPU_DEVICE",
+        "GPU device for lingen_b64 (default 0)."
+        " Env: CADO_LINGEN_GPU_DEVICE", false, true },
+};
+
+static void lingen_gpu_decl_usage(cxx_param_list & pl)
+{
+    for (auto const & S : lingen_gpu_switches)
+        pl.declare_usage(S.key, S.what);
+}
+
+static void lingen_gpu_interpret_parameters(cxx_param_list & pl)
+{
+    bool required = false;
+    for (auto const & S : lingen_gpu_switches) {
+        std::string v;
+        if (!pl.parse(S.key, v))
+            continue;
+        if (S.numeric) {
+            char * end = nullptr;
+            long const d = strtol(v.c_str(), &end, 10);
+            if (v.empty() || *end || d < 0)
+                pl.fail("{}={}: expected a device number", S.key, v);
+        } else if (!(v == "0" || v == "1" || (S.tristate && v == "auto"))) {
+            pl.fail("{}={}: expected {}", S.key, v,
+                    S.tristate ? "auto, 0 or 1" : "0 or 1");
+        }
+        if (const char * e = getenv(S.env)) {
+            fmt::print("# {}={} ignored: the environment has {}={}\n",
+                    S.key, v, S.env, e);
+            continue;
+        }
+        if (v == "auto")
+            continue;
+        setenv(S.env, v.c_str(), 1);
+        if (strcmp(S.key, "lingen_gpu") == 0 && v == "1")
+            required = true;
+    }
+    if (!required)
+        return;
+#ifdef LINGEN_HAVE_GPU
+    if (!lingen_gpu_usable())
+        pl.fail("lingen_gpu=1, but no usable GPU was found");
+#else
+    pl.fail("lingen_gpu=1, but this lingen has no GPU code"
+            " (built without CUDA, or not lingen_b64)");
+#endif
+}
+/* }}} */
+
 static void lingen_decl_usage(cxx_param_list & pl)/*{{{*/
 {
+    lingen_gpu_decl_usage(pl);
     pl.declare_usage("ascii",
             "read and write data in ascii");
     pl.declare_usage("timings",
@@ -492,6 +577,7 @@ static int wrapped_main(int argc, char const *argv[])
     /* lingen tuning accepts some arguments. We look them up so as to
      * avoid failures down the line */
     lingen_tuning_lookup_parameters(pl);
+    lingen_gpu_interpret_parameters(pl);
     
     tree_stats::interpret_parameters(pl);
     logline_interpret_parameters(pl);

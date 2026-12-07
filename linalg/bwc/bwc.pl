@@ -254,6 +254,12 @@ my $nnodes = 0;
 # checkpoints), and no communication at all; otherwise the matrix is
 # shared out over the GPUs as above. mksol_split=<k> runs k such processes
 # regardless (on one GPU they share it: testing); mksol_split=0 never.
+#
+# lingen_gpu=auto|0|1, lingen_gpu_basecase=auto|0|1,
+# lingen_gpu_basecase_m=auto|0|1, lingen_gpu_check=0|1,
+# lingen_gpu_verbose=0|1, lingen_gpu_device=<n> go to lingen only (see
+# lingen_b64 --help); a CADO_LINGEN_GPU* variable in the environment
+# takes precedence over the corresponding one.
 my $mksol_split_ngpu = 0;     # GPUs for mksol_split=auto, 0 = not eligible
 my $mksol_split = $param->{'mksol_split'} // 'auto';
 delete $param->{'mksol_split'};
@@ -1766,6 +1772,7 @@ sub task_common_run {
     } else {
         @_ = grep !/^lingen_mpi?=/, @_;
         @_ = grep !/^lingen_thr?=/, @_;
+        @_ = grep !/^lingen_gpu\w*=/, @_;
     }
     # @_ = grep !/lingen_threshold/, @_ unless $program =~ /lingen/;
     # @_ = grep !/lingen_mpi_threshold/, @_ unless $program =~ /lingen/;
@@ -2302,7 +2309,7 @@ sub task_lingen {
     push @args, "split-output-file=1";
     push @args, "afile=$concatenated_A";
     push @args, "ffile=F";
-    push @args, grep { /^(?:mn|m|n|wdir|prime|rhs|lingen_thr|lingen_mpi)=/ || /allow_zero_on_rhs/ || /max_ram/ } @main_args;
+    push @args, grep { /^(?:mn|m|n|wdir|prime|rhs|lingen_thr|lingen_mpi|lingen_gpu\w*)=/ || /allow_zero_on_rhs/ || /max_ram/ } @main_args;
     if (!$mpi_needed && ($lingen_mpi_split[0]*$lingen_mpi_split[1] != 1)) {
         print "## non-MPI build, avoiding multi-node lingen\n";
         # We keep thr=

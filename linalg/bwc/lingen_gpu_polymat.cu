@@ -734,6 +734,12 @@ static bool mul_ntt(u64 * dC, size_t wc, const u64 * dA, size_t wa, const u64 * 
 
 /* ------------------------------------------------------------------ interface */
 
+extern "C" int lingen_gpu_usable(void)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return init() ? 1 : 0;
+}
+
 extern "C" int lingen_gpu_wants(unsigned int p, unsigned int q, unsigned int r, size_t La, size_t Lb)
 {
     std::lock_guard<std::mutex> lock(g_mutex);

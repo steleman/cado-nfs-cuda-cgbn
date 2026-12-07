@@ -27,6 +27,11 @@
 extern "C" {
 #endif
 
+/* 1 if a GPU is usable for the products (CADO_LINGEN_GPU is not 0, a
+ * device is there, and the kernels load on it). lingen_gpu=1 checks
+ * this before it starts. */
+int lingen_gpu_usable(void);
+
 /* 1 if the product of a p x q matrix of La-coefficient polynomials by a
  * q x r one of Lb coefficients is to be done on the GPU: a usable GPU,
  * enough work, and within the range of the transforms. */

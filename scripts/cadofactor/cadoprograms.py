@@ -1399,6 +1399,15 @@ class BWC(Program):
                  # auto, 0 or k: mksol as independent iteration ranges,
                  # one per GPU (bwc.pl)
                  mksol_split: ParameterEq() = None,
+                 # lingen GPU switches, passed to lingen by bwc.pl:
+                 # auto|0|1 (lingen_gpu=1: stop without a usable GPU)
+                 lingen_gpu: ParameterEq() = None,
+                 lingen_gpu_basecase: ParameterEq() = None,
+                 lingen_gpu_basecase_m: ParameterEq() = None,
+                 # 0|1, 0|1, device number
+                 lingen_gpu_check: ParameterEq() = None,
+                 lingen_gpu_verbose: ParameterEq() = None,
+                 lingen_gpu_device: ParameterEq() = None,
                  cpubinding: ParameterEq(is_input_file=True) = None,
                  # lingen_threshold: ParameterEq() = None,
                  precmd: ParameterEq() = None,
