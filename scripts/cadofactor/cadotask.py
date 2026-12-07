@@ -7212,6 +7212,9 @@ class StartClientsTask(Task):
                 "nrclients": [int],
                 "cpu_sieve_clients": 0,
                 "cpu_sieve_threads": 0,
+                # 1: the clients keep las up between sieving workunits
+                # (cado-nfs-client.py --las_persistent, las -wu-stream)
+                "las_persistent": False,
                 "run": True}
 
     @property
@@ -7417,12 +7420,15 @@ class StartClientsTask(Task):
                 self._del_cid(clientid)
 
         self.logger.info("Starting client id %s on host %s", clientid, host)
+        progparams = dict(self.progparams[0])
+        if self.params["las_persistent"]:
+            progparams.setdefault("las_persistent", 1)
         cado_nfs_client = cadoprograms.CadoNFSClient(server=server,
                                                      clientid=clientid,
                                                      daemon=True,
                                                      certsha1=certsha1,
                                                      sieve_cpu_threads=sieve_cpu_threads,
-                                                     **self.progparams[0])
+                                                     **progparams)
         if host == "localhost":
             process = cadocommand.Command(cado_nfs_client)
         else:

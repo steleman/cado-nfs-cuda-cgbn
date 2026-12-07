@@ -86,6 +86,18 @@ las_output::las_output(cxx_param_list & pl)
     las_display_config_flags();
 }
 
+void las_output::close()
+{
+    fflush();
+    if (outputname.empty())
+        return;
+    fclose_maybe_compressed(output, outputname.c_str());
+    las_verbose_leave();
+    output = stderr;
+    outputname.clear();
+    las_verbose_enter(*pl, output, verbose);
+}
+
 void las_output::reopen(std::string const & name)
 {
     fflush();

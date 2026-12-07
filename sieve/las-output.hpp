@@ -19,6 +19,9 @@ struct las_output {
      * on, with the same header (command line, config flags) as at the
      * start. Call only while no thread writes to the output. */
     void reopen(std::string const & name);
+    /* -wu-stream: close the output file now (a compressed one gets its
+     * final name only then), and write to stderr until reopen() */
+    void close();
     static void declare_usage(cxx_param_list & pl);
     static void configure_aliases(cxx_param_list &) { }
     static void configure_switches(cxx_param_list & pl);

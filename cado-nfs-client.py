@@ -27,6 +27,9 @@ import socket
 import signal
 import re
 import json
+import atexit
+import selectors
+import threading
 from io import BytesIO
 from string import Template
 import ssl
@@ -457,6 +460,199 @@ def run_command(command, stdin=None, print_error=True, statuschecker=None,
         logging.error("Child stderr: %s", stderr.decode())
     return child.returncode, stdout, stderr
 # }}}
+
+
+class PersistentLas:
+    """ One las that stays up between sieving workunits (--las_persistent).
+
+    las -wu-stream - sieves its own -q0/-q1/-out range, then one range per
+    line "q0 q1 outfile" written to its stdin, keeping the factor base and
+    the GPU state loaded (about 2 s per workunit at c180, ~12% of the GPU
+    time, otherwise). After each range it writes
+    "# -wu-stream: done <outfile> <rc>" on stderr, after that range's
+    statistics, so that the stderr of each workunit is exactly what it was
+    with one las per workunit. A workunit whose las command line differs
+    from the running one's in anything but -q0, -q1 and -out (another
+    polynomial, other parameters or environment) gets a new las; the old
+    one is told to quit.
+    """
+    # options that make a las command unsuitable (las would refuse them
+    # with -wu-stream, or they change what the q range means)
+    INELIGIBLE = {"-batch", "-batch-print-survivors", "-todo", "-random-sample",
+                  "-nq", "-rho", "-wu-stream", "-descent-hint-table",
+                  "-recursive-descent"}
+
+    def __init__(self):
+        self.child = None
+        self.key = None
+        self.buf = b""
+        self.drain = None
+        atexit.register(self.stop)
+
+    @classmethod
+    def split(cls, command, env):
+        """ (key, q0, q1, out) for an eligible las command, else None """
+        words = command.split()
+        if not words or os.path.basename(words[0]) != "las":
+            return None
+        if any(w in cls.INELIGIBLE for w in words):
+            return None
+        vals = {}
+        rest = []
+        i = 0
+        while i < len(words):
+            w = words[i]
+            if w in ("-q0", "-q1", "-out") and i + 1 < len(words):
+                vals[w] = words[i + 1]
+                i += 2
+                continue
+            rest.append(w)
+            i += 1
+        if len(vals) != 3:
+            return None
+        envkey = tuple(sorted(env.items())) if env is not None else None
+        return (tuple(rest), envkey), vals["-q0"], vals["-q1"], vals["-out"]
+
+    def alive(self):
+        return self.child is not None and self.child.poll() is None
+
+    def stop(self):
+        """ tell the running las to quit, kill it if it does not """
+        if self.child is None:
+            return
+        child, self.child, self.key = self.child, None, None
+        try:
+            if child.poll() is None:
+                try:
+                    child.stdin.write(b"quit\n")
+                    child.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    child.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    child.terminate()
+                    child.wait()
+        finally:
+            for f in (child.stdout, child.stderr):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+
+    def _start(self, words, key, **kwargs):
+        command = words + ["-wu-stream", "-"]
+        logging.info("Running %s (persistent las)", " ".join(command))
+        self.child = subprocess.Popen(command, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE,
+                                      close_fds=False, **kwargs)
+        logging.info("[%s] Persistent las has PID %d", time.asctime(),
+                     self.child.pid)
+        self.key = key
+        self.buf = b""
+        # stdout carries only the "done" lines; read it so that it
+        # never fills up
+        out = self.child.stdout
+        self.drain = threading.Thread(target=lambda: [None for _ in out],
+                                      daemon=True)
+        self.drain.start()
+
+    def _read_range(self, out, statuschecker):
+        """ stderr up to the done marker of [out]: (rc, stderr bytes),
+        rc None if las went away or the workunit was cancelled """
+        marker = re.compile(rb"^# -wu-stream: done (\S+) (-?\d+)$")
+        interval = statuschecker.interval_nsecs if statuschecker else None
+        fd = self.child.stderr.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        collected = []
+        try:
+            while True:
+                while b"\n" in self.buf:
+                    line, self.buf = self.buf.split(b"\n", 1)
+                    m = marker.match(line)
+                    if m and m.group(1).decode() == out:
+                        return int(m.group(2)), b"".join(collected)
+                    if m:
+                        logging.warning("persistent las: done line for %s"
+                                        " while waiting for %s",
+                                        m.group(1).decode(), out)
+                        continue
+                    collected.append(line + b"\n")
+                if not sel.select(timeout=interval):
+                    if statuschecker is not None and not statuschecker():
+                        logging.info("[%s] statuscheck failed, killing"
+                                     " persistent las with PID %d",
+                                     time.asctime(), self.child.pid)
+                        self.child.terminate()
+                        self.child.wait()
+                        return None, b"".join(collected) + self.buf
+                    continue
+                data = os.read(fd, 65536)
+                if not data:
+                    return None, b"".join(collected) + self.buf
+                self.buf += data
+        finally:
+            sel.close()
+
+    def run(self, command, statuschecker=None, **kwargs):
+        """ like run_command() for an eligible las command, or None """
+        split = self.split(command, kwargs.get("env"))
+        if split is None:
+            return None
+        key, q0, q1, out = split
+        # SIGTERM raises KeyboardInterrupt here too, as in run_command
+        sigint_handler = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGTERM, sigint_handler)
+        try:
+            if self.alive() and self.key == key:
+                logging.info("Persistent las (PID %d): q-range %s %s to %s",
+                             self.child.pid, q0, q1, out)
+                try:
+                    self.child.stdin.write(("%s %s %s\n"
+                                            % (q0, q1, out)).encode())
+                    self.child.stdin.flush()
+                except OSError:
+                    # it died since: start a new one with this range
+                    self.stop()
+                    self._start(command.split(), key, **kwargs)
+            else:
+                self.stop()
+                self._start(command.split(), key, **kwargs)
+            rc, stderr = self._read_range(out, statuschecker)
+        except KeyboardInterrupt:
+            logging.critical("[%s] KeyboardInterrupt received, killing"
+                             " persistent las", time.asctime())
+            if self.child is not None:
+                self.child.terminate()
+            self.stop()
+            raise
+        finally:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if rc is None:
+            # las exited or was killed: report its exit code
+            code = self.child.wait() if self.child is not None else 1
+            self.stop()
+            rc = code if code != 0 else 1
+        elif rc != 0:
+            # las stops after a failed range
+            self.stop()
+        elif not os.path.exists(out):
+            # las closes the file before its done line; never upload a
+            # workunit without its result
+            logging.error("persistent las reported %s done, but it does"
+                          " not exist", out)
+            self.stop()
+            rc = 1
+        if rc != 0:
+            logging.error("Command (%s) resulted in exit code %d",
+                          command, rc)
+            logging.error("Child stderr: %s", stderr.decode())
+        return rc, b"", stderr
+
+
+persistent_las = None
 
 
 class ServerGone(Exception):
@@ -964,10 +1160,17 @@ class WorkunitProcessor(object):
 
             wustatuscheck = WorkunitStatusChecker(self.workunit, self.settings)
 
-            rc, stdout, stderr = run_command(command,
-                                             stdin=stdin,
-                                             statuschecker=wustatuscheck,
-                                             **kwargs)
+            result = None
+            if stdin is None and persistent_las is not None:
+                result = persistent_las.run(command,
+                                            statuschecker=wustatuscheck,
+                                            **kwargs)
+            if result is None:
+                result = run_command(command,
+                                     stdin=stdin,
+                                     statuschecker=wustatuscheck,
+                                     **kwargs)
+            rc, stdout, stderr = result
 
             # steal stdout/stderr, put them to files.
             out = files.get(my_stdout_filename)
@@ -1951,6 +2154,12 @@ OPTIONAL_SETTINGS = {
                                 "A number of seconds to wait between each "
                                 "check of the status of workunit. If set to "
                                 "None (the default) no check is performed"),
+    "LAS_PERSISTENT":  ("0",
+                        "1: keep one las running between sieving"
+                        " workunits (las -wu-stream), so that the factor"
+                        " base and the GPU state are loaded once; a"
+                        " workunit whose las command differs in more"
+                        " than -q0, -q1 and -out starts a new one"),
     "SIEVE_CPU_THREADS":  (None,
                            "Sieve on the CPU only, with this many las"
                            " threads: the client asks for sieving"
@@ -2147,6 +2356,11 @@ if __name__ == '__main__':
     # main control loop.
     client_ok = True
     bad_wu_counter = 0
+
+    if int(SETTINGS["LAS_PERSISTENT"]):
+        persistent_las = PersistentLas()
+        logging.info("las stays up between sieving workunits"
+                     " (--las_persistent)")
 
     downloader = InputDownloader(SETTINGS, serv_pool)
 

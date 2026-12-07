@@ -1929,11 +1929,20 @@ static int wu_stream_loop(las_info & las, std::string const & fname)/*{{{*/
         }
         in = &file;
     }
+    /* also on stderr, after the range's statistics there (same thread,
+     * unbuffered): a reader of stderr alone (cado-nfs-client.py
+     * --las_persistent) knows where each range's stderr ends */
     auto ack = [](std::string const & out, int rc) {
+        fmt::print(stderr, "# -wu-stream: done {} {}\n", out, rc);
+        fflush(stderr);
         fmt::print(stdout, "done {} {}\n", out, rc);
         fflush(stdout);
     };
-    ack(main_output->outputname, EXIT_SUCCESS);
+    /* the done line promises a complete file: close it first (a
+     * compressed output is renamed to its final name only on close) */
+    std::string const first = main_output->outputname;
+    main_output->close();
+    ack(first, EXIT_SUCCESS);
 
     int status = EXIT_SUCCESS;
     for(std::string line ; !global_exit_semaphore && std::getline(*in, line) ; ) {
@@ -1969,7 +1978,7 @@ static int wu_stream_loop(las_info & las, std::string const & fname)/*{{{*/
         verbose_fmt_print(0, 1, "# -wu-stream: q-range [{}, {})\n", q0, q1);
         int const rc = sieve_one_range(las,
                 fmt::format("q-range [{}, {})", q0, q1));
-        main_output->fflush();
+        main_output->close();
         ack(out, rc);
         if (rc != EXIT_SUCCESS) {
             status = rc;
