@@ -1173,6 +1173,19 @@ class Cado_NFS_toplevel(object):
         ngpu = self.number_of_gpus_for_las()
         if not ngpu:
             return
+        # With slaves.las_persistent, one dedicated GPU sieving client
+        # per GPU keeps a single persistent las; the server sends the
+        # GPU sieving workunits to these alone (wudb.py), so the regular
+        # clients (many, for the polynomial selection) never each hold a
+        # GPU las -- that exhausted the GPU memory at c140.
+        if self.parameters.get_or_set_default("slaves.las_persistent",
+                                              False):
+            self.parameters.set_if_unset("slaves.gpu_sieve_clients", ngpu)
+            m = self.parameters.get_or_set_default("slaves.gpu_sieve_clients",
+                                                   0)
+            if m:
+                self.logger.info("%d dedicated GPU sieving client(s), each"
+                                 " keeping one persistent las", m)
         tpc = self.CPU_SIEVE_CLIENT_THREADS
         free = t - ngpu * self.CPU_SIEVE_RESERVE_PER_GPU \
             - self.CPU_SIEVE_RESERVE

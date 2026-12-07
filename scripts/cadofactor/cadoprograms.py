@@ -1599,6 +1599,7 @@ class CadoNFSClient(Program):
                  wustatuscheck_interval: Parameter(prefix='--') = None,  # noqa
                  sieve_cpu_threads: Parameter(prefix='--') = None,  # noqa
                  las_persistent: Parameter(prefix='--') = None,  # noqa
+                 gpu_sieve: Parameter(prefix='--') = None,  # noqa
                  **kwargs):
         super().__init__(locals(), **kwargs)
 

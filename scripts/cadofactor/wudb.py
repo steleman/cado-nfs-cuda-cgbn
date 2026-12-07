@@ -384,9 +384,16 @@ class WuAccess(object):
     _client_host_lock = threading.Lock()
     # the CPU sieving clients (cado-nfs-client.py --sieve_cpu_threads)
     _client_cpu = set()
+    # the dedicated GPU sieving clients (cado-nfs-client.py --gpu_sieve,
+    # one per GPU, slaves.las_persistent): they alone sieve on the GPU,
+    # and a regular client on a host that has them gets no sieving WU
+    _client_gpusieve = set()
+    # the host of each gpusieve client, to exclude the host's regular
+    # clients from sieving
+    _client_gpusieve_hosts = set()
 
     def assign(self, clientid, commit=True, timeout_hint=None,
-               host=None, ngpu=None, cpu=False):
+               host=None, ngpu=None, cpu=False, gpusieve=False):
         """ Finds an available workunit and assigns it to clientid.
             Returns workunit object, or None if no available
             workunit exists """
@@ -409,18 +416,63 @@ class WuAccess(object):
                 WuAccess._client_host[clientid] = host
             if cpu:
                 WuAccess._client_cpu.add(clientid)
+            if gpusieve:
+                WuAccess._client_gpusieve.add(clientid)
+                if host is not None:
+                    WuAccess._client_gpusieve_hosts.add(host)
             cpus = set(WuAccess._client_cpu)
+            # a regular (non-cpu, non-gpusieve) client on a host that
+            # has dedicated GPU sieving clients must not sieve: those
+            # clients own the GPU and keep a persistent las on it
+            regular_blocked_from_sieving = (
+                not cpu and not gpusieve
+                and host is not None
+                and host in WuAccess._client_gpusieve_hosts)
         hosts = None
         if limit > 0 and host is not None:
             with WuAccess._client_host_lock:
                 hosts = dict(WuAccess._client_host)
             limit = max(1, ngpu) if ngpu is not None else limit
+        # a dedicated GPU sieving client also respects the per-host GPU
+        # limit: at the start of sieving a regular client of the host
+        # may still hold a sieving WU (it was not excluded yet), and the
+        # host must never run more GPU sieves than it has GPUs
+        if gpusieve:
+            glimit = max(1, ngpu) if ngpu is not None \
+                else (limit if limit > 0 else 1)
+            with WuAccess._client_host_lock:
+                ghosts = dict(WuAccess._client_host)
 
         def transaction(cursor):
             if cpu:
+                # a CPU sieving client: sieving WUs only, beside the GPU
+                # sievers, without the GPU limit
                 r = self.mapper.table.where(cursor,
                                             eq={"status": WuStatus.AVAILABLE})
                 r = [x for x in r if "_sieving_" in x["wuid"]][:1]
+            elif gpusieve:
+                # a dedicated GPU sieving client: sieving WUs only, while
+                # the host's non-CPU clients hold fewer than glimit
+                r = self.mapper.table.where(cursor,
+                                            eq={"status": WuStatus.AVAILABLE})
+                r = [x for x in r if "_sieving_" in x["wuid"]]
+                if r:
+                    a = self.mapper.table.where(
+                        cursor, eq={"status": WuStatus.ASSIGNED})
+                    a = [x for x in a if x["assignedclient"] not in cpus
+                         and "_sieving_" in x["wuid"]]
+                    if host is not None:
+                        a = [x for x in a
+                             if ghosts.get(x["assignedclient"]) == host]
+                    if len(a) >= glimit:
+                        r = []
+                r = r[:1]
+            elif regular_blocked_from_sieving:
+                # the host's dedicated GPU sieving clients do the
+                # sieving; this client takes any non-sieving WU
+                r = self.mapper.table.where(cursor,
+                                            eq={"status": WuStatus.AVAILABLE})
+                r = [x for x in r if "_sieving_" not in x["wuid"]][:1]
             elif limit > 0:
                 r = self.mapper.table.where(cursor,
                                             eq={"status": WuStatus.AVAILABLE})

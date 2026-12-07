@@ -1773,6 +1773,8 @@ class InputDownloader(object):
                            host=client_host(), ngpu=str(client_ngpu()))
             if self.settings.get("SIEVE_CPU_THREADS"):
                 options["cpu"] = "1"
+            if int(self.settings.get("GPU_SIEVE", "0") or 0):
+                options["gpusieve"] = "1"
 
             # will not throw, or maybe NoMoreServers
             peer = self.get_missing_file(url,
@@ -2160,6 +2162,13 @@ OPTIONAL_SETTINGS = {
                         " base and the GPU state are loaded once; a"
                         " workunit whose las command differs in more"
                         " than -q0, -q1 and -out starts a new one"),
+    "GPU_SIEVE":  ("0",
+                   "1: this client is a dedicated GPU sieving client"
+                   " (one per GPU, started by cado-nfs.py with"
+                   " --las_persistent 1): it asks for sieving workunits"
+                   " only, which the server hands to the GPU sieving"
+                   " clients alone, so the host's other clients do not"
+                   " sieve and the GPU holds one persistent las"),
     "SIEVE_CPU_THREADS":  (None,
                            "Sieve on the CPU only, with this many las"
                            " threads: the client asks for sieving"

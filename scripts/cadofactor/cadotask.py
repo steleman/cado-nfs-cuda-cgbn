@@ -7215,6 +7215,10 @@ class StartClientsTask(Task):
                 # 1: the clients keep las up between sieving workunits
                 # (cado-nfs-client.py --las_persistent, las -wu-stream)
                 "las_persistent": False,
+                # dedicated GPU sieving clients per host (one per GPU):
+                # with las_persistent they alone sieve on the GPU and
+                # each keeps one persistent las (set by toplevel.py)
+                "gpu_sieve_clients": 0,
                 "run": True}
 
     @property
@@ -7334,6 +7338,23 @@ class StartClientsTask(Task):
                         host, url_loc if host == "localhost" else url,
                         clientid=cid, certsha1=certsha1,
                         sieve_cpu_threads=tcpu)
+        # Dedicated GPU sieving clients: one per GPU per host, each
+        # keeping one persistent las (las -wu-stream). The server sends
+        # GPU sieving workunits to these alone, so the host's regular
+        # clients do not sieve and the GPU holds a single persistent las
+        # (slaves.las_persistent, wudb.py). Only when las_persistent is
+        # on; otherwise the regular clients sieve one-shot as before.
+        ngpusieve = self.params["gpu_sieve_clients"] \
+            if self.params["las_persistent"] else 0
+        if ngpusieve > 0:
+            for host in OrderedDict.fromkeys(self.hosts_to_launch, None):
+                host = host.strip()
+                for i in range(ngpusieve):
+                    cid = "%s+gpu%d" % (host, i + 1)
+                    self.launch_one_client(
+                        host, url_loc if host == "localhost" else url,
+                        clientid=cid, certsha1=certsha1,
+                        gpu_sieve=1)
         running_clients = [(cid, self.hosts[cid], pid)
                            for (cid, pid) in self.pids.items()]
         s = ", ".join(["%s (Host %s, PID %d)" % t
@@ -7401,7 +7422,7 @@ class StartClientsTask(Task):
     # Client was started, and does still exists. Nothing to do.
 
     def launch_one_client(self, host, server, *, clientid=None, certsha1=None,
-                          sieve_cpu_threads=None):
+                          sieve_cpu_threads=None, gpu_sieve=None):
         if clientid is None:
             clientid = self.make_unique_id(host)
         # Check if client is already running
@@ -7421,13 +7442,18 @@ class StartClientsTask(Task):
 
         self.logger.info("Starting client id %s on host %s", clientid, host)
         progparams = dict(self.progparams[0])
-        if self.params["las_persistent"]:
-            progparams.setdefault("las_persistent", 1)
+        # only the dedicated GPU sieving clients keep a persistent las;
+        # the regular clients would each hold a GPU las and exhaust the
+        # GPU memory, so never pass las_persistent to them
+        progparams.pop("las_persistent", None)
         cado_nfs_client = cadoprograms.CadoNFSClient(server=server,
                                                      clientid=clientid,
                                                      daemon=True,
                                                      certsha1=certsha1,
                                                      sieve_cpu_threads=sieve_cpu_threads,
+                                                     gpu_sieve=gpu_sieve,
+                                                     las_persistent=(
+                                                         1 if gpu_sieve else None),
                                                      **progparams)
         if host == "localhost":
             process = cadocommand.Command(cado_nfs_client)
