@@ -7449,6 +7449,13 @@ class StartClientsTask(Task):
         # the regular clients would each hold a GPU las and exhaust the
         # GPU memory, so never pass las_persistent to them
         progparams.pop("las_persistent", None)
+        # With the GPU layout, a client must not run again, without
+        # asking the server, a workunit file that an earlier run left
+        # on disk: after a restart every regular client would start a
+        # las on the GPU at once (the resumed c180r6 lost 21 workunits
+        # to that). The server hands these out again after the timeout.
+        if self.params["las_gpu_layout"]:
+            progparams.setdefault("drop_old_wu", 1)
         cado_nfs_client = cadoprograms.CadoNFSClient(server=server,
                                                      clientid=clientid,
                                                      daemon=True,

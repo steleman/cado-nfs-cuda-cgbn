@@ -2208,6 +2208,26 @@ REQUIRED_SETTINGS = {
     }
 
 
+def drop_old_wu_files(wu_filename):
+    """ --drop_old_wu: removes this client's workunit file and the ones
+    it fetched in advance (<file>.next<n>), left by an earlier run of the
+    client. Returns the names removed. """
+    import glob
+    removed = []
+    for f in [wu_filename] + sorted(glob.glob(glob.escape(wu_filename)
+                                              + ".next*")):
+        try:
+            os.remove(f)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            logging.warning("Cannot remove old workunit file %s: %s", f, e)
+            continue
+        removed.append(f)
+        logging.info("Removed old workunit file %s", f)
+    return removed
+
+
 def client_host():
     """ The host name sent with workunit requests: with the GPU siever,
     the server hands out at most as many sieving workunits at a time to
@@ -2298,6 +2318,14 @@ OPTIONAL_SETTINGS = {
                         " base and the GPU state are loaded once; a"
                         " workunit whose las command differs in more"
                         " than -q0, -q1 and -out starts a new one"),
+    "DROP_OLD_WU":  ("0",
+                     "1: at start, remove the workunit files that an"
+                     " earlier run of this client left on disk, instead"
+                     " of running them again without asking the server"
+                     " (cado-nfs.py sets it with the GPU siever: every"
+                     " client of a resumed run would start las on the"
+                     " GPU at once; the server hands the workunits out"
+                     " again after their timeout)"),
     "GPU_SIEVE":  ("0",
                    "1: this client is a dedicated GPU sieving client"
                    " (one per GPU, started by cado-nfs.py with"
@@ -2508,6 +2536,9 @@ if __name__ == '__main__':
                      " (--las_persistent)")
 
     downloader = InputDownloader(SETTINGS, serv_pool)
+
+    if int(SETTINGS["DROP_OLD_WU"]):
+        drop_old_wu_files(downloader.wu_filename)
 
     uploader = ResultUploader(SETTINGS, serv_pool)
 
