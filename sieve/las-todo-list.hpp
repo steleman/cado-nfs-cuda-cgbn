@@ -90,6 +90,13 @@ class todo_list_base : protected std::stack<special_q> {
         return created;
     }
 
+    /* -wu-stream: sieve [q0, q1) next, once the current range has run
+     * out. Returns false if this kind of todo list cannot do it. */
+    virtual bool set_qrange(cxx_mpz const &, cxx_mpz const &)
+    {
+        return false;
+    }
+
     friend std::ostream& operator<<(
             std::ostream& os,
             todo_list_base const & todo)
@@ -136,6 +143,8 @@ class todo_list_base : protected std::stack<special_q> {
     uint64_t qfac_min = 1024;
     uint64_t qfac_max = UINT64_MAX;
 
+    std::mutex & mutex() { return mm; }
+
     private:
     std::mutex mm;
 };
@@ -160,6 +169,8 @@ class las_todo_list : public todo_list_base {
 
     public:
     las_todo_list(cxx_cado_poly const & cpoly, cxx_param_list & pl);
+
+    bool set_qrange(cxx_mpz const & q0, cxx_mpz const & q1) override;
 
     static void declare_usage(cxx_param_list & pl);
 };

@@ -62,16 +62,53 @@ bool check_mode()
     return e != 0;
 }
 
+/* One context per subjob thread. With -wu-stream, the subjob threads
+ * of a range exit and the next range starts new ones: a thread hands
+ * its context back to this pool when it exits, and a new thread takes
+ * one from it, so that the GPU buffers are not allocated again (nor
+ * leaked) for every range. */
+std::mutex ctx_pool_lock;
+std::vector<lsg_ctx *> ctx_pool;
+bool ctx_create_failed = false;
+
+struct ctx_holder {
+    lsg_ctx * ctx = nullptr;
+    bool tried = false;
+    ctx_holder() = default;
+    ctx_holder(ctx_holder const &) = delete;
+    ctx_holder & operator=(ctx_holder const &) = delete;
+    ~ctx_holder() {
+        if (ctx) {
+            std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+            ctx_pool.push_back(ctx);
+        }
+    }
+};
+
 lsg_ctx * context(nfs_work const & ws)
 {
-    static thread_local lsg_ctx * ctx = nullptr;
-    static thread_local bool tried = false;
-    if (!tried) {
-        tried = true;
-        ctx = lsg_ctx_create();
-        lsg_ctx_set_subjobs(ctx, ws.las.number_of_subjobs_total());
+    static thread_local ctx_holder H;
+    if (!H.tried) {
+        H.tried = true;
+        {
+            std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+            if (ctx_create_failed)
+                return nullptr;
+            if (!ctx_pool.empty()) {
+                H.ctx = ctx_pool.back();
+                ctx_pool.pop_back();
+                return H.ctx;
+            }
+        }
+        H.ctx = lsg_ctx_create();
+        if (!H.ctx) {
+            std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+            ctx_create_failed = true;
+            return nullptr;
+        }
+        lsg_ctx_set_subjobs(H.ctx, ws.las.number_of_subjobs_total());
     }
-    return ctx;
+    return H.ctx;
 }
 
 /* the bucket-sieved entries of a side, with their logp; odd q go to the

@@ -77,16 +77,49 @@ bool enabled()
     return e != 0;
 }
 
-/* one context per subjob thread and side */
+/* one context per subjob thread and side. A thread hands its contexts
+ * back to this pool when it exits, for the threads of the next range
+ * with -wu-stream (see the same scheme in las-sieve-gpu.cpp). */
+std::mutex ctx_pool_lock;
+std::vector<lfg_ctx *> ctx_pool[2];
+bool ctx_create_failed[2] = { false, false };
+
+struct ctx_holder {
+    lfg_ctx * ctx[2] = { nullptr, nullptr };
+    bool tried[2] = { false, false };
+    ctx_holder() = default;
+    ctx_holder(ctx_holder const &) = delete;
+    ctx_holder & operator=(ctx_holder const &) = delete;
+    ~ctx_holder() {
+        std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+        for (int side = 0; side < 2; side++)
+            if (ctx[side])
+                ctx_pool[side].push_back(ctx[side]);
+    }
+};
+
 lfg_ctx * context(int side)
 {
-    static thread_local lfg_ctx * ctx[2] = { nullptr, nullptr };
-    static thread_local bool tried[2] = { false, false };
-    if (!tried[side]) {
-        tried[side] = true;
-        ctx[side] = lfg_ctx_create();
+    static thread_local ctx_holder H;
+    if (!H.tried[side]) {
+        H.tried[side] = true;
+        {
+            std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+            if (ctx_create_failed[side])
+                return nullptr;
+            if (!ctx_pool[side].empty()) {
+                H.ctx[side] = ctx_pool[side].back();
+                ctx_pool[side].pop_back();
+                return H.ctx[side];
+            }
+        }
+        H.ctx[side] = lfg_ctx_create();
+        if (!H.ctx[side]) {
+            std::lock_guard<std::mutex> const dummy(ctx_pool_lock);
+            ctx_create_failed[side] = true;
+        }
     }
-    return ctx[side];
+    return H.ctx[side];
 }
 
 std::mutex stats_lock;

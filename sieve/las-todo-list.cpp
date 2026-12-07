@@ -389,6 +389,23 @@ std::vector<uint64_t> las_todo_list::next_legitimate_specialq(cxx_mpz & r, cxx_m
  * Note: the random state is used by both the random sampler **AND** the
  * rootfinder.
  */
+bool las_todo_list::set_qrange(cxx_mpz const & new_q0, cxx_mpz const & new_q1)
+{
+    /* only the plain q-range mode: not -todo, -random-sample, -nq or
+     * -rho, whose state does not start over with a new range */
+    if (todo_list_fd || random_sampling || nq_max != SIZE_MAX)
+        return false;
+    if (mpz_cmp_ui(new_q0, 0) == 0 || mpz_cmp(new_q0, new_q1) >= 0)
+        return false;
+    const std::lock_guard<std::mutex> foo(mutex());
+    if (!super::empty())
+        return false;
+    q0 = new_q0;
+    q1 = new_q1;
+    next_legitimate_specialq(q0, q0, 0);
+    return true;
+}
+
 bool las_todo_list::feed_qrange(gmp_randstate_t rstate)
 {
     /* XXX this is called with a lock held on this->mm, so care must be
