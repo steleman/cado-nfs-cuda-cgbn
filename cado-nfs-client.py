@@ -487,6 +487,10 @@ class PersistentLas:
         self.key = None
         self.buf = b""
         self.drain = None
+        # output files of the ranges handed to the running las and not
+        # waited for yet (a prefetched workunit is queued behind the
+        # one being sieved)
+        self.queued = []
         atexit.register(self.stop)
 
     @classmethod
@@ -521,6 +525,7 @@ class PersistentLas:
         if self.child is None:
             return
         child, self.child, self.key = self.child, None, None
+        self.queued = []
         try:
             if child.poll() is None:
                 try:
@@ -551,6 +556,7 @@ class PersistentLas:
                      self.child.pid)
         self.key = key
         self.buf = b""
+        self.queued = []
         # stdout carries only the "done" lines; read it so that it
         # never fills up
         out = self.child.stdout
@@ -596,31 +602,61 @@ class PersistentLas:
         finally:
             sel.close()
 
-    def run(self, command, statuschecker=None, **kwargs):
-        """ like run_command() for an eligible las command, or None """
+    def submit(self, command, **kwargs):
+        """ hands the range of an eligible las command to las without
+        waiting for it: to the running las if its command line is the
+        same, else to a new las. Returns the output file, or None if the
+        command is not eligible. """
         split = self.split(command, kwargs.get("env"))
         if split is None:
             return None
         key, q0, q1, out = split
+        if out in self.queued and self.alive():
+            return out
+        if self.alive() and self.key == key:
+            logging.info("Persistent las (PID %d): q-range %s %s to %s",
+                         self.child.pid, q0, q1, out)
+            try:
+                self.child.stdin.write(("%s %s %s\n"
+                                        % (q0, q1, out)).encode())
+                self.child.stdin.flush()
+            except OSError:
+                # it died since: start a new one with this range
+                self.stop()
+                self._start(command.split(), key, **kwargs)
+        else:
+            if self.alive() and self.queued:
+                # ranges are still in the old las: this one cannot go
+                # behind them
+                return None
+            self.stop()
+            self._start(command.split(), key, **kwargs)
+        self.queued.append(out)
+        return out
+
+    def can_queue(self, command, env=None):
+        """ True if this command's range can go to the running las,
+        behind the one it is sieving """
+        split = self.split(command, env)
+        return split is not None and self.alive() and self.key == split[0]
+
+    def run(self, command, statuschecker=None, **kwargs):
+        """ like run_command() for an eligible las command, or None """
         # SIGTERM raises KeyboardInterrupt here too, as in run_command
         sigint_handler = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGTERM, sigint_handler)
         try:
-            if self.alive() and self.key == key:
-                logging.info("Persistent las (PID %d): q-range %s %s to %s",
-                             self.child.pid, q0, q1, out)
-                try:
-                    self.child.stdin.write(("%s %s %s\n"
-                                            % (q0, q1, out)).encode())
-                    self.child.stdin.flush()
-                except OSError:
-                    # it died since: start a new one with this range
-                    self.stop()
-                    self._start(command.split(), key, **kwargs)
-            else:
+            out = self.submit(command, **kwargs)
+            if out is None:
+                if self.split(command, kwargs.get("env")) is None:
+                    return None
+                # another las still has ranges queued (cannot happen
+                # with one workunit prefetched): start afresh
                 self.stop()
-                self._start(command.split(), key, **kwargs)
+                out = self.submit(command, **kwargs)
             rc, stderr = self._read_range(out, statuschecker)
+            if out in self.queued:
+                self.queued.remove(out)
         except KeyboardInterrupt:
             logging.critical("[%s] KeyboardInterrupt received, killing"
                              " persistent las", time.asctime())
@@ -957,6 +993,8 @@ class WorkunitProcessor(object):
 
         self.stdio = {"stdout": [], "stderr": []}
         self._answer = None
+        # the q range was handed to the persistent las in advance
+        self.presubmitted = False
 
     def __str__(self):
         return "Processor for Workunit:\n%s" % super(WorkunitProcessor, self)
@@ -1072,10 +1110,24 @@ class WorkunitProcessor(object):
         logging.info('file %s resolved to %s' % (filename, binfile))
         return binfile
 
-    def run_commands(self):
-        if self.result_exists():
+    def presubmit(self):
+        """ Hands the workunit's q range to the persistent las without
+        waiting for it (the workunit was fetched while las sieves the
+        previous one); run_commands() then only waits for the range.
+        Returns False, with nothing done, if the workunit is not a
+        single las command that the running las can take. """
+        if persistent_las is None or self.presubmitted:
+            return self.presubmitted
+        try:
+            return bool(self.run_commands(presubmit_only=True))
+        except Exception as e:
+            logging.info("workunit not handed to las in advance: %s", e)
+            return False
+
+    def run_commands(self, presubmit_only=False):
+        if self.result_exists() and not self.presubmitted:
             if self.settings["KEEPOLDRESULT"]:
-                return True
+                return not presubmit_only
             self.cleanup()
 
         files = {}
@@ -1115,6 +1167,8 @@ class WorkunitProcessor(object):
                            " PATH of this host; install it, or run the"
                            " server with tasks.compression=gz"
                            % (os.path.basename(f['filename']), prog))
+                    if presubmit_only:
+                        return False
                     logging.error(msg)
                     self.stdio["stderr"].append(msg.encode())
                     self.failedcommand = 0
@@ -1146,6 +1200,18 @@ class WorkunitProcessor(object):
             if cpu_threads and self.is_las_command(command):
                 command, kwargs["env"] = self.cpu_sieving(command,
                                                           cpu_threads)
+
+            if presubmit_only:
+                # only a workunit of one las command, to the las that
+                # is running with the same command line
+                if (len(self.workunit.get("commands", [])) != 1
+                        or my_stdin_filename in files
+                        or not persistent_las.can_queue(command,
+                                                        kwargs.get("env"))):
+                    return False
+                self.presubmitted = \
+                    persistent_las.submit(command, **kwargs) is not None
+                return self.presubmitted
 
             stdin = None
             if my_stdin_filename in files:
@@ -1840,6 +1906,45 @@ class InputDownloader(object):
                 return workunit
         return self._get_fresh_wu()
 
+    def try_get_wu_nowait(self):
+        """ One request for another workunit, without waiting or
+        retrying: for a dedicated GPU sieving client that fetches its
+        next workunit while las sieves the current one. The workunit
+        goes to a file of its own, since the client then holds two.
+        Returns the workunit with its files present, or None (no work
+        now, any error, several servers, or a backlog to go through
+        first: the normal path deals with all of these). """
+        if len(self.server_pool.servers) != 1 or self.wu_backlog:
+            return None
+        server = self.server_pool.get_default_server()
+        options = dict(clientid=self.settings["CLIENTID"],
+                       host=client_host(), ngpu=str(client_ngpu()))
+        if int(self.settings.get("GPU_SIEVE", "0") or 0):
+            options["gpusieve"] = "1"
+        path = "%s.next%d" % (self.wu_filename,
+                              random.randint(0, 2**30) ^ os.getpid())
+        try:
+            resp = server.get(self.settings["GETWUPATH"].lstrip("/"),
+                              data=options, stream=True)
+            if resp.status_code != 200:
+                return None
+            with open(path, 'wb') as f:
+                f.write(resp.raw.data)
+            workunit = WorkunitWrapper(path, server)
+        except Exception as e:
+            logging.debug("No workunit in advance: %s", e)
+            return None
+        logging.info("Got workunit %s in advance", workunit.get_id())
+        try:
+            self.get_files(workunit)
+        except Exception as e:
+            # it is ours now: the normal path gets its files
+            logging.info("Files of %s not there yet (%s)",
+                         workunit.get_id(), e)
+            self.wu_backlog.append(workunit)
+            return None
+        return workunit
+
     def get_wu_full(self):
         """
         returns a workunit object, together with the identification of
@@ -2021,20 +2126,47 @@ class WorkunitClient(object):
         self.uploader = uploader
         self.settings = settings
         self.workunit = None
+        # (workunit, processor) fetched in advance, see process()
+        self.prefetched = None
         self.exit_on_server_gone = settings["EXIT_ON_SERVER_GONE"]
 
     def have_terminate_request(self):
         return self.workunit.get("TERMINATE", None) is not None
 
     def process(self):
-        self.workunit = downloader.get_wu_full()
+        processor = None
+        if self.prefetched is not None:
+            # fetched while las sieved the previous workunit, and
+            # usually handed to las already
+            self.workunit, processor = self.prefetched
+            self.prefetched = None
+        else:
+            self.workunit = downloader.get_wu_full()
 
         if self.have_terminate_request():
             self.workunit.cleanup()
             logging.info("Received TERMINATE, exiting")
             return False
 
-        processor = WorkunitProcessor(self.workunit, self.settings)
+        if processor is None:
+            processor = WorkunitProcessor(self.workunit, self.settings)
+
+        # A dedicated GPU sieving client with a persistent las: once
+        # las has this workunit, fetch the next one (one request, no
+        # waiting) and hand it to las too, so that las goes from one q
+        # range to the next without waiting for the upload of this
+        # result and for the next request.
+        if persistent_las is not None \
+                and int(self.settings.get("GPU_SIEVE", "0") or 0) \
+                and processor.presubmit():
+            nxt = downloader.try_get_wu_nowait()
+            if nxt is not None:
+                nproc = None
+                if nxt.get("TERMINATE", None) is None:
+                    nproc = WorkunitProcessor(nxt, self.settings)
+                    nproc.presubmit()
+                self.prefetched = (nxt, nproc)
+
         # TODO: a select loop, maybe ? We could handle the pending
         # uploads, maybe.
         processor.run_commands()

@@ -464,7 +464,16 @@ class WuAccess(object):
                     if host is not None:
                         a = [x for x in a
                              if ghosts.get(x["assignedclient"]) == host]
-                    if len(a) >= glimit:
+                    # This client may hold a second workunit, fetched
+                    # while its las sieves the first (the las takes them
+                    # one after the other): the GPUs are counted by the
+                    # other clients that hold sieving workunits, and
+                    # this one never gets a third.
+                    own = sum(1 for x in a
+                              if x["assignedclient"] == clientid)
+                    others = set(x["assignedclient"] for x in a
+                                 if x["assignedclient"] != clientid)
+                    if own >= 2 or len(others) >= glimit:
                         r = []
                 r = r[:1]
             elif regular_blocked_from_sieving:
