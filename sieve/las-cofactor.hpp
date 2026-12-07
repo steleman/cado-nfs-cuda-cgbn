@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include <gmp.h>
@@ -33,7 +34,10 @@ public:
     /* write one line "a b N0 N1 ..." per pair that enters cofactoring,
      * for replaying the cofactorization step offline */
     void dump(int64_t a, uint64_t b, std::vector<cxx_mpz> const & norm);
-    void print();
+    /* prints the table and starts it again from zero: with -wu-stream,
+     * one table per q-range, after a "# <label>" line when label is not
+     * empty */
+    void print(std::string const & label = {});
     void call(std::vector<cxx_mpz> const & norm, std::vector<int> & cof_bitsize) {
         if (!active()) return;
         ASSERT_ALWAYS(norm.size() == 1 || norm.size() == 2);

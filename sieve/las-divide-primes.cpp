@@ -72,6 +72,12 @@ void display_bucket_prime_stats()
             nr_bucket_primes, nr_div_tests, nr_composite_tests,
             nr_wrap_was_composite);
     }
+    /* per q-range (-wu-stream) */
+    nr_bucket_primes = 0;
+    nr_bucket_longhints = 0;
+    nr_div_tests = 0;
+    nr_composite_tests = 0;
+    nr_wrap_was_composite = 0;
 }
 
 /* The entries in BP must be sorted in order of increasing x */

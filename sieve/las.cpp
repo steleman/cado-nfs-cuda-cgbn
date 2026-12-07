@@ -1604,7 +1604,8 @@ int main (int argc0, char const * argv0[])
 /* One q-range: the subjobs, the batch step if any, the statistics.
  * The factor base, the GPU state and the bucket multipliers stay in
  * [las] for the next range (-wu-stream). */
-static int sieve_one_range(las_info & las)/*{{{*/
+/* [label] (-wu-stream only) heads the range's table in -stats-cofact */
+static int sieve_one_range(las_info & las, std::string const & label = {})/*{{{*/
 {
     double t0, wct;
     size_t const created0 = las.tree->todo->ncreated();
@@ -1906,7 +1907,7 @@ static int sieve_one_range(las_info & las)/*{{{*/
 
     /*}}}*/
 
-    las.cofac_stats.print();
+    las.cofac_stats.print(label);
 
     return EXIT_SUCCESS;
 }/*}}}*/
@@ -1966,7 +1967,8 @@ static int wu_stream_loop(las_info & las, std::string const & fname)/*{{{*/
             return EXIT_FAILURE;
         }
         verbose_fmt_print(0, 1, "# -wu-stream: q-range [{}, {})\n", q0, q1);
-        int const rc = sieve_one_range(las);
+        int const rc = sieve_one_range(las,
+                fmt::format("q-range [{}, {})", q0, q1));
         main_output->fflush();
         ack(out, rc);
         if (rc != EXIT_SUCCESS) {
@@ -2184,7 +2186,13 @@ static int las_main (int argc0, char const * argv0[])/*{{{*/
     // las.prepare_sieve_shared_data(pl);
     las.load_factor_base(pl);
 
-    int rc = sieve_one_range(las);
+    std::string label;
+    if (!wu_stream.empty()) {
+        char const * a = pl.lookup_old("q0");
+        char const * b = pl.lookup_old("q1");
+        label = fmt::format("q-range [{}, {})", a ? a : "?", b ? b : "?");
+    }
+    int rc = sieve_one_range(las, label);
     if (rc != EXIT_SUCCESS || wu_stream.empty())
         return rc;
     return wu_stream_loop(las, wu_stream);

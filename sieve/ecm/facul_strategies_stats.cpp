@@ -76,6 +76,10 @@ void facul_print_stats (FILE *stream MAYBE_UNUSED)
 		 (notfirst++) ? ", " : "", i, stats_found_n[i]);
     }
   fprintf (stream, ". Total: %lu\n", sum);
+
+  /* per q-range (las -wu-stream) */
+  for (i = 0; i < STATS_LEN; i++)
+    stats_called[i] = stats_called_aux[i] = stats_found_n[i] = 0;
 #endif  /* ENABLE_UNSAFE_FACUL_STATS */
 }
 

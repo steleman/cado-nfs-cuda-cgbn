@@ -76,9 +76,12 @@ void cofactorization_statistics::dump(int64_t a, uint64_t b, std::vector<cxx_mpz
     fprintf(dumpfile, "\n");
 }
 
-void cofactorization_statistics::print()
+void cofactorization_statistics::print(std::string const & label)
 {
     if (!file) return;
+    std::lock_guard<std::mutex> const dummy(lock);
+    if (!label.empty())
+        fprintf (file, "# %s\n", label.c_str());
     for(size_t bits0 = 0 ; bits0 < cof_call.size() ; ++bits0) {
         for(size_t bits1 = 0 ; bits1 < cof_call[bits0].size() ; ++bits1) {
             fprintf (file, "%zu %zu %" PRIu32 " %" PRIu32 "\n",
@@ -87,6 +90,9 @@ void cofactorization_statistics::print()
                     cof_success[bits0][bits1]);
         }
     }
+    fflush (file);
+    for(auto & v : cof_call) std::fill(v.begin(), v.end(), 0);
+    for(auto & v : cof_success) std::fill(v.begin(), v.end(), 0);
 }
 
 cofactorization_statistics::~cofactorization_statistics()
