@@ -1906,7 +1906,7 @@ class InputDownloader(object):
                 return workunit
         return self._get_fresh_wu()
 
-    def try_get_wu_nowait(self):
+    def try_get_wu_nowait(self, held=None):
         """ One request for another workunit, without waiting or
         retrying: for a dedicated GPU sieving client that fetches its
         next workunit while las sieves the current one. The workunit
@@ -1921,6 +1921,10 @@ class InputDownloader(object):
                        host=client_host(), ngpu=str(client_ngpu()))
         if int(self.settings.get("GPU_SIEVE", "0") or 0):
             options["gpusieve"] = "1"
+        if held:
+            # the workunit this client is working on: any other one
+            # still assigned to it is not its own any more
+            options["held"] = held
         path = "%s.next%d" % (self.wu_filename,
                               random.randint(0, 2**30) ^ os.getpid())
         try:
@@ -2159,7 +2163,7 @@ class WorkunitClient(object):
         if persistent_las is not None \
                 and int(self.settings.get("GPU_SIEVE", "0") or 0) \
                 and processor.presubmit():
-            nxt = downloader.try_get_wu_nowait()
+            nxt = downloader.try_get_wu_nowait(self.workunit.get_id())
             if nxt is not None:
                 nproc = None
                 if nxt.get("TERMINATE", None) is None:

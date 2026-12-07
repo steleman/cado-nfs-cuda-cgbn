@@ -7215,6 +7215,9 @@ class StartClientsTask(Task):
                 # 1: the clients keep las up between sieving workunits
                 # (cado-nfs-client.py --las_persistent, las -wu-stream)
                 "las_persistent": False,
+                # set by toplevel.py when it applies the GPU layout, so
+                # that a resumed run applies it again
+                "las_gpu_layout": 0,
                 # dedicated GPU sieving clients per host (one per GPU):
                 # with las_persistent they alone sieve on the GPU and
                 # each keeps one persistent las (set by toplevel.py)

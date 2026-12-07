@@ -1056,10 +1056,22 @@ class Cado_NFS_toplevel(object):
         # rest of the GPU layout applies as below
         las_gpu_auto = las_set_by_user and str(pa.get_or_set_default(
             "tasks.sieve.las.threads", "")) == "gpu-auto"
-        if ngpu and (las_gpu_auto or (not las_set_by_user
-                                      and not self.args.client_threads
-                                      and self.using_default_parameter_file)):
-            if not las_gpu_auto:
+        # A run resumed from its parameter snapshot: the snapshot has
+        # tasks.sieve.las.threads and the q-range of the GPU layout, which
+        # would read as set by the user, and the layout (one sieving
+        # workunit per GPU, the GPU and CPU sieving clients) was not set
+        # up again: every client then sieved on the GPU at once and las
+        # aborted. slaves.las_gpu_layout, kept in the snapshot, says that
+        # the layout was applied (give it on the command line to resume
+        # a run started before it existed).
+        resumed = bool(int(pa.get_or_set_default("slaves.las_gpu_layout", 0)
+                           or 0))
+        if ngpu and (las_gpu_auto or resumed
+                     or (not las_set_by_user
+                         and not self.args.client_threads
+                         and self.using_default_parameter_file)):
+            pa.set_simple("slaves.las_gpu_layout", 1)
+            if not las_gpu_auto and not resumed:
                 tt = int(pa.get_or_set_default("tasks.threads", 0)) or 1
                 per_gpu = max(4, tt // ngpu)
                 # each subjob sieves a special-q on the GPU while its
@@ -1088,7 +1100,12 @@ class Cado_NFS_toplevel(object):
             given = any(o.split("=")[0].strip().endswith("qrange")
                         for o in (self.args.options or []))
             q = int(pa.get_or_set_default(p, 0) or 0)
-            if q and not given:
+            if resumed:
+                # the snapshot's q-range and clients are the layout's;
+                # the sieving clients are set as for a new run
+                self.set_cpu_sieving_clients(
+                    int(pa.get_or_set_default("tasks.threads", 0)) or 1)
+            elif q and not given:
                 pa.set_simple(p, 5 * q)
                 self.logger.info("%s=%d for the GPU siever", p, 5 * q)
             self.logger.info("%d GPU(s) for las: tasks.sieve.las.threads=%s,"

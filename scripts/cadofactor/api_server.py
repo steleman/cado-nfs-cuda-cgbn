@@ -535,12 +535,16 @@ recent than 3.1.3) fixes this.
         # a dedicated GPU sieving client (cado-nfs-client.py --gpu_sieve,
         # one per GPU, which keeps a persistent las)
         gpusieve = flask.request.form.get('gpusieve') == '1'
+        # the workunits the client still holds (the one its las is
+        # sieving, when it asks for the next in advance)
+        held = [w for w in (flask.request.form.get('held') or '').split(',')
+                if w]
 
         # we might want to make the timeout dependent on the clientid.
         wu = self.get_wuaccess().assign(clientid,
                                         timeout_hint=self.timeout_hint,
                                         host=host, ngpu=ngpu, cpu=cpu,
-                                        gpusieve=gpusieve)
+                                        gpusieve=gpusieve, held=held)
 
         if not wu:
             # This flag is to downgrade the logging level. Ugly.

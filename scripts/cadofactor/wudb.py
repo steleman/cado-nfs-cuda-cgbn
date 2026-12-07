@@ -391,9 +391,15 @@ class WuAccess(object):
     # the host of each gpusieve client, to exclude the host's regular
     # clients from sieving
     _client_gpusieve_hosts = set()
+    # each client's latest workunit request: its time and the workunits
+    # the client said it still holds. A workunit assigned to the client
+    # before that and not among those is one it has dropped (the client
+    # was restarted, as when a run is resumed): it stays assigned until
+    # its timeout, and must not count as a sieve in progress
+    _client_last_request = {}
 
     def assign(self, clientid, commit=True, timeout_hint=None,
-               host=None, ngpu=None, cpu=False, gpusieve=False):
+               host=None, ngpu=None, cpu=False, gpusieve=False, held=()):
         """ Finds an available workunit and assigns it to clientid.
             Returns workunit object, or None if no available
             workunit exists """
@@ -416,6 +422,9 @@ class WuAccess(object):
                 WuAccess._client_host[clientid] = host
             if cpu:
                 WuAccess._client_cpu.add(clientid)
+            WuAccess._client_last_request[clientid] = \
+                (str(datetime.utcnow()), frozenset(held))
+            last_request = dict(WuAccess._client_last_request)
             if gpusieve:
                 WuAccess._client_gpusieve.add(clientid)
                 if host is not None:
@@ -464,6 +473,13 @@ class WuAccess(object):
                     if host is not None:
                         a = [x for x in a
                              if ghosts.get(x["assignedclient"]) == host]
+
+                    def dropped(x):
+                        lr = last_request.get(x["assignedclient"])
+                        return lr is not None \
+                            and str(x["timeassigned"]) < lr[0] \
+                            and x["wuid"] not in lr[1]
+                    a = [x for x in a if not dropped(x)]
                     # This client may hold a second workunit, fetched
                     # while its las sieves the first (the las takes them
                     # one after the other): the GPUs are counted by the
