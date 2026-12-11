@@ -26,26 +26,33 @@ tasks.polyselect.nrkeep = 200
 # Sieve
 ###########################################################################
 
-tasks.I = 15
-tasks.qmin = 45000000
+# GPU-tuned set of run c180r6 (the winner of the parameter sweep with the
+# GPU siever): I = 14, qmin 15M, two large primes per side. The CPU-tuned
+# set it replaces was I = 15, qmin = 45000000, mfb1 = 99, ncurves1 = 11,
+# qrange = 5000 with rels_wanted = 285000000 (run c180r4); c180r6 sieved
+# in 0.82 of its time.
+tasks.I = 14
+tasks.qmin = 15000000
 tasks.lim0 = 167874892
 tasks.lim1 = 91296860
 tasks.lpb0 = 31
 tasks.lpb1 = 32
 tasks.sieve.mfb0 = 62
-tasks.sieve.mfb1 = 99
+tasks.sieve.mfb1 = 64
 tasks.sieve.ncurves0 = 15
-tasks.sieve.ncurves1 = 11
+tasks.sieve.ncurves1 = 17
 
-tasks.sieve.qrange = 5000
+tasks.sieve.qrange = 25000
 
 # Relation target. Without it cado-nfs.py asks for 0.81 * sum 2^lpb/ln(2^lpb)
-# = 237.8M relations, which is too few with three large primes on side 1
-# (mfb1 = 99): the c180 run filtered four times (237.9M, 249.8M, 263.5M raw:
-# not enough) and passed at 282.8M raw, 232.8M unique, i.e. 0.963 * sum.
-# Two large primes per side (c140, c160) need 0.86-0.88 * sum. 285M is
-# 0.971 * sum, so that filtering succeeds on the first attempt.
-tasks.sieve.rels_wanted = 285000000
+# = 237.8M relations, which is too few. With this set, run c180r6 was
+# refused at 269M and at 283.3M raw relations and passed at 315.27M
+# (1.074 * sum; with I = 14 and qmin 15M the special-q go up to 428M and
+# more of the raw relations are duplicates). 315.3M is just above the
+# accepted count, so that filtering succeeds on the first attempt.
+# The CPU-tuned set with three large primes on side 1 passed at 282.8M
+# (0.963 * sum); c140 and c160 with two large primes need 0.86-0.88 * sum.
+tasks.sieve.rels_wanted = 315300000
 
 ###########################################################################
 # Filtering
