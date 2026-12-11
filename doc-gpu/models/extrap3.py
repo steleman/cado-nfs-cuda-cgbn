@@ -39,9 +39,12 @@ xs = [math.log(Lr[k]) for k in ('c140', 'c160', 'c180')]
 ys = [math.log(SIEVE['c140'][0]), math.log(SIEVE['c160'][0]), math.log(math.sqrt(SIEVE['c180'][0]*SIEVE['c180'][1]))]
 mx, my = sum(xs)/3, sum(ys)/3
 E_FIT = sum((x-mx)*(y-my) for x, y in zip(xs, ys))/sum((x-mx)**2 for x in xs)
-# Anchored at c180. Lower exponent: theory 1, which is also the c140->c180 chord (0.98-1.01) and the three-point fit.
-# Upper exponent: the local c160->c180 slope of the run as measured (1.18).
-E_RANGE = (1.00, E_160_180[1])
+# Anchored at c180. Lower exponent: theory 1. The three measured points agree with it: c140->c180 chord 0.98-1.01,
+# least-squares fit 0.98-1.00 (standard error 0.08-0.09). Upper exponent 1.03: a small allowance above the fit.
+# The two local slopes (c140->c160 0.85, c160->c180 1.13-1.18) scatter around the fit and are not used: the steeper
+# one over the distance to RSA-1024 would be a factor 6.5. Cross-check: the sieving of RSA-260 (3,813 B200-days,
+# another GPU cado-nfs) against this c180 anchor is an exponent of 0.91-0.92 by SM count, 1.12-1.13 if bandwidth-bound.
+E_RANGE = (1.00, 1.03)
 
 def dev_gpu_seconds(target):
     r = Lr[target]/Lr['c180']
