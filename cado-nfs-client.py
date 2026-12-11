@@ -2312,10 +2312,11 @@ OPTIONAL_SETTINGS = {
                                 "A number of seconds to wait between each "
                                 "check of the status of workunit. If set to "
                                 "None (the default) no check is performed"),
-    "LAS_PERSISTENT":  ("0",
+    "LAS_PERSISTENT":  (None,
                         "1: keep one las running between sieving"
                         " workunits (las -wu-stream), so that the factor"
-                        " base and the GPU state are loaded once; a"
+                        " base and the GPU state are loaded once; defaults"
+                        " to 1 when --gpu_sieve 1 is set, else 0; a"
                         " workunit whose las command differs in more"
                         " than -q0, -q1 and -out starts a new one"),
     "DROP_OLD_WU":  ("0",
@@ -2530,6 +2531,8 @@ if __name__ == '__main__':
     client_ok = True
     bad_wu_counter = 0
 
+    if SETTINGS["LAS_PERSISTENT"] is None:
+        SETTINGS["LAS_PERSISTENT"] = "1" if int(SETTINGS["GPU_SIEVE"] or 0) else "0"
     if int(SETTINGS["LAS_PERSISTENT"]):
         persistent_las = PersistentLas()
         logging.info("las stays up between sieving workunits"

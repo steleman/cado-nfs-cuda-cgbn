@@ -236,3 +236,24 @@ the c140 work unit (P 125000, 1 ad, `-t 2`) gives the same output, size
 optimization 40.2 s -> 37.6 s, wall 44.1 s -> 41.7 s (A/B, 2 runs
 each). las's per-special-q norm set-up uses the same code: c140
 benchmark relations identical, user CPU ~1% lower (within noise).
+
+## Polynomial-selection effort at c180 (Dec 2026)
+
+With GPU sieving reducing c180 sieving wall time to ~64 h on one RTX PRO 4500
+(and Stage 1 GPU `polyselect` at `admax = 7e6` taking 4.76 h, Stage 2
+`polyselect_ropt` at `nrkeep = 200`, default `ropteffort = 5` taking 3.3 min),
+sweeping the three effort levers on the c180 modulus (191,576 Stage-1
+size-optimized polynomials) confirmed that the defaults in `params.c180` are
+already at the sweet spot:
+
+| Setting | Stage-2 / Stage-1 wall | Mean Murphy E | Best Murphy E |
+| --- | ---: | ---: | ---: |
+| Baseline (`admax=7e6, nrkeep=200, ropteffort=5`) | 4.76 h / 3.3 min | `1.142e-08` (top 20: `1.251e-08`) | `1.455e-08` |
+| `ropteffort = 15` (top 115) | ~3x Stage 2 | `+0.07%` vs `e=5` (79% identical) | `1.455e-08` |
+| `ropteffort = 30` (top 20) | 170 s (~8.5x Stage 2) | `1.257e-08` (`+0.47%`) | `1.455e-08` (top 5 identical) |
+| `nrkeep = 400` (ranks 201–400, `e=5`) | +4.0 min | `1.063e-08` | `1.348e-08` (-7.4% below top 200) |
+| `admax = 1.0e6 .. 3.5e6` vs `7.0e6` | 1.2–2.4 h vs 4.76 h | — | `1.438e-08` vs `1.455e-08` (+1.2%) |
+
+Doubling `admax` (`7e6 -> 14e6`) would cost +4.76 h of Stage 1 for an expected
+~2–3% (~1.3–1.9 h) sieving reduction (a net loss), while increasing `nrkeep` or
+`ropteffort` yielded no better polynomial. `params.c180` is kept as is.

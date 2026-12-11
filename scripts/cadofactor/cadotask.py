@@ -7318,6 +7318,24 @@ class StartClientsTask(Task):
         url = servertask.get_url()
         url_loc = servertask.get_url(origin="localhost")
         certsha1 = servertask.get_cert_sha1()
+        # Launch dedicated GPU sieving clients BEFORE regular clients on
+        # each host: one per GPU per host, each keeping one persistent las
+        # (las -wu-stream). Starting them first ensures their host registers
+        # in WuAccess._client_gpusieve_hosts before regular clients poll
+        # during a resume or active sieving phase, preventing regular clients
+        # from grabbing a sieving WU on the GPU. Only when las_persistent is
+        # on; otherwise the regular clients sieve one-shot as before.
+        ngpusieve = self.params["gpu_sieve_clients"] \
+            if self.params["las_persistent"] else 0
+        if ngpusieve > 0:
+            for host in OrderedDict.fromkeys(self.hosts_to_launch, None):
+                host = host.strip()
+                for i in range(ngpusieve):
+                    cid = "%s+gpu%d" % (host, i + 1)
+                    self.launch_one_client(
+                        host, url_loc if host == "localhost" else url,
+                        clientid=cid, certsha1=certsha1,
+                        gpu_sieve=1)
         for host in self.hosts_to_launch:
             if host == "localhost":
                 self.launch_one_client(host.strip(),
@@ -7341,23 +7359,6 @@ class StartClientsTask(Task):
                         host, url_loc if host == "localhost" else url,
                         clientid=cid, certsha1=certsha1,
                         sieve_cpu_threads=tcpu)
-        # Dedicated GPU sieving clients: one per GPU per host, each
-        # keeping one persistent las (las -wu-stream). The server sends
-        # GPU sieving workunits to these alone, so the host's regular
-        # clients do not sieve and the GPU holds a single persistent las
-        # (slaves.las_persistent, wudb.py). Only when las_persistent is
-        # on; otherwise the regular clients sieve one-shot as before.
-        ngpusieve = self.params["gpu_sieve_clients"] \
-            if self.params["las_persistent"] else 0
-        if ngpusieve > 0:
-            for host in OrderedDict.fromkeys(self.hosts_to_launch, None):
-                host = host.strip()
-                for i in range(ngpusieve):
-                    cid = "%s+gpu%d" % (host, i + 1)
-                    self.launch_one_client(
-                        host, url_loc if host == "localhost" else url,
-                        clientid=cid, certsha1=certsha1,
-                        gpu_sieve=1)
         running_clients = [(cid, self.hosts[cid], pid)
                            for (cid, pid) in self.pids.items()]
         s = ", ".join(["%s (Host %s, PID %d)" % t

@@ -1302,6 +1302,13 @@ class Cado_NFS_toplevel(object):
                     self.parameters.set_if_unset("slaves.nrclients", 1)
             else:
                 self.parameters.set_if_unset("slaves.nrclients", 1)
+        elif getattr(self, "las_gpu_layout", False):
+            # Explicit parameter file with GPU layout (e.g., cluster with
+            # tasks.sieve.las.threads=gpu-auto and slaves.hostnames=...):
+            # still enable persistent las and dedicated GPU sieving clients.
+            t = int(self.parameters.get_or_set_default("tasks.threads", 0)
+                    or 0)
+            self.set_cpu_sieving_clients(t)
         self.parameters.set_if_unset("slaves.basepath",
                                      os.path.join(
                                          self.parameters.get_or_set_default(

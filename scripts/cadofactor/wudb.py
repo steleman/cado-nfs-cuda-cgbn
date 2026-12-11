@@ -453,6 +453,12 @@ class WuAccess(object):
                 ghosts = dict(WuAccess._client_host)
 
         def transaction(cursor):
+            def dropped(x):
+                lr = last_request.get(x["assignedclient"])
+                return lr is not None \
+                    and str(x["timeassigned"]) < lr[0] \
+                    and x["wuid"] not in lr[1]
+
             if cpu:
                 # a CPU sieving client: sieving WUs only, beside the GPU
                 # sievers, without the GPU limit
@@ -473,12 +479,6 @@ class WuAccess(object):
                     if host is not None:
                         a = [x for x in a
                              if ghosts.get(x["assignedclient"]) == host]
-
-                    def dropped(x):
-                        lr = last_request.get(x["assignedclient"])
-                        return lr is not None \
-                            and str(x["timeassigned"]) < lr[0] \
-                            and x["wuid"] not in lr[1]
                     a = [x for x in a if not dropped(x)]
                     # This client may hold a second workunit, fetched
                     # while its las sieves the first (the las takes them
@@ -504,7 +504,8 @@ class WuAccess(object):
                 if len(r) and any("_sieving_" in x["wuid"] for x in r):
                     a = self.mapper.table.where(
                         cursor, eq={"status": WuStatus.ASSIGNED})
-                    a = [x for x in a if x["assignedclient"] not in cpus]
+                    a = [x for x in a if x["assignedclient"] not in cpus
+                         and not dropped(x)]
                     if hosts is not None:
                         nsieve = sum(1 for x in a if "_sieving_" in x["wuid"]
                                      and hosts.get(x["assignedclient"]) == host)

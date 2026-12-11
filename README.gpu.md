@@ -89,8 +89,13 @@ The sieving and polynomial selection run as workunits of cado-nfs.py's
 server, done by cado-nfs-client.py processes on any number of nodes:
 
     cado-nfs.py --server -t <threads of a sieving node> <N> server.whitelist=<nodes' network>
-    # on each node, several clients (the server prints --server and --certsha1):
+    # on each node (the server prints --server and --certsha1):
+    # one dedicated persistent GPU sieving client per GPU (--gpu_sieve 1 implies --las_persistent 1):
+    cado-nfs-client.py --server=https://<server>:<port> --certsha1=<sha1> --gpu_sieve 1
+    # regular clients for polynomial selection (blocked from sieving once --gpu_sieve connects):
     cado-nfs-client.py --server=https://<server>:<port> --certsha1=<sha1>
+    # optional CPU sieving clients on the cores left idle by the GPU sievers:
+    cado-nfs-client.py --server=https://<server>:<port> --certsha1=<sha1> --sieve_cpu_threads 8
 
 - With the GPU siever, each las takes a GPU's share of the node
   (`tasks.sieve.las.threads`, from `-t` and the number of GPUs, see
@@ -161,9 +166,15 @@ server, done by cado-nfs-client.py processes on any number of nodes:
   Open MPI start the second over ssh, which has no keys here (a CPU-only
   run fails the same way), so a real multi-node run is still to be done.
 
-Tested on one machine: a c75 with `--server` and four clients posing as
-two nodes of 1 GPU each (`CADO_CLIENT_HOST`, `CADO_CLIENT_NGPU`, test
-only): two sieving workunits at a time, at most one per "node" (the old
-limit allowed one in all), factors correct; the server's assignment
-checked directly with a node of 2 GPUs, one of 1 and an old client. Not
-tested on real nodes.
+Tested on one machine: a c74 with `--server`, `CADO_LAS_NGPU=2`,
+`tasks.sieve.las.threads=gpu-auto`, and 10 clients posing as two 2-GPU nodes
+(`hostA` and `hostB` via `CADO_CLIENT_HOST`, `CADO_CLIENT_NGPU=2`,
+`CADO_GPU_SIMULATE_NDEV=2`: two `--gpu_sieve 1` clients, two regular clients,
+and one `--sieve_cpu_threads 2` client per host): regular clients ran
+polynomial selection and received 0 sieving workunits, all four dedicated GPU
+clients kept a single persistent `las -wu-stream` alive across 7–9 workunits
+each (6–8 reused ranges per process), up to 2 GPU clients ran concurrently per
+host (4 across both hosts), and exact factors were recovered. Also unit-tested
+`WuAccess.assign()` (per-host GPU cap, prefetch cap, dropped-WU filtering for
+regular and GPU clients) and `Cado_NFS_toplevel` with an explicit parameter
+file plus `tasks.sieve.las.threads=gpu-auto`. Not tested on real nodes.
