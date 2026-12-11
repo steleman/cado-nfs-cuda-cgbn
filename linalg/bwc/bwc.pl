@@ -255,8 +255,9 @@ my $nnodes = 0;
 # shared out over the GPUs as above. mksol_split=<k> runs k such processes
 # regardless (on one GPU they share it: testing); mksol_split=0 never.
 #
-# lingen_gpu=auto|0|1, lingen_gpu_basecase=auto|0|1,
-# lingen_gpu_basecase_m=auto|0|1, lingen_gpu_check=0|1,
+# lingen_gpu=auto|0|1, lingen_gpu_ntt2d=auto|0|1, lingen_gpu_basecase=auto|0|1,
+# lingen_gpu_basecase_m=auto|0|1, lingen_gpu_basecase_bp=auto|0|1,
+# lingen_gpu_ple=auto|0|1, lingen_gpu_check=0|1,
 # lingen_gpu_verbose=0|1, lingen_gpu_device=<n> go to lingen only (see
 # lingen_b64 --help); a CADO_LINGEN_GPU* variable in the environment
 # takes precedence over the corresponding one.

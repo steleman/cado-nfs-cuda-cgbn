@@ -1402,8 +1402,11 @@ class BWC(Program):
                  # lingen GPU switches, passed to lingen by bwc.pl:
                  # auto|0|1 (lingen_gpu=1: stop without a usable GPU)
                  lingen_gpu: ParameterEq() = None,
+                 lingen_gpu_ntt2d: ParameterEq() = None,
                  lingen_gpu_basecase: ParameterEq() = None,
                  lingen_gpu_basecase_m: ParameterEq() = None,
+                 lingen_gpu_basecase_bp: ParameterEq() = None,
+                 lingen_gpu_ple: ParameterEq() = None,
                  # 0|1, 0|1, device number
                  lingen_gpu_check: ParameterEq() = None,
                  lingen_gpu_verbose: ParameterEq() = None,

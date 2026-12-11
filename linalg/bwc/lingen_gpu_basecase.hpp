@@ -61,4 +61,11 @@ bool lingen_gpu_bc_get_range(lingen_gpu_bc *, int seg, unsigned int k0, unsigned
 /* waits for the queued steps; len = 1 + the highest non-zero coefficient of pi */
 bool lingen_gpu_bc_pi_length(lingen_gpu_bc *, unsigned int & len);
 
+/* GPU PLE factorization of a b x m GF(2) matrix E_t (bpack layout) with row
+ * priorities delta[0..b-1], bit-exact to bpack_view<uint64_t>::ple(delta).
+ * Overwrites E_t in place with L\U and writes the npivs pivot row indices to
+ * pivs_out[0..npivs-1]. Returns false if GPU resources are unavailable. */
+bool lingen_gpu_bc_ple(lingen_gpu_bc *, uint64_t * Et_cells, const unsigned int * delta,
+                       unsigned int * pivs_out, unsigned int & npivs);
+
 #endif	/* CADO_LINGEN_GPU_BASECASE_HPP */

@@ -66,12 +66,24 @@ static lingen_gpu_switch const lingen_gpu_switches[] = {
         "GPU use in lingen_b64, all parts: auto (default: the GPU where it"
         " pays), 0 (none), 1 (required: stop if there is no usable GPU)."
         " Env: CADO_LINGEN_GPU", true, false },
+    { "lingen_gpu_ntt2d", "CADO_LINGEN_GPU_NTT2D",
+        "4-step 2D GPU NTT for long products (N > 2^14 up to 2^24): auto"
+        " (default: on), 0 (1D shared-memory <= 2^14 only), 1 (on)."
+        " Env: CADO_LINGEN_GPU_NTT2D", true, false },
     { "lingen_gpu_basecase", "CADO_LINGEN_GPU_BASECASE",
         "GPU basecase (quadratic part) of lingen_b64: auto (default), 0, 1."
         " Env: CADO_LINGEN_GPU_BASECASE", true, false },
     { "lingen_gpu_basecase_m", "CADO_LINGEN_GPU_BASECASE_M",
         "with the GPU basecase, build M on the GPU: auto (default), 0, 1."
         " Env: CADO_LINGEN_GPU_BASECASE_M", true, false },
+    { "lingen_gpu_basecase_bp", "CADO_LINGEN_GPU_BASECASE_BP",
+        "with the GPU basecase, use the bit-packed 4-bit M4RI path for"
+        " m+n <= 512: auto (default: on), 0 (INT8 tensor cores), 1 (on)."
+        " Env: CADO_LINGEN_GPU_BASECASE_BP", true, false },
+    { "lingen_gpu_ple", "CADO_LINGEN_GPU_PLE",
+        "GPU PLE factorization in the basecase of lingen_b64: auto (default:"
+        " CPU PLE overlapped with GPU GEMMs), 0 (CPU), 1 (GPU PLE on its own"
+        " stream). Env: CADO_LINGEN_GPU_PLE", true, false },
     { "lingen_gpu_check", "CADO_LINGEN_GPU_CHECK",
         "1: redo every GPU computation of lingen_b64 on the CPU and stop on"
         " a difference (slow). Env: CADO_LINGEN_GPU_CHECK", false, false },

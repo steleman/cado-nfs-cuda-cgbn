@@ -1,8 +1,22 @@
 /* Device side of lingen's binary basecase (see lingen_gpu_basecase.hpp).
  *
- * pi (b rows x DX*b columns) and E (b rows x L*m columns) live on the GPU as 0/1 bytes, row-major, coefficient k of
- * a segment in columns [k*w, (k+1)*w). A step's M [X_0 | X_1 | ...] over GF(2) is the INT8 GEMM of the 0/1 bytes
- * (INT32 accumulation, at most b per sum) reduced mod 2. */
+ * Two execution paths depending on b = m + n:
+ *   - b <= 512 (fast bit-packed 4-bit M4RI path):
+ *     pi (DX x bb x b uint64_t, column-major by 64-bit column) and E (L x mb x b uint64_t)
+ *     stay bit-packed (1 bit/entry, double-buffered) in L2 cache (~2.7 MB total at b=256).
+ *     Each step t is just 3 tiny fused kernels with zero cuBLAS launches and zero byte
+ *     pack/unpack:
+ *       1. bc_k_build_M_bp: 1 block inverts L_top, computes L_bot * L_top^-1, and permutes
+ *          columns by sigma^-1 into bit-packed M (b x bb uint64_t).
+ *       2. bc_k_enext_bp: computes E_{t+1} after the step directly into bpack dEn via
+ *          4-bit M4RI in shared memory, followed by async D2H + ev_next.
+ *       3. bc_k_apply_shift_bp: applies M to all active pi_0..pi_{u-1} and E_{t+1}..E_{L-1}
+ *          with fused row-shift into double-buffered pi_nxt / E_nxt.
+ *   - b > 512 (INT8 tensor-core path for large m+n = 1024..4096):
+ *     pi and E live as 0/1 int8_t bytes and use cublasGemmEx (INT8->INT32) for the large
+ *     M * [pi | E] products. For m <= 512 (b <= 1024), L_top^-1 + L_bot*T_top + permute
+ *     still uses the single-block bit-packed solver instead of 2*log2(m) tiny GEMMs.
+ */
 
 #include "cado.h" // IWYU pragma: keep
 
@@ -11,6 +25,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -19,13 +34,21 @@
 
 struct lingen_gpu_bc {
     unsigned int b, m, L, DX;
+    bool bitpacked = false;     /* true when b <= 512 */
+    /* Bit-packed double-buffered path (b <= 512) */
+    uint64_t * pi_bp[2] = {nullptr, nullptr};  /* DX * bb * b uint64_t */
+    uint64_t * E_bp[2]  = {nullptr, nullptr};  /* L * mb * b uint64_t */
+    uint64_t * M_bp     = nullptr;             /* b * bb uint64_t */
+    int pi_cur = 0, E_cur = 0;
+    unsigned int last_u = 1;
+    /* INT8 tensor-core path (b > 512) */
     int8_t * pi = nullptr;      /* b x DX*b */
     int8_t * E = nullptr;       /* b x L*m */
     int8_t * M = nullptr;       /* b x b */
     int32_t * Y = nullptr;      /* b x max(DX*b, L*m) */
     uint64_t * cells = nullptr; /* staging, b*b bits */
     int * flag = nullptr;
-    cublasHandle_t h;
+    cublasHandle_t h = nullptr;
     /* the pipelined step */
     cudaStream_t st = nullptr;
     cudaEvent_t ev_next = nullptr;
@@ -44,9 +67,267 @@ struct lingen_gpu_bc {
     unsigned int capL = 0, capDX = 0;
     uint64_t * dbulk = nullptr;
     size_t bulk_bytes = 0;
+    /* single-DMA step staging buffer: [Lcells (b*m/8) | Et_post (b*m/8) | sigma_inv (b*4)] */
+    uint8_t * hStep = nullptr;
+    uint8_t * dStep = nullptr;
+    size_t step_off_Et = 0, step_off_Si = 0, step_bytes = 0;
+    /* GPU PLE state (allocated lazily on first lingen_gpu_bc_ple call) */
+    cudaStream_t st_ple = nullptr;
+    uint64_t * dPleE = nullptr;
+    uint32_t * dPlePrio = nullptr, * dPleD2P = nullptr, * dPleW = nullptr;
+    uint32_t * dPleSteps = nullptr, * dPlePivs = nullptr;
+    void * dPleState = nullptr;
+    void * hPleState = nullptr;
+    uint32_t * hPlePivs = nullptr;
+    uint64_t * hPleE = nullptr;
+    uint32_t * hPleInit = nullptr; /* [prio(b) | d2p(b) | w(b)] */
+    uint32_t * dPleInit = nullptr;
+    bool ple_ready = false;
 };
 
-/* dst rows r < ps <- E coefficient t rows (bytes), the others stay (E_{t+1} after the shift) */
+/* ================================================================== bit-packed 4-bit M4RI kernels (b <= 512) */
+
+/* Convert bpack cells (nk coefficients of b x (nw*64) bits) -> column-major X[(k0+kk)*nw + bj][r] */
+__global__ void bc_k_bpack_to_bp(uint64_t * X, unsigned int k0, unsigned int nk, unsigned int b, unsigned int nw,
+                                 const uint64_t * cells)
+{
+    unsigned int bb = b >> 6;
+    size_t tot = (size_t) nk * nw * b;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot) return;
+    unsigned int r = (unsigned int) (idx % b);
+    size_t col = idx / b;
+    unsigned int bj = (unsigned int) (col % nw);
+    unsigned int kk = (unsigned int) (col / nw);
+    unsigned int bi = r >> 6, ri = r & 63u;
+    size_t cidx = ((size_t) kk * bb * nw + (size_t) bi * nw + bj) * 64u + ri;
+    X[((size_t) (k0 + kk) * nw + bj) * b + r] = cells[cidx];
+}
+
+/* Convert column-major X[(k0+kk)*nw + bj][r] -> bpack cells */
+__global__ void bc_k_bp_to_bpack(uint64_t * cells, const uint64_t * X, unsigned int k0, unsigned int nk,
+                                 unsigned int b, unsigned int nw)
+{
+    unsigned int bb = b >> 6;
+    size_t tot = (size_t) nk * nw * b;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot) return;
+    unsigned int r = (unsigned int) (idx % b);
+    size_t col = idx / b;
+    unsigned int bj = (unsigned int) (col % nw);
+    unsigned int kk = (unsigned int) (col / nw);
+    unsigned int bi = r >> 6, ri = r & 63u;
+    size_t cidx = ((size_t) kk * bb * nw + (size_t) bi * nw + bj) * 64u + ri;
+    cells[cidx] = X[((size_t) (k0 + kk) * nw + bj) * b + r];
+}
+
+/* Convert bpack Mcells (b x b) -> row-major bit-packed M_bp[r * bb + bj] */
+__global__ void bc_k_Mcells_to_bp(uint64_t * M_bp, const uint64_t * Mcells, unsigned int b)
+{
+    unsigned int bb = b >> 6;
+    size_t tot = (size_t) b * bb;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot) return;
+    unsigned int r = (unsigned int) (idx / bb);
+    unsigned int bj = (unsigned int) (idx % bb);
+    M_bp[idx] = Mcells[((size_t) (r >> 6) * bb + bj) * 64u + (r & 63u)];
+}
+
+/* Convert row-major bit-packed M_bp[r * bb + bj] -> bpack Mcells (for checks) */
+__global__ void bc_k_Mbp_to_cells(uint64_t * Mcells, const uint64_t * M_bp, unsigned int b)
+{
+    unsigned int bb = b >> 6;
+    size_t tot = (size_t) b * bb;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot) return;
+    unsigned int r = (unsigned int) (idx / bb);
+    unsigned int bj = (unsigned int) (idx % bb);
+    Mcells[((size_t) (r >> 6) * bb + bj) * 64u + (r & 63u)] = M_bp[idx];
+}
+
+/* Single-block fused solver for b <= 1024, m <= 512 (1 thread per row i = 0..b-1):
+ *   1. Reads L (b x m bpack) into registers.
+ *   2. Computes T_top = L_top^-1 AND T_bot = L_bot * T_top in ONE O(m) loop (L is read-only!).
+ *   3. Permutes columns by sigma^-1: M[i][k] = Tfull[i][sinv[k]].
+ *   4. Writes bit-packed M_bp[i * bb + bw] (and optionally byte-expanded M_bytes if non-null). */
+__global__ void bc_k_build_M_bp(uint64_t * M_bp, int8_t * M_bytes, const uint64_t * dL, const uint32_t * sinv,
+                                unsigned int b, unsigned int m)
+{
+    __shared__ uint64_t piv[8];
+    __shared__ uint32_t s_sinv[1024];
+    unsigned int i = threadIdx.x;
+    if (i >= b) return;
+    s_sinv[i] = sinv[i];
+
+    unsigned int mb = m >> 6;
+    unsigned int bb = b >> 6;
+    unsigned int bi = i >> 6, ri = i & 63u;
+
+    uint64_t lv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t tv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (unsigned int w = 0 ; w < mb ; w++) {
+        uint64_t v = dL[((size_t) bi * mb + w) * 64u + ri];
+        if (i < m) {
+            unsigned int c0 = w << 6;
+            if (c0 >= i) v = 0ULL;
+            else if (c0 + 64u > i) v &= (1ULL << (i - c0)) - 1ULL;
+        }
+        lv[w] = v;
+    }
+    if (i < m) tv[i >> 6] = 1ULL << (i & 63u);
+
+    __syncthreads();
+    for (unsigned int j = 0 ; j < m ; j++) {
+        if (i == j) {
+            for (unsigned int w = 0 ; w < mb ; w++) piv[w] = tv[w];
+        }
+        __syncthreads();
+        if (i > j && ((lv[j >> 6] >> (j & 63u)) & 1ULL)) {
+            for (unsigned int w = 0 ; w < mb ; w++) tv[w] ^= piv[w];
+        }
+        __syncthreads();
+    }
+
+    /* Assemble row i of M[i][k] = Tfull[i][s_sinv[k]] */
+    for (unsigned int bw = 0 ; bw < bb ; bw++) {
+        uint64_t mw = 0ULL;
+        unsigned int k0 = bw << 6;
+        for (unsigned int bit = 0 ; bit < 64u ; bit++) {
+            unsigned int c = s_sinv[k0 + bit];
+            uint64_t v = (c < m) ? ((tv[c >> 6] >> (c & 63u)) & 1ULL) : (uint64_t) (c == i);
+            mw |= v << bit;
+            if (M_bytes) M_bytes[(size_t) i * b + k0 + bit] = (int8_t) v;
+        }
+        if (M_bp) M_bp[(size_t) i * bb + bw] = mw;
+    }
+}
+
+/* Helper: load 1 uint64_t column (b rows) into 4-bit M4RI tables T[b/4][16] in shared memory,
+ * and evaluate row r of (M_bp * col) over GF(2). Requires blockDim.x == b (b <= 512). */
+__device__ __forceinline__ uint64_t m4ri_col_mul(const uint64_t * M_bp, const uint64_t * shX,
+                                                 uint64_t * shT, unsigned int b, unsigned int r)
+{
+    /* Build 16-entry XOR table for each 4-row group in parallel across all b threads
+     * (4 threads per group: sub = 0..3 fills entries 4*sub .. 4*sub+3) */
+    unsigned int g = r >> 2;
+    unsigned int sub = r & 3u;
+    uint64_t a0 = shX[g * 4u + 0u];
+    uint64_t a1 = shX[g * 4u + 1u];
+    uint64_t a2 = shX[g * 4u + 2u];
+    uint64_t a3 = shX[g * 4u + 3u];
+    uint64_t base = ((sub & 1u) ? a2 : 0ULL) ^ ((sub & 2u) ? a3 : 0ULL);
+    uint64_t * tg = shT + (size_t) g * 16u + (size_t) sub * 4u;
+    tg[0] = base;
+    tg[1] = base ^ a0;
+    tg[2] = base ^ a1;
+    tg[3] = base ^ a0 ^ a1;
+    __syncthreads();
+
+    unsigned int bb = b >> 6;
+    const uint64_t * mrow = M_bp + (size_t) r * bb;
+    uint64_t acc = 0ULL;
+    for (unsigned int w = 0 ; w < bb ; w++) {
+        uint64_t mw = mrow[w];
+        unsigned int g0 = w << 4;
+#pragma unroll
+        for (unsigned int nib = 0 ; nib < 16u ; nib++) {
+            acc ^= shT[((size_t) (g0 + nib) << 4) | ((mw >> (nib * 4u)) & 15u)];
+        }
+    }
+    return acc;
+}
+
+/* Compute E_{t+1} after step t directly into bpack dEn:
+ *   r < ps  -> row r of Et_post (dEt, bpack)
+ *   r >= ps -> row r of M * E_cur[t + 1] (4-bit M4RI)
+ * Grid: mb blocks of b threads. Shared mem: (b + (b/4)*16) * 8 = 5 * b * 8 bytes (10 KB at b=256). */
+__global__ void bc_k_enext_bp(uint64_t * dEn, const uint64_t * M_bp, const uint64_t * E_cur,
+                              const uint64_t * dEt, unsigned int b, unsigned int mb,
+                              unsigned int t, unsigned int ps)
+{
+    extern __shared__ uint64_t shm[];
+    uint64_t * shX = shm;
+    uint64_t * shT = shm + b;
+    unsigned int bj = blockIdx.x;
+    unsigned int r = threadIdx.x;
+    shX[r] = E_cur[((size_t) (t + 1u) * mb + bj) * b + r];
+    __syncthreads();
+    uint64_t val = m4ri_col_mul(M_bp, shX, shT, b, r);
+    unsigned int bi = r >> 6, ri = r & 63u;
+    size_t cidx = ((size_t) bi * mb + bj) * 64u + ri;
+    if (r < ps) val = dEt[cidx];
+    dEn[cidx] = val;
+}
+
+/* Fused M * [pi_0..pi_{u-1} | E_{t+1}..E_{L-1}] + row shift + shift_fix in ONE kernel launch!
+ * Grid: (u * bb + nE * mb) blocks of b threads, where nE = (t + 1 < L) ? (L - t - 1) : 0. */
+__global__ void bc_k_apply_shift_bp(uint64_t * pi_nxt, const uint64_t * pi_cur,
+                                    uint64_t * E_nxt, const uint64_t * E_cur,
+                                    const uint64_t * M_bp, const uint64_t * dEt,
+                                    unsigned int b, unsigned int bb, unsigned int mb,
+                                    unsigned int u, unsigned int DX, unsigned int t, unsigned int L,
+                                    unsigned int ps)
+{
+    extern __shared__ uint64_t shm[];
+    uint64_t * shX = shm;
+    uint64_t * shT = shm + b;
+    unsigned int r = threadIdx.x;
+    unsigned int npi_blks = u * bb;
+    unsigned int blk = blockIdx.x;
+
+    if (blk < npi_blks) {
+        unsigned int d = blk / bb;
+        unsigned int bj = blk % bb;
+        shX[r] = pi_cur[((size_t) d * bb + bj) * b + r];
+        __syncthreads();
+        uint64_t val = m4ri_col_mul(M_bp, shX, shT, b, r);
+        if (r < ps) {
+            if (d + 1u < DX) pi_nxt[((size_t) (d + 1u) * bb + bj) * b + r] = val;
+            if (d == 0u)     pi_nxt[(size_t) bj * b + r] = 0ULL;
+        } else {
+            pi_nxt[((size_t) d * bb + bj) * b + r] = val;
+            /* Clear newly exposed upper-row slice at coefficient u (double-buffer hygiene) */
+            if (ps && d + 1u == u && u < DX) pi_nxt[((size_t) u * bb + bj) * b + r] = 0ULL;
+        }
+    } else {
+        unsigned int eblk = blk - npi_blks;
+        unsigned int d = t + 1u + eblk / mb;
+        unsigned int bj = eblk % mb;
+        shX[r] = E_cur[((size_t) d * mb + bj) * b + r];
+        __syncthreads();
+        uint64_t val = m4ri_col_mul(M_bp, shX, shT, b, r);
+        if (r < ps) {
+            if (d + 1u < L) E_nxt[((size_t) (d + 1u) * mb + bj) * b + r] = val;
+            if (d == t + 1u) {
+                unsigned int bi = r >> 6, ri = r & 63u;
+                E_nxt[((size_t) (t + 1u) * mb + bj) * b + r] = dEt[((size_t) bi * mb + bj) * 64u + ri];
+            }
+        } else {
+            E_nxt[((size_t) d * mb + bj) * b + r] = val;
+        }
+    }
+}
+
+/* Highest non-zero coefficient k < u_lim of bit-packed pi_cur */
+__global__ void bc_k_highest_bp(int * hi, const uint64_t * pi_cur, unsigned int b, unsigned int bb, unsigned int u_lim)
+{
+    size_t per = (size_t) bb * b;
+    size_t tot = (size_t) u_lim * per;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tot) return;
+    if (pi_cur[idx]) atomicMax(hi, (int) (idx / per));
+}
+
+__global__ void bc_k_nonzero_bp(int * flag, const uint64_t * pi_cur, unsigned int k, unsigned int b, unsigned int bb)
+{
+    size_t per = (size_t) bb * b;
+    size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= per) return;
+    if (pi_cur[(size_t) k * per + idx]) *flag = 1;
+}
+
+/* ================================================================== INT8 tensor-core kernels (b > 512) */
+
 __global__ void bc_k_merge_rows(int8_t * dst, const int8_t * E, size_t ldE, size_t col_t, unsigned int m, unsigned int ps)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -56,8 +337,6 @@ __global__ void bc_k_merge_rows(int8_t * dst, const int8_t * E, size_t ldE, size
     dst[r * m + c] = E[r * ldE + col_t + c];
 }
 
-/* from L (b x m bytes, as extract_LU made it: unit diagonal, strictly lower part): N = L_top - I (strictly lower part,
- * m x m) and T = I + N */
 __global__ void bc_k_N_init(int8_t * N, int8_t * T, const int8_t * L, unsigned int m)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -68,7 +347,6 @@ __global__ void bc_k_N_init(int8_t * N, int8_t * T, const int8_t * L, unsigned i
     T[idx] = v | (i == j);
 }
 
-/* dst = (Y & 1) ^ add (m x m), or (Y & 1) if add is null */
 __global__ void bc_k_par_add(int8_t * dst, const int32_t * Y, const int8_t * add, size_t n)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -78,7 +356,6 @@ __global__ void bc_k_par_add(int8_t * dst, const int32_t * Y, const int8_t * add
     dst[idx] = v;
 }
 
-/* Tfull (b x b) = [[T_top, 0], [T_bot, I]], T_top m x m, T_bot (b-m) x m in Y (int32 parity) */
 __global__ void bc_k_Tfull(int8_t * Tf, const int8_t * Ttop, const int32_t * Ybot, unsigned int b, unsigned int m)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -91,7 +368,6 @@ __global__ void bc_k_Tfull(int8_t * Tf, const int8_t * Ttop, const int32_t * Ybo
     Tf[idx] = v;
 }
 
-/* M[i][k] = T[i][sinv[k]] */
 __global__ void bc_k_perm_cols(int8_t * M, const int8_t * T, const uint32_t * sinv, unsigned int b)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -100,7 +376,6 @@ __global__ void bc_k_perm_cols(int8_t * M, const int8_t * T, const uint32_t * si
     M[idx] = T[(size_t) i * b + sinv[k]];
 }
 
-/* highest coefficient k < DX of pi with a non-zero byte, into *hi (atomicMax), -1 if none */
 __global__ void bc_k_highest(int * hi, const int8_t * pi, size_t ld, unsigned int b, unsigned int DX)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -109,8 +384,6 @@ __global__ void bc_k_highest(int * hi, const int8_t * pi, size_t ld, unsigned in
     if (pi[(idx / ((size_t) DX * b)) * ld + idx % ((size_t) DX * b)]) atomicMax(hi, (int) ((idx % ((size_t) DX * b)) / b));
 }
 
-/* expand nk coefficients of bpack cells (b rows x w columns each) into dst rows (row stride ld bytes), columns from
- * col0 + kk*w */
 __global__ void bc_k_expand(int8_t * dst, size_t ld, size_t col0, unsigned int b, unsigned int w, unsigned int nk,
                             const uint64_t * cells)
 {
@@ -123,12 +396,11 @@ __global__ void bc_k_expand(int8_t * dst, size_t ld, size_t col0, unsigned int b
     dst[(size_t) r * ld + col0 + (size_t) kk * w + c] = (cell[r % 64] >> (c % 64)) & 1;
 }
 
-/* pack columns [col0, col0 + w) of the b rows into bpack cells */
 __global__ void bc_k_pack(uint64_t * cells, const int8_t * src, size_t ld, size_t col0, unsigned int b, unsigned int w)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int nbw = w / 64;
-    size_t tot = (size_t) b * nbw;            /* one thread per (row, 64-column word) */
+    size_t tot = (size_t) b * nbw;
     if (idx >= tot) return;
     unsigned int r = idx / nbw, bj = idx % nbw;
     const int8_t * s = src + (size_t) r * ld + col0 + (size_t) bj * 64;
@@ -137,7 +409,6 @@ __global__ void bc_k_pack(uint64_t * cells, const int8_t * src, size_t ld, size_
     cells[((size_t) (r / 64) * nbw + bj) * 64 + r % 64] = x;
 }
 
-/* pack nk consecutive coefficients (width w, from column col0) into bpack cells, coefficient after coefficient */
 __global__ void bc_k_pack_n(uint64_t * cells, const int8_t * src, size_t ld, size_t col0, unsigned int b, unsigned int w,
                             unsigned int nk)
 {
@@ -154,7 +425,6 @@ __global__ void bc_k_pack_n(uint64_t * cells, const int8_t * src, size_t ld, siz
     cells[(size_t) kk * (b / 64) * nbw * 64 + ((size_t) (r / 64) * nbw + bj) * 64 + r % 64] = x;
 }
 
-/* dst[r][col0 + c] = Y[r][c] & 1, c < n */
 __global__ void bc_k_parity(int8_t * dst, size_t ld, size_t col0, const int32_t * Y, unsigned int b, size_t n)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -164,8 +434,6 @@ __global__ void bc_k_parity(int8_t * dst, size_t ld, size_t col0, const int32_t 
     dst[r * ld + col0 + c] = (int8_t) (Y[idx] & 1);
 }
 
-/* The GEMM writeback and the shift in one pass: dst[r][col0 + c + (r < ps ? w : 0)] = Y[r][c] & 1, c < n, writes at
- * or past colmax dropped. Four columns a thread (n, ld, col0 and w are multiples of 64). */
 __global__ void bc_k_parity_shift(int8_t * dst, size_t ld, size_t col0, const int32_t * Y, unsigned int b, size_t n,
                                   unsigned int w, unsigned int ps, size_t colmax)
 {
@@ -180,7 +448,6 @@ __global__ void bc_k_parity_shift(int8_t * dst, size_t ld, size_t col0, const in
     *reinterpret_cast<char4 *>(dst + r * ld + col) = v;
 }
 
-/* rows r < ps after the fused shift: pi_0 <- 0; E_{t+1} <- E_t, E_t <- 0 (E_{t+1} only if have_next) */
 __global__ void bc_k_shift_fix(int8_t * pi, size_t ldP, unsigned int b, int8_t * E, size_t ldE, unsigned int m,
                                unsigned int t, unsigned int ps, int have_next)
 {
@@ -196,7 +463,6 @@ __global__ void bc_k_shift_fix(int8_t * pi, size_t ldP, unsigned int b, int8_t *
     }
 }
 
-/* rows r < ps of a segment of width w: X_{d+1} <- X_d for d in [dlo, dhi) going down, X_{dlo} <- 0 */
 __global__ void bc_k_shift(int8_t * X, size_t ld, unsigned int w, unsigned int ps, unsigned int dlo, unsigned int dhi)
 {
     size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -217,6 +483,8 @@ __global__ void bc_k_nonzero(int * flag, const int8_t * X, size_t ld, size_t col
     if (X[(idx / w) * ld + col0 + idx % w]) *flag = 1;
 }
 
+/* ================================================================== lifecycle & interface */
+
 static inline unsigned int nblk(size_t n) { return (unsigned int) ((n + 255) / 256); }
 
 static void bc_free(lingen_gpu_bc * g);
@@ -232,45 +500,63 @@ static lingen_gpu_bc * bc_alloc(unsigned int b, unsigned int m, unsigned int L, 
     if (b % 64 || m % 64) return nullptr;
     auto * g = new lingen_gpu_bc;
     g->b = b; g->m = m; g->L = L; g->DX = DX;
-    size_t wmax = std::max((size_t) DX * b, (size_t) L * m);
-    bool ok = cudaMalloc(&g->pi, (size_t) b * DX * b) == cudaSuccess
-           && cudaMalloc(&g->E, (size_t) b * L * m) == cudaSuccess
-           && cudaMalloc(&g->M, (size_t) b * b) == cudaSuccess
-           && cudaMalloc(&g->Y, (size_t) b * wmax * 4) == cudaSuccess
-           && cudaMalloc(&g->cells, (size_t) b * b / 8) == cudaSuccess
-           && cudaMalloc(&g->flag, sizeof(int)) == cudaSuccess
-           && cublasCreate(&g->h) == CUBLAS_STATUS_SUCCESS
-           && cudaStreamCreateWithFlags(&g->st, cudaStreamNonBlocking) == cudaSuccess
-           && cudaEventCreateWithFlags(&g->ev_next, cudaEventDisableTiming) == cudaSuccess
-           && cudaMallocHost(&g->hM, (size_t) b * b / 8) == cudaSuccess
-           && cudaMallocHost(&g->hEt, (size_t) b * m / 8) == cudaSuccess
-           && cudaMallocHost(&g->hEn, (size_t) b * m / 8) == cudaSuccess
-           && cudaMalloc(&g->dM, (size_t) b * b / 8) == cudaSuccess
-           && cudaMalloc(&g->dEt, (size_t) b * m / 8) == cudaSuccess
-           && cudaMalloc(&g->dEn, (size_t) b * m / 8) == cudaSuccess
-           && cudaMalloc(&g->En, (size_t) b * m) == cudaSuccess
-           && cudaMalloc(&g->Yn, (size_t) b * m * 4) == cudaSuccess
-           && cublasSetStream(g->h, g->st) == CUBLAS_STATUS_SUCCESS
-           && cudaMallocHost(&g->hL, (size_t) b * m / 8) == cudaSuccess
-           && cudaMallocHost(&g->hSi, (size_t) b * 4) == cudaSuccess
-           && cudaMalloc(&g->dL, (size_t) b * m / 8) == cudaSuccess
-           && cudaMalloc(&g->dSi, (size_t) b * 4) == cudaSuccess
-           && cudaMalloc(&g->Lb, (size_t) b * m) == cudaSuccess
-           && cudaMalloc(&g->Ta, (size_t) m * m) == cudaSuccess
-           && cudaMalloc(&g->Tb, (size_t) m * m) == cudaSuccess
-           && cudaMalloc(&g->Na, (size_t) m * m) == cudaSuccess
-           && cudaMalloc(&g->Nb, (size_t) m * m) == cudaSuccess
-           && cudaMalloc(&g->Tfull, (size_t) b * b) == cudaSuccess
-           && cudaMalloc(&g->Ym, (size_t) b * m * 4) == cudaSuccess;
+    {
+        const char * bp_env = getenv("CADO_LINGEN_GPU_BASECASE_BP");
+        bool want_bp = !(bp_env && *bp_env && atoi(bp_env) == 0);
+        g->bitpacked = want_bp && (b <= 512 && m <= 512);
+    }
     g->capL = L; g->capDX = DX;
     g->bulk_bytes = std::max((size_t) L * b * m, (size_t) DX * b * b) / 8;
-    ok = ok && cudaMalloc(&g->dbulk, g->bulk_bytes) == cudaSuccess;
+    size_t bm_bytes = (size_t) b * m / 8;
+    g->step_off_Et = bm_bytes;
+    g->step_off_Si = 2 * bm_bytes;
+    g->step_bytes  = 2 * bm_bytes + (size_t) b * 4;
+
+    bool ok = cudaStreamCreateWithFlags(&g->st, cudaStreamNonBlocking) == cudaSuccess
+           && cudaEventCreateWithFlags(&g->ev_next, cudaEventDisableTiming) == cudaSuccess
+           && cudaMalloc(&g->cells, (size_t) b * b / 8) == cudaSuccess
+           && cudaMalloc(&g->flag, sizeof(int)) == cudaSuccess
+           && cudaMallocHost(&g->hM, (size_t) b * b / 8) == cudaSuccess
+           && cudaMallocHost(&g->hEt, bm_bytes) == cudaSuccess
+           && cudaMallocHost(&g->hEn, bm_bytes) == cudaSuccess
+           && cudaMalloc(&g->dM, (size_t) b * b / 8) == cudaSuccess
+           && cudaMalloc(&g->dEt, bm_bytes) == cudaSuccess
+           && cudaMalloc(&g->dEn, bm_bytes) == cudaSuccess
+           && cudaMallocHost(&g->hStep, g->step_bytes) == cudaSuccess
+           && cudaMalloc(&g->dStep, g->step_bytes) == cudaSuccess
+           && cudaMalloc(&g->dbulk, g->bulk_bytes) == cudaSuccess;
+
+    if (g->bitpacked) {
+        size_t pi_bytes = (size_t) DX * (b >> 6) * b * 8;
+        size_t E_bytes  = (size_t) L * (m >> 6) * b * 8;
+        size_t M_bytes  = (size_t) b * (b >> 6) * 8;
+        ok = ok && cudaMalloc(&g->pi_bp[0], pi_bytes) == cudaSuccess
+                && cudaMalloc(&g->pi_bp[1], pi_bytes) == cudaSuccess
+                && cudaMalloc(&g->E_bp[0], E_bytes) == cudaSuccess
+                && cudaMalloc(&g->E_bp[1], E_bytes) == cudaSuccess
+                && cudaMalloc(&g->M_bp, M_bytes) == cudaSuccess;
+    } else {
+        size_t wmax = std::max((size_t) DX * b, (size_t) L * m);
+        ok = ok && cudaMalloc(&g->pi, (size_t) b * DX * b) == cudaSuccess
+                && cudaMalloc(&g->E, (size_t) b * L * m) == cudaSuccess
+                && cudaMalloc(&g->M, (size_t) b * b) == cudaSuccess
+                && cudaMalloc(&g->Y, (size_t) b * wmax * 4) == cudaSuccess
+                && cublasCreate(&g->h) == CUBLAS_STATUS_SUCCESS
+                && cublasSetStream(g->h, g->st) == CUBLAS_STATUS_SUCCESS
+                && cudaMalloc(&g->En, (size_t) b * m) == cudaSuccess
+                && cudaMalloc(&g->Yn, (size_t) b * m * 4) == cudaSuccess
+                && cudaMalloc(&g->Lb, (size_t) b * m) == cudaSuccess
+                && cudaMalloc(&g->Ta, (size_t) m * m) == cudaSuccess
+                && cudaMalloc(&g->Tb, (size_t) m * m) == cudaSuccess
+                && cudaMalloc(&g->Na, (size_t) m * m) == cudaSuccess
+                && cudaMalloc(&g->Nb, (size_t) m * m) == cudaSuccess
+                && cudaMalloc(&g->Tfull, (size_t) b * b) == cudaSuccess
+                && cudaMalloc(&g->Ym, (size_t) b * m * 4) == cudaSuccess;
+    }
     if (!ok) { cudaGetLastError(); bc_free(g); return nullptr; }
     return g;
 }
 
-/* One context is kept between calls (the allocations of pi, E and the GEMM output take longer than a short
- * basecase); it is reused when the dimensions match and L, DX fit. */
 static lingen_gpu_bc * g_cached = nullptr;
 static void bc_release_cached() { bc_free(g_cached); g_cached = nullptr; }
 
@@ -282,13 +568,17 @@ lingen_gpu_bc * lingen_gpu_bc_create(unsigned int b, unsigned int m, unsigned in
     if (!g) {
         static bool registered = false;
         if (!registered) { atexit(bc_release_cached); registered = true; }
-        /* some room, so that the next calls of the same depth fit */
         g = bc_alloc(b, m, L + L / 8, DX + 64);
         if (!g) g = bc_alloc(b, m, L, DX);
         if (!g) return nullptr;
     }
     g->L = L; g->DX = DX;
-    cudaMemsetAsync(g->pi, 0, (size_t) b * DX * b, g->st);
+    g->pi_cur = 0; g->E_cur = 0; g->last_u = 1;
+    if (g->bitpacked) {
+        cudaMemsetAsync(g->pi_bp[0], 0, (size_t) DX * (b >> 6) * b * 8, g->st);
+    } else {
+        cudaMemsetAsync(g->pi, 0, (size_t) b * DX * b, g->st);
+    }
     return g;
 }
 
@@ -304,23 +594,51 @@ static void bc_free(lingen_gpu_bc * g)
 {
     if (!g) return;
     if (g->st) cudaStreamSynchronize(g->st);
+    cudaFree(g->pi_bp[0]); cudaFree(g->pi_bp[1]);
+    cudaFree(g->E_bp[0]); cudaFree(g->E_bp[1]);
+    cudaFree(g->M_bp);
     cudaFree(g->pi); cudaFree(g->E); cudaFree(g->M); cudaFree(g->Y); cudaFree(g->cells); cudaFree(g->flag);
     cudaFree(g->dM); cudaFree(g->dEt); cudaFree(g->dEn); cudaFree(g->En); cudaFree(g->Yn);
     cudaFreeHost(g->hM); cudaFreeHost(g->hEt); cudaFreeHost(g->hEn); cudaFree(g->dbulk);
+    cudaFreeHost(g->hStep); cudaFree(g->dStep);
+    cudaFree(g->dPleE); cudaFree(g->dPleSteps); cudaFree(g->dPlePivs);
+    cudaFree(g->dPleState); cudaFreeHost(g->hPleState); cudaFreeHost(g->hPlePivs);
+    cudaFreeHost(g->hPleE); cudaFreeHost(g->hPleInit); cudaFree(g->dPleInit);
+    if (g->st_ple) cudaStreamDestroy(g->st_ple);
     cudaFreeHost(g->hL); cudaFreeHost(g->hSi); cudaFree(g->dL); cudaFree(g->dSi); cudaFree(g->Lb);
     cudaFree(g->Ta); cudaFree(g->Tb); cudaFree(g->Na); cudaFree(g->Nb); cudaFree(g->Tfull); cudaFree(g->Ym);
     if (g->ev_next) cudaEventDestroy(g->ev_next);
     if (g->st) cudaStreamDestroy(g->st);
-    cublasDestroy(g->h);
+    if (g->h) cublasDestroy(g->h);
     delete g;
 }
 
 bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned int nk, const uint64_t * cells)
 {
     unsigned int w = seg ? g->m : g->b;
+    size_t ncell_words = (size_t) g->b * w / 64;
+    if (g->bitpacked) {
+        unsigned int nw = w >> 6;
+        uint64_t * X = seg ? g->E_bp[g->E_cur] : g->pi_bp[g->pi_cur];
+        size_t bytes = (size_t) nk * ncell_words * 8;
+        if (bytes <= g->bulk_bytes) {
+            if (cudaMemcpyAsync(g->dbulk, cells, bytes, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+            bc_k_bpack_to_bp<<<nblk((size_t) nk * nw * g->b), 256, 0, g->st>>>(X, k0, nk, g->b, nw, g->dbulk);
+            return cudaStreamSynchronize(g->st) == cudaSuccess;
+        }
+        unsigned int per = (unsigned int) std::max<size_t>(1, ((size_t) g->b * g->b / 64) / ncell_words);
+        for (unsigned int k = 0 ; k < nk ; k += per) {
+            unsigned int n = std::min(per, nk - k);
+            if (cudaMemcpyAsync(g->cells, cells + (size_t) k * ncell_words, n * ncell_words * 8,
+                                cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+            bc_k_bpack_to_bp<<<nblk((size_t) n * nw * g->b), 256, 0, g->st>>>(X, k0 + k, n, g->b, nw, g->cells);
+            if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
+
     size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
     int8_t * X = seg ? g->E : g->pi;
-    size_t ncell_words = (size_t) g->b * w / 64;       /* uint64 words per coefficient */
     if ((size_t) nk * ncell_words * 8 <= g->bulk_bytes) {
         if (cudaMemcpyAsync(g->dbulk, cells, (size_t) nk * ncell_words * 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess)
             return false;
@@ -328,7 +646,6 @@ bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned in
         bc_k_expand<<<nblk(tot), 256, 0, g->st>>>(X, ld, (size_t) k0 * w, g->b, w, nk, g->dbulk);
         return cudaStreamSynchronize(g->st) == cudaSuccess;
     }
-    /* in pieces of at most b*b bits through the staging buffer */
     unsigned int per = (unsigned int) std::max<size_t>(1, ((size_t) g->b * g->b / 64) / ncell_words);
     for (unsigned int k = 0 ; k < nk ; k += per) {
         unsigned int n = std::min(per, nk - k);
@@ -336,7 +653,7 @@ bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned in
             return false;
         size_t tot = (size_t) n * g->b * w;
         bc_k_expand<<<nblk(tot), 256, 0, g->st>>>(X, ld, (size_t) (k0 + k) * w, g->b, w, n, g->cells);
-        if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;   /* the host buffer may change */
+        if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
     }
     return cudaGetLastError() == cudaSuccess;
 }
@@ -344,6 +661,13 @@ bool lingen_gpu_bc_load(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned in
 bool lingen_gpu_bc_get(lingen_gpu_bc * g, int seg, unsigned int k, uint64_t * cells)
 {
     unsigned int w = seg ? g->m : g->b;
+    if (g->bitpacked) {
+        unsigned int nw = w >> 6;
+        const uint64_t * X = seg ? g->E_bp[g->E_cur] : g->pi_bp[g->pi_cur];
+        bc_k_bp_to_bpack<<<nblk((size_t) nw * g->b), 256, 0, g->st>>>(g->cells, X, k, 1, g->b, nw);
+        if (cudaMemcpyAsync(cells, g->cells, (size_t) g->b * w / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+        return cudaStreamSynchronize(g->st) == cudaSuccess;
+    }
     size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
     const int8_t * X = seg ? g->E : g->pi;
     size_t tot = (size_t) g->b * (w / 64);
@@ -354,6 +678,24 @@ bool lingen_gpu_bc_get(lingen_gpu_bc * g, int seg, unsigned int k, uint64_t * ce
 
 bool lingen_gpu_bc_apply(lingen_gpu_bc * g, const uint64_t * Mcells, unsigned int t, unsigned int pi_len)
 {
+    if (g->bitpacked) {
+        unsigned int b = g->b, bb = b >> 6, mb = g->m >> 6;
+        if (cudaMemcpyAsync(g->cells, Mcells, (size_t) b * b / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
+        bc_k_Mcells_to_bp<<<nblk((size_t) b * bb), 256, 0, g->st>>>(g->M_bp, g->cells, b);
+        unsigned int nE = t + 1 < g->L ? g->L - t - 1 : 0;
+        unsigned int nblks = pi_len * bb + nE * mb;
+        size_t shm = (size_t) (b + (b >> 2) * 16u) * sizeof(uint64_t);
+        if (nblks) {
+            bc_k_apply_shift_bp<<<nblks, b, shm, g->st>>>(
+                    g->pi_bp[1 - g->pi_cur], g->pi_bp[g->pi_cur],
+                    g->E_bp[1 - g->E_cur], g->E_bp[g->E_cur],
+                    g->M_bp, g->dEt, b, bb, mb, pi_len, g->DX, t, g->L, 0);
+            g->pi_cur = 1 - g->pi_cur;
+            if (nE) g->E_cur = 1 - g->E_cur;
+        }
+        return cudaGetLastError() == cudaSuccess;
+    }
     unsigned int b = g->b;
     if (cudaMemcpyAsync(g->cells, Mcells, (size_t) b * b / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
     if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
@@ -365,7 +707,6 @@ bool lingen_gpu_bc_apply(lingen_gpu_bc * g, const uint64_t * Mcells, unsigned in
     };
     for (auto const & P : parts) {
         if (!P.n) continue;
-        /* row-major Y (b x n) = M (b x b) X (b x n); column-major: Y^T (n x b) = X^T M^T */
         if (cublasGemmEx(g->h, CUBLAS_OP_N, CUBLAS_OP_N, (int) P.n, (int) b, (int) b, &one,
                     P.X + P.col0, CUDA_R_8I, (int) P.ld,
                     g->M, CUDA_R_8I, (int) b,
@@ -380,11 +721,10 @@ bool lingen_gpu_bc_apply(lingen_gpu_bc * g, const uint64_t * Mcells, unsigned in
 bool lingen_gpu_bc_shift(lingen_gpu_bc * g, unsigned int ps, unsigned int t, unsigned int pi_len, int full)
 {
     if (!ps) return true;
+    if (g->bitpacked) return false; /* unused in pipelined path */
     unsigned int b = g->b;
-    /* pi: d from pi_len - full - 1 down to 0 moves up by one; pi_0 <- 0 */
     unsigned int dhi = pi_len - (full ? 1 : 0);
     bc_k_shift<<<nblk((size_t) ps * b), 256, 0, g->st>>>(g->pi, (size_t) g->DX * b, b, ps, 0, dhi);
-    /* E: d from L - 2 down to t moves up by one; E_t <- 0 */
     if (t + 1 < g->L)
         bc_k_shift<<<nblk((size_t) ps * g->m), 256, 0, g->st>>>(g->E, (size_t) g->L * g->m, g->m, ps, t, g->L - 1);
     else
@@ -396,7 +736,11 @@ bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc * g, unsigned int k, bool & nz)
 {
     unsigned int b = g->b;
     cudaMemsetAsync(g->flag, 0, sizeof(int), g->st);
-    bc_k_nonzero<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, (size_t) k * b, b, b);
+    if (g->bitpacked) {
+        bc_k_nonzero_bp<<<nblk((size_t) (b >> 6) * b), 256, 0, g->st>>>(g->flag, g->pi_bp[g->pi_cur], k, b, b >> 6);
+    } else {
+        bc_k_nonzero<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, (size_t) k * b, b, b);
+    }
     int f = 0;
     if (cudaMemcpyAsync(&f, g->flag, sizeof(int), cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
     if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
@@ -406,23 +750,58 @@ bool lingen_gpu_bc_pi_nonzero(lingen_gpu_bc * g, unsigned int k, bool & nz)
 
 static bool bc_step_rest(lingen_gpu_bc * g, unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext);
 
+static bool bc_step_rest_bp(lingen_gpu_bc * g, unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext)
+{
+    (void) full;
+    unsigned int b = g->b, bb = b >> 6, mb = g->m >> 6;
+    bool have_next = t + 1 < g->L;
+    size_t shm = (size_t) (b + (b >> 2) * 16u) * sizeof(uint64_t);
+
+    if (have_next) {
+        bc_k_enext_bp<<<mb, b, shm, g->st>>>(g->dEn, g->M_bp, g->E_bp[g->E_cur], g->dEt, b, mb, t, ps);
+        if (cudaMemcpyAsync(g->hEn, g->dEn, (size_t) b * g->m / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess)
+            return false;
+        cudaEventRecord(g->ev_next, g->st);
+    }
+
+    unsigned int nE = have_next ? (g->L - t - 1u) : 0u;
+    unsigned int nblks = u * bb + nE * mb;
+    if (nblks) {
+        bc_k_apply_shift_bp<<<nblks, b, shm, g->st>>>(
+                g->pi_bp[1 - g->pi_cur], g->pi_bp[g->pi_cur],
+                g->E_bp[1 - g->E_cur], g->E_bp[g->E_cur],
+                g->M_bp, g->dEt, b, bb, mb, u, g->DX, t, g->L, ps);
+        g->pi_cur = 1 - g->pi_cur;
+        if (nE) g->E_cur = 1 - g->E_cur;
+    }
+    g->last_u = std::min(g->DX, u + (ps ? 1u : 0u));
+
+    if (cudaGetLastError() != cudaSuccess) return false;
+    if (have_next) {
+        if (cudaEventSynchronize(g->ev_next) != cudaSuccess) return false;
+        memcpy(Enext, g->hEn, (size_t) b * g->m / 8);
+    }
+    return true;
+}
+
 bool lingen_gpu_bc_step(lingen_gpu_bc * g, const uint64_t * Mcells, const uint64_t * Et_post,
                         unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext)
 {
     unsigned int b = g->b, m = g->m;
-    size_t ldE = (size_t) g->L * m;
-    /* the host buffers are those of the previous step: their copies were queued before that step's event, which the
-     * previous call waited for */
     memcpy(g->hM, Mcells, (size_t) b * b / 8);
     memcpy(g->hEt, Et_post, (size_t) b * m / 8);
     if (cudaMemcpyAsync(g->dM, g->hM, (size_t) b * b / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
     if (cudaMemcpyAsync(g->dEt, g->hEt, (size_t) b * m / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+    if (g->bitpacked) {
+        bc_k_Mcells_to_bp<<<nblk((size_t) b * (b >> 6)), 256, 0, g->st>>>(g->M_bp, g->dM, b);
+        return bc_step_rest_bp(g, t, ps, u, full, Enext);
+    }
+    size_t ldE = (size_t) g->L * m;
     bc_k_expand<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->M, b, 0, b, b, 1, g->dM);
     bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->E, ldE, (size_t) t * m, b, m, 1, g->dEt);
     return bc_step_rest(g, t, ps, u, full, Enext);
 }
 
-/* int8 GEMM, row-major: C (r x c, int32) = A (r x k) B (k x c), lda/ldb/ldc in elements */
 static bool gemm8(lingen_gpu_bc * g, int32_t * C, int ldc, const int8_t * A, int lda, const int8_t * B, int ldb,
                   int r, int c, int k)
 {
@@ -435,41 +814,62 @@ bool lingen_gpu_bc_step_L(lingen_gpu_bc * g, const uint64_t * Lcells, const uint
                           unsigned int t, unsigned int ps, unsigned int u, int full, uint64_t * Enext)
 {
     unsigned int b = g->b, m = g->m;
+    size_t bm_bytes = (size_t) b * m / 8;
+    /* Single contiguous pinned H2D DMA for (Lcells, Et_post, sigma_inv) */
+    memcpy(g->hStep, Lcells, bm_bytes);
+    memcpy(g->hStep + g->step_off_Et, Et_post, bm_bytes);
+    memcpy(g->hStep + g->step_off_Si, sigma_inv, (size_t) b * 4);
+    if (cudaMemcpyAsync(g->dStep, g->hStep, g->step_bytes, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
+    const uint64_t * dL  = reinterpret_cast<const uint64_t *>(g->dStep);
+    const uint64_t * dEt = reinterpret_cast<const uint64_t *>(g->dStep + g->step_off_Et);
+    const uint32_t * dSi = reinterpret_cast<const uint32_t *>(g->dStep + g->step_off_Si);
+
+    if (g->bitpacked) {
+        /* 1 block of b threads computes T_top = L_top^-1, T_bot = L_bot * T_top, and M = T P */
+        bc_k_build_M_bp<<<1, b, 0, g->st>>>(g->M_bp, nullptr, dL, dSi, b, m);
+        /* Point g->dEt temporarily? Pass dEt cleanly by copying pointer or using g->dEt = step view */
+        uint64_t * saved_dEt = g->dEt;
+        g->dEt = const_cast<uint64_t *>(dEt);
+        bool ok = bc_step_rest_bp(g, t, ps, u, full, Enext);
+        g->dEt = saved_dEt;
+        return ok;
+    }
+
     size_t ldE = (size_t) g->L * m;
-    memcpy(g->hL, Lcells, (size_t) b * m / 8);
-    memcpy(g->hSi, sigma_inv, (size_t) b * 4);
-    memcpy(g->hEt, Et_post, (size_t) b * m / 8);
-    if (cudaMemcpyAsync(g->dL, g->hL, (size_t) b * m / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(g->dSi, g->hSi, (size_t) b * 4, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
-    if (cudaMemcpyAsync(g->dEt, g->hEt, (size_t) b * m / 8, cudaMemcpyHostToDevice, g->st) != cudaSuccess) return false;
-    bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->Lb, m, 0, b, m, 1, g->dL);
-    bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->E, ldE, (size_t) t * m, b, m, 1, g->dEt);
-    /* T_top = L_top^-1 = (I + N)(I + N^2)(I + N^4) ... (I + N^{2^k}) while N^{2^k} can be non-zero (N^m = 0) */
+    bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->E, ldE, (size_t) t * m, b, m, 1, dEt);
+    if (b <= 1024 && m <= 512) {
+        /* Single-block fused solver writing byte-expanded g->M directly (replaces 15+ GEMMs) */
+        bc_k_build_M_bp<<<1, b, 0, g->st>>>(nullptr, g->M, dL, dSi, b, m);
+        return bc_step_rest(g, t, ps, u, full, Enext);
+    }
+
+    /* Large m > 512: INT8 tensor-core (I+N)(I+N^2)... inversion */
+    bc_k_expand<<<nblk((size_t) b * m), 256, 0, g->st>>>(g->Lb, m, 0, b, m, 1, dL);
     size_t mm = (size_t) m * m;
     bc_k_N_init<<<nblk(mm), 256, 0, g->st>>>(g->Na, g->Ta, g->Lb, m);
     int8_t * N = g->Na, * N2 = g->Nb, * T = g->Ta, * T2 = g->Tb;
     for (unsigned int e = 2 ; e < m ; e *= 2) {
-        /* N <- N^2 */
         if (!gemm8(g, g->Ym, m, N, m, N, m, m, m, m)) return false;
         bc_k_par_add<<<nblk(mm), 256, 0, g->st>>>(N2, g->Ym, nullptr, mm);
         std::swap(N, N2);
-        /* T <- T (I + N) = T + T N */
         if (!gemm8(g, g->Ym, m, T, m, N, m, m, m, m)) return false;
         bc_k_par_add<<<nblk(mm), 256, 0, g->st>>>(T2, g->Ym, T, mm);
         std::swap(T, T2);
     }
-    /* T_bot = L_bot T_top */
     if (b > m && !gemm8(g, g->Ym, m, g->Lb + mm, m, T, m, b - m, m, m)) return false;
     bc_k_Tfull<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->Tfull, T, g->Ym, b, m);
-    /* M = T P: M[i][k] = T[i][sigma^-1(k)] */
-    bc_k_perm_cols<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->M, g->Tfull, g->dSi, b);
+    bc_k_perm_cols<<<nblk((size_t) b * b), 256, 0, g->st>>>(g->M, g->Tfull, dSi, b);
     return bc_step_rest(g, t, ps, u, full, Enext);
 }
 
 bool lingen_gpu_bc_get_M(lingen_gpu_bc * g, uint64_t * Mcells)
 {
     unsigned int b = g->b;
-    bc_k_pack<<<nblk((size_t) b * (b / 64)), 256, 0, g->st>>>(g->dM, g->M, b, 0, b, b);
+    if (g->bitpacked) {
+        bc_k_Mbp_to_cells<<<nblk((size_t) b * (b >> 6)), 256, 0, g->st>>>(g->dM, g->M_bp, b);
+    } else {
+        bc_k_pack<<<nblk((size_t) b * (b / 64)), 256, 0, g->st>>>(g->dM, g->M, b, 0, b, b);
+    }
     if (cudaMemcpyAsync(Mcells, g->dM, (size_t) b * b / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
     return cudaStreamSynchronize(g->st) == cudaSuccess;
 }
@@ -481,7 +881,6 @@ static bool bc_step_rest(lingen_gpu_bc * g, unsigned int t, unsigned int ps, uns
     int32_t one = 1, zero = 0;
     bool have_next = t + 1 < g->L;
     if (have_next) {
-        /* E_{t+1} after the step: M E_{t+1} with rows < ps from E_t (the shift) */
         if (cublasGemmEx(g->h, CUBLAS_OP_N, CUBLAS_OP_N, (int) m, (int) b, (int) b, &one,
                     g->E + (size_t) (t + 1) * m, CUDA_R_8I, (int) ldE, g->M, CUDA_R_8I, (int) b,
                     &zero, g->Yn, CUDA_R_32I, (int) m, CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
@@ -492,14 +891,10 @@ static bool bc_step_rest(lingen_gpu_bc * g, unsigned int t, unsigned int ps, uns
         if (cudaMemcpyAsync(g->hEn, g->dEn, (size_t) b * m / 8, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
         cudaEventRecord(g->ev_next, g->st);
     }
-    /* the step itself, as apply + shift */
     struct { int8_t * X; size_t ld; size_t col0; size_t n; } parts[2] = {
         { g->pi, ldP, 0, (size_t) u * b },
         { g->E, ldE, (size_t) (t + 1) * m, have_next ? (size_t) (g->L - t - 1) * m : 0 },
     };
-    /* the shift of rows < ps folded into the writeback: pi_{d+1} <- (M pi_d) for d + 1 < DX (u == DX: the top
-     * coefficient drops, the "full" case), E_{d+1} <- (M E_d) for t < d < L - 1; then pi_0 <- 0, E_{t+1} <- E_t,
-     * E_t <- 0 on those rows */
     (void) full;
     unsigned int const wid[2] = { b, m };
     size_t const colmax[2] = { ldP, ldE };
@@ -530,7 +925,13 @@ bool lingen_gpu_bc_pi_length(lingen_gpu_bc * g, unsigned int & len)
     unsigned int b = g->b;
     int hi = -1;
     cudaMemcpyAsync(g->flag, &hi, sizeof(int), cudaMemcpyHostToDevice, g->st);
-    bc_k_highest<<<nblk((size_t) b * g->DX * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, b, g->DX);
+    if (g->bitpacked) {
+        unsigned int bb = b >> 6;
+        unsigned int u_lim = std::min(g->DX, std::max(1u, g->last_u));
+        bc_k_highest_bp<<<nblk((size_t) u_lim * bb * b), 256, 0, g->st>>>(g->flag, g->pi_bp[g->pi_cur], b, bb, u_lim);
+    } else {
+        bc_k_highest<<<nblk((size_t) b * g->DX * b), 256, 0, g->st>>>(g->flag, g->pi, (size_t) g->DX * b, b, g->DX);
+    }
     if (cudaMemcpyAsync(&hi, g->flag, sizeof(int), cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
     if (cudaStreamSynchronize(g->st) != cudaSuccess) return false;
     len = (unsigned int) (hi + 1);
@@ -540,8 +941,6 @@ bool lingen_gpu_bc_pi_length(lingen_gpu_bc * g, unsigned int & len)
 bool lingen_gpu_bc_get_range(lingen_gpu_bc * g, int seg, unsigned int k0, unsigned int nk, uint64_t * cells)
 {
     unsigned int w = seg ? g->m : g->b;
-    size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
-    const int8_t * X = seg ? g->E : g->pi;
     size_t bytes = (size_t) nk * g->b * w / 8;
     if (!nk) return true;
     if (bytes > g->bulk_bytes) {
@@ -549,8 +948,412 @@ bool lingen_gpu_bc_get_range(lingen_gpu_bc * g, int seg, unsigned int k0, unsign
             if (!lingen_gpu_bc_get(g, seg, k0 + k, cells + (size_t) k * g->b * w / 64)) return false;
         return true;
     }
+    if (g->bitpacked) {
+        unsigned int nw = w >> 6;
+        const uint64_t * X = seg ? g->E_bp[g->E_cur] : g->pi_bp[g->pi_cur];
+        bc_k_bp_to_bpack<<<nblk((size_t) nk * nw * g->b), 256, 0, g->st>>>(g->dbulk, X, k0, nk, g->b, nw);
+        if (cudaMemcpyAsync(cells, g->dbulk, bytes, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
+        return cudaStreamSynchronize(g->st) == cudaSuccess;
+    }
+    size_t ld = seg ? (size_t) g->L * g->m : (size_t) g->DX * g->b;
+    const int8_t * X = seg ? g->E : g->pi;
     size_t tot = (size_t) nk * g->b * (w / 64);
     bc_k_pack_n<<<nblk(tot), 256, 0, g->st>>>(g->dbulk, X, ld, (size_t) k0 * w, g->b, w, nk);
     if (cudaMemcpyAsync(cells, g->dbulk, bytes, cudaMemcpyDeviceToHost, g->st) != cudaSuccess) return false;
     return cudaStreamSynchronize(g->st) == cudaSuccess;
+}
+
+/* ================================================================== GPU PLE (bit-exact to bpack_view::ple) */
+
+struct ple_dev_state {
+    uint32_t ii, jj, pos_q0, n_pend;
+    uint32_t cur_bi, cur_bj, yii0, yii1;
+    uint32_t active_step, finished_after;
+    uint32_t Lcols[64];
+};
+
+__device__ __forceinline__ uint64_t * ple_cell(uint64_t * E, unsigned int mb, unsigned int bi, unsigned int bj)
+{
+    return E + ((size_t) bi * mb + bj) * 64u;
+}
+
+/* Panel factorization on the GPU (exact PLE(delta) pivot selection + parallel row elimination in column bj).
+ * Caches the entire current column block E[:, bj] (b uint64_t = up to 32 KB at b=4096) in dynamic shared
+ * memory so all 64 find_pivot + propagate_pivot steps run in shared memory instead of global DRAM! */
+__global__ void ple_k_panel(uint64_t * E, unsigned int b, unsigned int m,
+                            uint32_t * prio_to_data, uint32_t * data_to_prio, uint32_t * weights,
+                            uint32_t * steps, uint32_t * pivs, ple_dev_state * st)
+{
+    extern __shared__ uint64_t sCol[];
+    __shared__ int s_piv;
+    __shared__ uint64_t s_c;
+    __shared__ unsigned int s_ii, s_bj, s_j;
+    __shared__ int s_stop;
+
+    if (threadIdx.x == 0) {
+        if (st->finished_after) {
+            st->active_step = 0;
+            s_stop = 1;
+        } else {
+            s_stop = 0;
+            st->n_pend = 0;
+            st->yii0 = st->pos_q0;
+            s_bj = st->jj >> 6;
+        }
+    }
+    __syncthreads();
+    if (s_stop) return;
+
+    unsigned int mb = m >> 6;
+    unsigned int bj_loaded = s_bj;
+    for (unsigned int r = threadIdx.x ; r < b ; r += blockDim.x)
+        sCol[r] = ple_cell(E, mb, r >> 6, bj_loaded)[r & 63u];
+    __syncthreads();
+
+    for (;;) {
+        if (threadIdx.x == 0) {
+            unsigned int ii = st->ii, jj = st->jj;
+            if (jj >= m || ii >= b) {
+                st->active_step = (st->n_pend > 0) ? 1u : 0u;
+                st->yii1 = ii;
+                st->pos_q0 = ii;
+                st->finished_after = 1u;
+                s_stop = 1;
+            } else {
+                unsigned int bi = ii >> 6;
+                unsigned int bj = jj >> 6, j = jj & 63u;
+                unsigned int i = ii & 63u;
+                uint64_t mask = 1ULL << j;
+
+                /* Exact find_pivot matching bblas_level4_ple_internal_inl.hpp, reading sCol in shared memory */
+                unsigned int ii0 = ii;
+                unsigned int w = weights[prio_to_data[ii0]];
+                unsigned int nsteps = 0;
+                unsigned int k = ii0;
+                for ( ; k < b ; k++) {
+                    unsigned int zk = prio_to_data[k];
+                    if (sCol[zk] & mask) break;
+                    if (weights[zk] != w) {
+                        steps[nsteps++] = k;
+                        w = weights[zk];
+                    }
+                }
+                int piv_ii = -1;
+                if (k < b) {
+                    unsigned int ii1 = data_to_prio[ii0];
+                    unsigned int zii = prio_to_data[k];
+                    prio_to_data[k] = ii0;
+                    prio_to_data[ii1] = zii;
+                    data_to_prio[ii0] = k;
+                    data_to_prio[zii] = ii1;
+                    uint32_t tw = weights[ii0]; weights[ii0] = weights[zii]; weights[zii] = tw;
+
+                    unsigned int zii0 = prio_to_data[ii0];
+                    prio_to_data[ii0] = ii0;
+                    prio_to_data[k] = 0xffffffffu;
+                    data_to_prio[ii0] = ii0;
+                    data_to_prio[zii0] = 0xffffffffu;
+
+                    unsigned int pos_hole = k;
+                    for (int s = (int) nsteps - 1 ; s >= 0 ; s--) {
+                        unsigned int ii2 = steps[s];
+                        unsigned int p2 = prio_to_data[ii2];
+                        data_to_prio[p2] = pos_hole;
+                        prio_to_data[pos_hole] = p2;
+                        pos_hole = ii2;
+                    }
+                    data_to_prio[zii0] = pos_hole;
+                    prio_to_data[pos_hole] = zii0;
+                    piv_ii = (int) zii;
+
+                    st->Lcols[st->n_pend++] = jj;
+                    pivs[ii0] = zii;
+                    if (zii != ii0) {
+                        uint64_t tmp = sCol[ii0]; sCol[ii0] = sCol[zii]; sCol[zii] = tmp;
+                    }
+                    s_c = (j < 63u) ? (sCol[ii0] & ((~0ULL) << (j + 1u))) : 0ULL;
+                }
+                s_piv = piv_ii;
+                s_ii = ii0;
+                s_j = j;
+                st->cur_bi = bi;
+                st->cur_bj = bj;
+                unsigned int next_ii = ii0 + (piv_ii >= 0 ? 1u : 0u);
+                unsigned int next_jj = jj + 1u;
+                st->ii = next_ii;
+                st->jj = next_jj;
+                bool finishing = (i == 63u) || (j == 63u);
+                if (finishing || next_jj >= m || next_ii >= b) {
+                    st->yii1 = next_ii;
+                    st->pos_q0 = next_ii;
+                    st->active_step = (st->n_pend > 0) ? 1u : 0u;
+                    if (next_jj >= m || next_ii >= b) st->finished_after = 1u;
+                    s_stop = 2;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_stop == 1) break;
+        if (s_piv >= 0 && s_j < 63u) {
+            uint64_t mask = 1ULL << s_j;
+            uint64_t c = s_c;
+            for (unsigned int r = s_ii + 1u + threadIdx.x ; r < b ; r += blockDim.x) {
+                uint64_t yr = sCol[r];
+                if (yr & mask) sCol[r] = yr ^ c;
+            }
+        }
+        __syncthreads();
+        if (s_stop == 2) break;
+    }
+
+    for (unsigned int r = threadIdx.x ; r < b ; r += blockDim.x)
+        ple_cell(E, mb, r >> 6, bj_loaded)[r & 63u] = sCol[r];
+}
+
+/* Propagate the pending row swaps pivs[yii0..yii1) to all column blocks s != cur_bj (1 thread per column block) */
+__global__ void ple_k_perm(uint64_t * E, unsigned int mb, const uint32_t * pivs, const ple_dev_state * st)
+{
+    if (!st->active_step) return;
+    unsigned int s = blockIdx.x * blockDim.x + threadIdx.x;
+    if (s >= mb || s == st->cur_bj) return;
+    unsigned int yii0 = st->yii0, yii1 = st->yii1;
+    for (unsigned int r = yii0 ; r < yii1 ; r++) {
+        unsigned int pr = pivs[r];
+        if (pr == r) continue;
+        uint64_t * a = ple_cell(E, mb, r >> 6, s) + (r & 63u);
+        uint64_t * b = ple_cell(E, mb, pr >> 6, s) + (pr & 63u);
+        uint64_t tmp = *a; *a = *b; *b = tmp;
+    }
+}
+
+/* Move L multiplier fragments in a single register pass per row (exact match to PLE::move_L_fragments) */
+__global__ void ple_k_move_L(uint64_t * E, unsigned int b, unsigned int mb, const ple_dev_state * st)
+{
+    if (!st->active_step) return;
+    __shared__ uint32_t sLcols[64];
+    unsigned int k = st->n_pend;
+    if (threadIdx.x < k) sLcols[threadIdx.x] = st->Lcols[threadIdx.x];
+    __syncthreads();
+    unsigned int yii0 = st->yii0;
+    unsigned int ybi = yii0 >> 6;
+    unsigned int zbj = sLcols[0] >> 6;
+    bool same_blk = (ybi == zbj);
+    unsigned int r0 = yii0 + 1u + blockIdx.x * blockDim.x + threadIdx.x;
+    for (unsigned int r = r0 ; r < b ; r += gridDim.x * blockDim.x) {
+        unsigned int rbi = r >> 6, ri = r & 63u;
+        uint64_t xz = ple_cell(E, mb, rbi, zbj)[ri];
+        uint64_t xy = same_blk ? xz : ple_cell(E, mb, rbi, ybi)[ri];
+        for (unsigned int dy = 0 ; dy < k ; dy++) {
+            unsigned int yii = yii0 + dy;
+            if (r <= yii) break;
+            unsigned int zjj = sLcols[dy];
+            if (yii == zjj) continue;
+            unsigned int yi = yii & 63u;
+            unsigned int zj = zjj & 63u;
+            if (same_blk) {
+                uint64_t bit = (xy >> zj) & 1ULL;
+                if (bit) xy ^= (1ULL << yi) | (1ULL << zj);
+            } else {
+                uint64_t bit = (xz >> zj) & 1ULL;
+                if (bit) {
+                    xy ^= (1ULL << yi);
+                    xz ^= (1ULL << zj);
+                }
+            }
+        }
+        if (same_blk) {
+            ple_cell(E, mb, rbi, ybi)[ri] = xy;
+        } else {
+            ple_cell(E, mb, rbi, ybi)[ri] = xy;
+            ple_cell(E, mb, rbi, zbj)[ri] = xz;
+        }
+    }
+}
+
+/* Solve L(bi, bi) on U(bi, s) rows [yi0, yi1) for all trailing column blocks s > cur_bj */
+__global__ void ple_k_trsm(uint64_t * E, unsigned int mb, const ple_dev_state * st)
+{
+    if (!st->active_step) return;
+    unsigned int bj = st->cur_bj;
+    unsigned int s = bj + 1u + blockIdx.x;
+    if (s >= mb) return;
+    unsigned int bi = st->cur_bi;
+    unsigned int yi0 = st->yii0 & 63u;
+    unsigned int yi1 = yi0 + (st->yii1 - st->yii0);
+
+    __shared__ uint64_t sL[64];
+    __shared__ uint64_t sU[64];
+    unsigned int r = threadIdx.x;
+    sL[r] = ple_cell(E, mb, bi, bi)[r];
+    sU[r] = ple_cell(E, mb, bi, s)[r];
+    __syncthreads();
+
+    for (unsigned int k = yi0 ; k < yi1 ; k++) {
+        uint64_t uk = sU[k];
+        if (r > k && r < yi1 && ((sL[r] >> k) & 1ULL)) sU[r] ^= uk;
+        __syncthreads();
+    }
+    if (r >= yi0 && r < yi1) ple_cell(E, mb, bi, s)[r] = sU[r];
+}
+
+/* Trailing Schur complement update: for all sbi >= ii/64, sbj > cur_bj,
+ * cell(sbi, sbj)[r] ^= (cell(sbi, bi)[r] & mask[yi0..yi1)) * cell(bi, sbj)[yi0..yi1)
+ * using 16 four-bit M4RI lookup tables (2 KB shared memory) per 64x64 cell! */
+__global__ void ple_k_sub(uint64_t * E, unsigned int bb, unsigned int mb, const ple_dev_state * st)
+{
+    if (!st->active_step) return;
+    unsigned int bj = st->cur_bj;
+    unsigned int nsbj = (bj + 1u < mb) ? (mb - bj - 1u) : 0u;
+    if (!nsbj) return;
+    unsigned int ii = st->yii1;
+    unsigned int sbi0 = ii >> 6;
+    unsigned int si0 = ii & 63u;
+    if (sbi0 >= bb) return;
+    unsigned int nsbi = bb - sbi0;
+    unsigned int idx = blockIdx.x;
+    if (idx >= nsbi * nsbj) return;
+
+    unsigned int sbi = sbi0 + idx / nsbj;
+    unsigned int sbj = bj + 1u + idx % nsbj;
+    unsigned int bi = st->cur_bi;
+    unsigned int yi0 = st->yii0 & 63u;
+    unsigned int yi1 = yi0 + (st->yii1 - st->yii0);
+
+    __shared__ uint64_t sU[64];
+    __shared__ uint64_t sT[16][16];
+    unsigned int r = threadIdx.x; /* 0..63 */
+    sU[r] = (r >= yi0 && r < yi1) ? ple_cell(E, mb, bi, sbj)[r] : 0ULL;
+    __syncthreads();
+
+    /* Build 16 four-bit M4RI tables (4 threads per group g = 0..15) */
+    unsigned int g = r >> 2;
+    unsigned int sub = r & 3u;
+    uint64_t a0 = sU[g * 4u + 0u];
+    uint64_t a1 = sU[g * 4u + 1u];
+    uint64_t a2 = sU[g * 4u + 2u];
+    uint64_t a3 = sU[g * 4u + 3u];
+    uint64_t base = ((sub & 1u) ? a2 : 0ULL) ^ ((sub & 2u) ? a3 : 0ULL);
+    sT[g][sub * 4u + 0u] = base;
+    sT[g][sub * 4u + 1u] = base ^ a0;
+    sT[g][sub * 4u + 2u] = base ^ a1;
+    sT[g][sub * 4u + 3u] = base ^ a0 ^ a1;
+    __syncthreads();
+
+    if (sbi == sbi0 && r < si0) return;
+    uint64_t lm = ple_cell(E, mb, sbi, bi)[r];
+    if (!lm) return;
+    uint64_t acc = 0ULL;
+#pragma unroll
+    for (unsigned int gg = 0 ; gg < 16u ; gg++) {
+        acc ^= sT[gg][(lm >> (gg * 4u)) & 15u];
+    }
+    ple_cell(E, mb, sbi, sbj)[r] ^= acc;
+}
+
+static bool ple_ensure_alloc(lingen_gpu_bc * g)
+{
+    if (g->ple_ready) return true;
+    unsigned int b = g->b, m = g->m;
+    size_t bm_bytes = (size_t) b * m / 8;
+    bool ok = cudaStreamCreateWithFlags(&g->st_ple, cudaStreamNonBlocking) == cudaSuccess
+           && cudaMalloc(&g->dPleE, bm_bytes) == cudaSuccess
+           && cudaMalloc(&g->dPleInit, (size_t) 3 * b * sizeof(uint32_t)) == cudaSuccess
+           && cudaMalloc(&g->dPleSteps, (size_t) b * sizeof(uint32_t)) == cudaSuccess
+           && cudaMalloc(&g->dPlePivs, (size_t) b * sizeof(uint32_t)) == cudaSuccess
+           && cudaMalloc(&g->dPleState, sizeof(ple_dev_state)) == cudaSuccess
+           && cudaMallocHost(&g->hPleState, sizeof(ple_dev_state)) == cudaSuccess
+           && cudaMallocHost(&g->hPlePivs, (size_t) b * sizeof(uint32_t)) == cudaSuccess
+           && cudaMallocHost(&g->hPleE, bm_bytes) == cudaSuccess
+           && cudaMallocHost(&g->hPleInit, (size_t) 3 * b * sizeof(uint32_t)) == cudaSuccess;
+    if (!ok) { cudaGetLastError(); return false; }
+    g->dPlePrio = g->dPleInit;
+    g->dPleD2P  = g->dPleInit + b;
+    g->dPleW    = g->dPleInit + 2 * b;
+    g->ple_ready = true;
+    return true;
+}
+
+bool lingen_gpu_bc_ple(lingen_gpu_bc * g, uint64_t * Et_cells, const unsigned int * delta,
+                       unsigned int * pivs_out, unsigned int & npivs)
+{
+    if (!g || !ple_ensure_alloc(g)) return false;
+    unsigned int b = g->b, m = g->m;
+    unsigned int bb = b >> 6, mb = m >> 6;
+    size_t bm_bytes = (size_t) b * m / 8;
+
+    /* Build exact initial priority lists matching PLE::PLE(b, d) in bblas_level4_ple_internal_inl.hpp */
+    uint32_t * p2d = g->hPleInit;
+    uint32_t * d2p = g->hPleInit + b;
+    uint32_t * wts = g->hPleInit + 2 * b;
+    for (unsigned int i = 0 ; i < b ; i++) {
+        wts[i] = delta[i];
+        p2d[i] = i;
+        d2p[i] = 0xffffffffu;
+    }
+    auto cmp = [wts](uint32_t a, uint32_t c) {
+        if (wts[a] != wts[c]) return wts[a] < wts[c];
+        return a < c;
+    };
+    std::sort(p2d, p2d + b, cmp);
+    static thread_local std::vector<uint32_t> sort_again;
+    sort_again.clear();
+    for (unsigned int i = 0 ; i < b ; i++) {
+        if (wts[p2d[i]] == wts[i]) {
+            p2d[i] = i;
+        } else {
+            sort_again.push_back(i);
+            p2d[i] = 0xffffffffu;
+        }
+    }
+    std::sort(sort_again.begin(), sort_again.end(), cmp);
+    size_t sa = 0;
+    for (unsigned int i = 0 ; i < b ; i++) {
+        if (p2d[i] == 0xffffffffu) p2d[i] = sort_again[sa++];
+        d2p[p2d[i]] = i;
+    }
+
+    memcpy(g->hPleE, Et_cells, bm_bytes);
+    auto * hst = reinterpret_cast<ple_dev_state *>(g->hPleState);
+    auto * dst = reinterpret_cast<ple_dev_state *>(g->dPleState);
+    memset(hst, 0, sizeof(ple_dev_state));
+
+    cudaStream_t ps = g->st_ple;
+    if (cudaMemcpyAsync(g->dPleE, g->hPleE, bm_bytes, cudaMemcpyHostToDevice, ps) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(g->dPleInit, g->hPleInit, (size_t) 3 * b * sizeof(uint32_t), cudaMemcpyHostToDevice, ps) != cudaSuccess) return false;
+    if (cudaMemcpyAsync(dst, hst, sizeof(ple_dev_state), cudaMemcpyHostToDevice, ps) != cudaSuccess) return false;
+
+    size_t panel_shm = (size_t) b * sizeof(uint64_t);
+    if (panel_shm > 48 * 1024)
+        cudaFuncSetAttribute(ple_k_panel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) panel_shm);
+
+    /* Queue mb panel steps (finishes in 1 round for full-rank matrices; loops if rank-deficient) */
+    auto queue_batch = [&](unsigned int nsteps) {
+        for (unsigned int step = 0 ; step < nsteps ; step++) {
+            ple_k_panel<<<1, 256, panel_shm, ps>>>(g->dPleE, b, m, g->dPlePrio, g->dPleD2P, g->dPleW,
+                                                   g->dPleSteps, g->dPlePivs, dst);
+            ple_k_perm<<<(mb + 63u) / 64u, 64, 0, ps>>>(g->dPleE, mb, g->dPlePivs, dst);
+            ple_k_move_L<<<(b + 255u) / 256u, 256, 0, ps>>>(g->dPleE, b, mb, dst);
+            if (mb > 1) {
+                ple_k_trsm<<<mb - 1u, 64, 0, ps>>>(g->dPleE, mb, dst);
+                ple_k_sub<<<bb * (mb - 1u), 64, 0, ps>>>(g->dPleE, bb, mb, dst);
+            }
+        }
+    };
+
+    queue_batch(mb);
+    for (;;) {
+        if (cudaMemcpyAsync(hst, dst, sizeof(ple_dev_state), cudaMemcpyDeviceToHost, ps) != cudaSuccess) return false;
+        if (cudaStreamSynchronize(ps) != cudaSuccess) return false;
+        if (hst->finished_after) break;
+        queue_batch(std::max(4u, mb / 4u));
+    }
+
+    npivs = hst->ii;
+    if (cudaMemcpyAsync(g->hPleE, g->dPleE, bm_bytes, cudaMemcpyDeviceToHost, ps) != cudaSuccess) return false;
+    if (npivs && cudaMemcpyAsync(g->hPlePivs, g->dPlePivs, (size_t) npivs * sizeof(uint32_t), cudaMemcpyDeviceToHost, ps) != cudaSuccess) return false;
+    if (cudaStreamSynchronize(ps) != cudaSuccess) return false;
+
+    memcpy(Et_cells, g->hPleE, bm_bytes);
+    if (npivs) memcpy(pivs_out, g->hPlePivs, (size_t) npivs * sizeof(uint32_t));
+    return true;
 }

@@ -1,7 +1,8 @@
 # bwc on NVIDIA GPUs (GF(2), branch `cado-nfs-gpu`)
 
 The block Wiedemann linear algebra for factoring (`bwc.pl`, GF(2)) runs its
-sparse matrix products on the GPU. lingen stays on the CPU.
+sparse matrix products (`krylov`, `mksol`, `secure`, `gather`) and its large
+polynomial-matrix products and quadratic basecase (`lingen_b64`) on the GPU.
 
 ## Build
 
@@ -207,3 +208,33 @@ krylov 1402 s, mksol 714 s, secure 240 -> 55 s, lingen 128 s, gather
 21 s (its K files written at 48 MB/s against 446 MB/s in the original
 run: the disk, not the products); total 2337 s, against 4360 s before
 the bands. 2 x 64 kernel vectors found (rank 64 each).
+
+## GPU `lingen_b64`: 4-step 2D NTT, bit-packed basecase, GPU PLE (Dec 2026)
+
+On the real c180r4 Krylov sequence (`A0-128.0-335872`, `m = n = 128`, 335,872
+coefficients, RTX PRO 4500 Blackwell + i9-13900K), optimizing GPU `lingen_b64`
+brought total wall time from **229.3 s** (rebuilt with `-O3 -g0 -DNDEBUG`;
+239.8 s original) down to **159.9 s** (**-30.3% / 1.43x**, CPU time
+1,329 s -> 215.8 s = **6.16x less CPU**), with all four `F.sols*` files
+byte-identical and `CADO_LINGEN_GPU_CHECK=1` clean:
+
+| Stage | Elapsed | CPU | L0 (N=262k) | L1 (N=131k) | L12 basecase | Key change |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Baseline (`-O3`) | 229.33 s | 1329.0 s | 44.2 s (CPU) | 41.1 s | 50.0 s | 1D NTT <= 2^17, INT8 basecase |
+| Stage 1 | 187.75 s | 240.0 s | 30.2 s | 18.2 s | 50.0 s | 4-step 2D NTT up to 2^24, compact `A_hat`, cached twiddles, `HostPool` |
+| Stage 2 | 163.89 s | 218.7 s | 23.9 s | 16.7 s | 34.2 s | Bit-packed 4-bit M4RI basecase (`b <= 512`), fused `bc_k_build_M_bp`, `N1+1` bank-free 2D NTT |
+| Final | **159.90 s** | **215.8 s** | **25.2 s** | **16.9 s** | **31.2 s** | Direct `DA` short NTT (`N <= 8192`), coalesced `k_pack`, merged H2D DMA, O(b) `sigma_inv`, OOM-retry pool |
+
+- **GPU PLE (`lingen_gpu_ple=auto|0|1` / `CADO_LINGEN_GPU_PLE`)**: bit-exact
+  GPU PLE of `E_t` on its own non-blocking stream (`st_ple`), verified against
+  CPU `E_t.ple(delta)` at `b = 256` and `b = 2048` (`lingen_gpu_check=1`).
+  On the 5.8 GHz i9-13900K + 82-SM RTX PRO 4500, overlapping CPU AVX2 PLE with
+  step `t-1`'s GPU GEMMs is slightly faster than sharing SMs with GPU PLE
+  (`b = 2048, L = 80`: 0.83 s vs 0.99 s; `b = 4096, L = 30`: 2.23 s vs
+  3.06 s), so `lingen_gpu_ple=auto` keeps CPU PLE overlapped by default while
+  `lingen_gpu_ple=1` enables GPU PLE on slower-host / larger-GPU nodes (B200,
+  RTX PRO 6000).
+- **New CLI switches** (forwarded through `bwc.pl` and `cado-nfs.py` as
+  `tasks.linalg.bwc.<name>`, environment variables take precedence):
+  `lingen_gpu_ntt2d=auto|0|1`, `lingen_gpu_basecase_bp=auto|0|1`,
+  `lingen_gpu_ple=auto|0|1`.

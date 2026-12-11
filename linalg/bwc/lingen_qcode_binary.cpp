@@ -916,11 +916,21 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
      * end */
     unsigned int u = 1;
     unsigned int t = 0;
-    /* CADO_LINGEN_GPU_BASECASE_M=0: M built on the CPU; CADO_LINGEN_GPU_CHECK=1: built on both and compared */
+    /* CADO_LINGEN_GPU_BASECASE_M=0: M built on the CPU; CADO_LINGEN_GPU_CHECK=1: built on both and compared;
+     * CADO_LINGEN_GPU_PLE: auto (CPU PLE overlapped with GPU GEMMs), 0 (CPU), 1 (GPU PLE) */
     static const bool gpu_M = [](){ const char * e = getenv("CADO_LINGEN_GPU_BASECASE_M"); return !(e && *e && atoi(e) == 0); }();
+    static const int gpu_ple_mode = [](){
+        const char * e = getenv("CADO_LINGEN_GPU_PLE");
+        if (!e || !*e || strcmp(e, "auto") == 0) return -1;
+        return atoi(e) != 0 ? 1 : 0;
+    }();
     static const bool gpu_check = [](){ const char * e = getenv("CADO_LINGEN_GPU_CHECK"); return e && *e && atoi(e) != 0; }();
-    std::vector<uint32_t> sigma_inv(bX);
-    mat64::vector_type Et(bb * mb), Mv(bb * bb);
+    bool const use_gpu_ple = (gpu_ple_mode == 1);
+    std::vector<uint32_t> sigma(bX), sigma_inv(bX);
+    std::vector<unsigned int> p_gpu;
+    if (use_gpu_ple) p_gpu.resize(bX);
+    mat64::vector_type Et(bb * mb), Etpost(bb * mb), Mv(bb * bb);
+    bpack<uint64_t> LL(bX, mX);
     if (!lingen_gpu_bc_get(g, 1, 0, (uint64_t *) Et.data()))
         ok = false;
 
@@ -931,44 +941,51 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
         if (generator_found(bm.t, E_t, lucky, luck_mini))
             break;
 
-        std::vector<unsigned int> p = E_t.ple(delta);
+        std::vector<unsigned int> p;
+        if (use_gpu_ple) {
+            mat64::vector_type Et_chk;
+            if (gpu_check) Et_chk = Et;
+            unsigned int npivs = 0;
+            if (!lingen_gpu_bc_ple(g, (uint64_t *) Et.data(), delta.data(), p_gpu.data(), npivs)) {
+                ok = false;
+                break;
+            }
+            p.assign(p_gpu.begin(), p_gpu.begin() + npivs);
+            if (gpu_check) {
+                bpack_view<uint64_t> E_chk(Et_chk.data(), bb, mb);
+                std::vector<unsigned int> p_cpu = E_chk.ple(delta);
+                if (p != p_cpu || memcmp(Et.data(), Et_chk.data(), (size_t) bb * mb * sizeof(mat64)) != 0) {
+                    fprintf(stderr, "lingen GPU PLE differs from CPU PLE at t=%u (npivs gpu=%zu cpu=%zu)\n",
+                            t, p.size(), p_cpu.size());
+                    abort();
+                }
+            }
+        } else {
+            p = E_t.ple(delta);
+        }
         for(unsigned int ii = 0 ; ii < p.size() ; ii++) {
             std::swap(delta[ii], delta[p[ii]]);
             std::swap(lucky[ii], lucky[p[ii]]);
         }
 
-        bpack<uint64_t> LL(bX, mX);
         bpack<uint64_t>::extract_LU(LL.view(), E_t.view());
-
-        /* M = (what mul_lt_ge(LL^-1, .) does) o (what
-         * propagate_row_permutations(p) does). The GPU builds it from L
-         * and the permutation sigma (row i of the permuted identity is
-         * e_sigma(i)), inverting L there (gpu_M=0: on the CPU, as the
-         * CPU code does) */
-        bpack_view<uint64_t> Mview(Mv.data(), bb, bb);
-        Mview.set(1);
-        Mview.propagate_row_permutations(p);
 
         int const full = u == DX;
         /* queues the step on the GPU and comes back with E_{t+1} (into
          * Et, which E_t has been copied out of first) while the GPU goes
          * on with the rest of the step */
-        mat64::vector_type Etpost(Et);
+        std::copy(Et.begin(), Et.end(), Etpost.begin());
         if (gpu_M) {
-            const uint64_t * P = (const uint64_t *) Mv.data();
-            unsigned int const nb = bb;
-            for(unsigned int i = 0 ; i < bX ; i++) {
-                unsigned int k = UINT_MAX;
-                for(unsigned int bj = 0 ; bj < nb ; bj++) {
-                    uint64_t const w = P[((size_t) (i / 64) * nb + bj) * 64 + i % 64];
-                    if (w) { k = bj * 64 + __builtin_ctzll(w); break; }
-                }
-                ASSERT_ALWAYS(k < bX);
-                sigma_inv[k] = i;
-            }
+            /* Compute sigma_inv directly from p (row i of permuted identity is e_sigma(i)) */
+            for(unsigned int i = 0 ; i < bX ; i++) sigma[i] = i;
+            for(unsigned int ii = 0 ; ii < p.size() ; ii++) std::swap(sigma[ii], sigma[p[ii]]);
+            for(unsigned int i = 0 ; i < bX ; i++) sigma_inv[sigma[i]] = i;
             ok = lingen_gpu_bc_step_L(g, (const uint64_t *) &LL.const_view().cell(0, 0), sigma_inv.data(),
                     (const uint64_t *) Etpost.data(), t, p.size(), u, full, (uint64_t *) Et.data());
             if (ok && gpu_check) {
+                bpack_view<uint64_t> Mview(Mv.data(), bb, bb);
+                Mview.set(1);
+                Mview.propagate_row_permutations(p);
                 LL.invert_lower_triangular();
                 bpack<uint64_t>::mul_lt_ge(LL.const_view(), Mview);
                 mat64::vector_type Mg(bb * bb);
@@ -979,6 +996,9 @@ static bool bw_lingen_basecase_raw_gpu(bmstatus<true> & bm, matpoly<true> const 
                 }
             }
         } else {
+            bpack_view<uint64_t> Mview(Mv.data(), bb, bb);
+            Mview.set(1);
+            Mview.propagate_row_permutations(p);
             LL.invert_lower_triangular();
             bpack<uint64_t>::mul_lt_ge(LL.const_view(), Mview);
             ok = lingen_gpu_bc_step(g, (const uint64_t *) Mv.data(), (const uint64_t *) Etpost.data(),
