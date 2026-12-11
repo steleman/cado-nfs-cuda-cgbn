@@ -44,10 +44,13 @@
 #include "cado_cuda_check.cuh"
 #include <cub/cub.cuh>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
+#include <thread>
 #include <vector>
 
 #define CUDA_CHECK(x) do {                                              \
@@ -282,12 +285,9 @@ static unsigned int choose_bands(int dev, unsigned int nminor,
     return (unsigned int) nb;
 }
 
-/* items of one band (columns [c0, c1)), the pieces of split rows first,
- * appended to items; the band's indices appended to qb (nullptr: no
- * bands, the items point into q itself) */
-static int make_items(const uint32_t * q, size_t qsize, unsigned int nmajor,
-        uint32_t c0, uint32_t c1, std::vector<item> & items,
-        std::vector<uint32_t> * qb, int & has_split)
+/* items without column banding (single band, items point into q itself) */
+static int make_items_unbanded(const uint32_t * q, size_t qsize,
+        unsigned int nmajor, std::vector<item> & items, int & has_split)
 {
     std::vector<item> heavy, light;
     light.reserve(nmajor);
@@ -297,18 +297,9 @@ static int make_items(const uint32_t * q, size_t qsize, unsigned int nmajor,
             fprintf(stderr, "bwc cuda: matrix data too short\n");
             return 0;
         }
-        size_t len = q[pos];
-        size_t b = pos + 1;
+        size_t const len = q[pos];
+        size_t const b = pos + 1;
         pos = b + len;
-        if (qb) {
-            size_t const b2 = qb->size();
-            for (size_t k = b ; k < pos ; k++)
-                if (q[k] >= c0 && q[k] < c1) qb->push_back(q[k]);
-            len = qb->size() - b2;
-            b = b2;
-            /* a row without entries in a band adds nothing to it */
-            if (!len) continue;
-        }
         if (len <= CHUNK) {
             light.push_back(item { b, (uint32_t) len, i });
         } else {
@@ -323,9 +314,296 @@ static int make_items(const uint32_t * q, size_t qsize, unsigned int nmajor,
                 qsize, pos);
         return 0;
     }
-    has_split |= !heavy.empty();
+    has_split = !heavy.empty();
+    items.reserve(heavy.size() + light.size());
     items.insert(items.end(), heavy.begin(), heavy.end());
     items.insert(items.end(), light.begin(), light.end());
+    return 1;
+}
+
+static unsigned int layout_threads(size_t qsize, unsigned int nmajor)
+{
+    if (qsize < (1u << 18) || nmajor <= 1) return 1;
+    const char * e = getenv("CADO_BWC_CUDA_THREADS");
+    unsigned int nth = 0;
+    if (e && *e) {
+        int const n = atoi(e);
+        nth = n > 1 ? (unsigned int) n : 1u;
+    } else {
+        nth = std::thread::hardware_concurrency();
+        if (!nth) nth = 1;
+        static const char * const ls[] = { "OMPI_COMM_WORLD_LOCAL_SIZE",
+            "MPI_LOCALNRANKS", "SLURM_NTASKS_PER_NODE", nullptr };
+        int const local_size = env_int(ls, 1);
+        if (local_size > 1)
+            nth = (nth + (unsigned int) local_size - 1) / (unsigned int) local_size;
+        if (nth > 32) nth = 32;
+    }
+    if (nth > nmajor) nth = nmajor;
+    return nth ? nth : 1u;
+}
+
+struct band_chunk_stats {
+    size_t ent[MAX_BANDS] = { 0 };
+    size_t nheavy[MAX_BANDS] = { 0 };
+    size_t nlight[MAX_BANDS] = { 0 };
+};
+
+template<int NB>
+static void count_chunk_banded(const uint32_t * q, const size_t * roff,
+        unsigned int r0, unsigned int r1, unsigned int nminor,
+        const uint32_t * cut, unsigned int nbands, band_chunk_stats & out)
+{
+    unsigned int const nb = NB ? (unsigned int) NB : nbands;
+    uint32_t const c1 = cut[1];
+    uint32_t const c2 = nb > 2 ? cut[2] : 0;
+    uint32_t const c3 = nb > 3 ? cut[3] : 0;
+    size_t ent[MAX_BANDS] = { 0 };
+    size_t nheavy[MAX_BANDS] = { 0 };
+    size_t nlight[MAX_BANDS] = { 0 };
+
+    for (unsigned int i = r0 ; i < r1 ; i++) {
+        uint32_t rc[MAX_BANDS];
+        for (unsigned int b = 0 ; b < nb ; b++) rc[b] = 0;
+        const uint32_t * p = q + roff[i] + 1;
+        const uint32_t * const pend = q + roff[i + 1];
+        for ( ; p < pend ; ++p) {
+            uint32_t const col = *p;
+            if (col >= nminor) continue;
+            unsigned int b;
+            if constexpr (NB == 2) {
+                b = (unsigned int) (col >= c1);
+            } else if constexpr (NB == 3) {
+                b = (unsigned int) (col >= c1) + (unsigned int) (col >= c2);
+            } else if constexpr (NB == 4) {
+                b = (unsigned int) (col >= c1) + (unsigned int) (col >= c2)
+                    + (unsigned int) (col >= c3);
+            } else if (nb <= 8) {
+                b = 0;
+                for (unsigned int j = 1 ; j < nb ; j++)
+                    b += (unsigned int) (col >= cut[j]);
+            } else {
+                unsigned int lo = 0, hi = nb;
+                while (lo + 1 < hi) {
+                    unsigned int const mid = (lo + hi) >> 1;
+                    if (col >= cut[mid]) lo = mid;
+                    else hi = mid;
+                }
+                b = lo;
+            }
+            rc[b]++;
+        }
+        for (unsigned int b = 0 ; b < nb ; b++) {
+            uint32_t const len = rc[b];
+            if (!len) continue;
+            ent[b] += len;
+            if (len <= CHUNK)
+                nlight[b]++;
+            else
+                nheavy[b] += ((size_t) len + CHUNK - 1) / CHUNK;
+        }
+    }
+    for (unsigned int b = 0 ; b < nb ; b++) {
+        out.ent[b] = ent[b];
+        out.nheavy[b] = nheavy[b];
+        out.nlight[b] = nlight[b];
+    }
+}
+
+template<int NB>
+static void fill_chunk_banded(const uint32_t * q, const size_t * roff,
+        unsigned int r0, unsigned int r1, unsigned int nminor,
+        const uint32_t * cut, unsigned int nbands,
+        uint32_t * qb_base, item * items_base,
+        const size_t * qb_off, const size_t * heavy_off,
+        const size_t * light_off)
+{
+    unsigned int const nb = NB ? (unsigned int) NB : nbands;
+    uint32_t const c1 = cut[1];
+    uint32_t const c2 = nb > 2 ? cut[2] : 0;
+    uint32_t const c3 = nb > 3 ? cut[3] : 0;
+    uint32_t * qptr[MAX_BANDS];
+    item * hptr[MAX_BANDS];
+    item * lptr[MAX_BANDS];
+    for (unsigned int b = 0 ; b < nb ; b++) {
+        qptr[b] = qb_base + qb_off[b];
+        hptr[b] = items_base + heavy_off[b];
+        lptr[b] = items_base + light_off[b];
+    }
+
+    for (unsigned int i = r0 ; i < r1 ; i++) {
+        uint32_t * row_start[MAX_BANDS];
+        for (unsigned int b = 0 ; b < nb ; b++) row_start[b] = qptr[b];
+        const uint32_t * p = q + roff[i] + 1;
+        const uint32_t * const pend = q + roff[i + 1];
+        for ( ; p < pend ; ++p) {
+            uint32_t const col = *p;
+            if (col >= nminor) continue;
+            unsigned int b;
+            if constexpr (NB == 2) {
+                b = (unsigned int) (col >= c1);
+            } else if constexpr (NB == 3) {
+                b = (unsigned int) (col >= c1) + (unsigned int) (col >= c2);
+            } else if constexpr (NB == 4) {
+                b = (unsigned int) (col >= c1) + (unsigned int) (col >= c2)
+                    + (unsigned int) (col >= c3);
+            } else if (nb <= 8) {
+                b = 0;
+                for (unsigned int j = 1 ; j < nb ; j++)
+                    b += (unsigned int) (col >= cut[j]);
+            } else {
+                unsigned int lo = 0, hi = nb;
+                while (lo + 1 < hi) {
+                    unsigned int const mid = (lo + hi) >> 1;
+                    if (col >= cut[mid]) lo = mid;
+                    else hi = mid;
+                }
+                b = lo;
+            }
+            *qptr[b]++ = col;
+        }
+        for (unsigned int b = 0 ; b < nb ; b++) {
+            size_t const len = (size_t) (qptr[b] - row_start[b]);
+            if (!len) continue;
+            size_t const b0 = (size_t) (row_start[b] - qb_base);
+            if (len <= CHUNK) {
+                *lptr[b]++ = item { b0, (uint32_t) len, i };
+            } else {
+                for (size_t c = 0 ; c < len ; c += CHUNK) {
+                    uint32_t const clen = (uint32_t)
+                        (len - c < CHUNK ? len - c : CHUNK);
+                    *hptr[b]++ = item { b0 + c, clen, i | ITEM_ATOMIC };
+                }
+            }
+        }
+    }
+}
+
+/* two-pass threaded regrouping into nbands (> 1) column bands, producing
+ * the same qb and items arrays (long rows' pieces first in each band) */
+static int make_items_banded(const uint32_t * q, size_t qsize,
+        unsigned int nmajor, unsigned int nminor, unsigned int nbands,
+        std::unique_ptr<uint32_t[]> & qb, size_t & qb_size,
+        std::unique_ptr<item[]> & items, size_t & nitems,
+        unsigned int * band_items, int & has_split)
+{
+    std::vector<size_t> row_off(nmajor + 1);
+    size_t pos = 0;
+    for (unsigned int i = 0 ; i < nmajor ; i++) {
+        if (pos >= qsize || pos + 1 + (size_t) q[pos] > qsize) {
+            fprintf(stderr, "bwc cuda: matrix data too short\n");
+            return 0;
+        }
+        row_off[i] = pos;
+        pos += 1 + (size_t) q[pos];
+    }
+    if (pos != qsize) {
+        fprintf(stderr, "bwc cuda: matrix data has %zu words, expected %zu\n",
+                qsize, pos);
+        return 0;
+    }
+    row_off[nmajor] = pos;
+
+    uint32_t cut[MAX_BANDS + 1];
+    for (unsigned int b = 0 ; b <= nbands ; b++)
+        cut[b] = (uint32_t) ((uint64_t) nminor * b / nbands);
+
+    unsigned int const nth = layout_threads(qsize, nmajor);
+    std::vector<unsigned int> rsplit(nth + 1);
+    rsplit[0] = 0;
+    rsplit[nth] = nmajor;
+    for (unsigned int t = 1 ; t < nth ; t++) {
+        size_t const target = (qsize / nth) * t + (qsize % nth) * t / nth;
+        rsplit[t] = (unsigned int) (std::lower_bound(row_off.begin(),
+                    row_off.end(), target) - row_off.begin());
+    }
+
+    std::vector<band_chunk_stats> stats(nth);
+    const size_t * const roff = row_off.data();
+
+    auto run_count = [&](unsigned int t) {
+        unsigned int const r0 = rsplit[t], r1 = rsplit[t + 1];
+        if (r0 >= r1) return;
+        switch (nbands) {
+        case 2: count_chunk_banded<2>(q, roff, r0, r1, nminor, cut, 2, stats[t]); break;
+        case 3: count_chunk_banded<3>(q, roff, r0, r1, nminor, cut, 3, stats[t]); break;
+        case 4: count_chunk_banded<4>(q, roff, r0, r1, nminor, cut, 4, stats[t]); break;
+        default: count_chunk_banded<0>(q, roff, r0, r1, nminor, cut, nbands, stats[t]); break;
+        }
+    };
+    if (nth == 1) {
+        run_count(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(nth - 1);
+        for (unsigned int t = 1 ; t < nth ; t++)
+            th.emplace_back(run_count, t);
+        run_count(0);
+        for (auto & x : th) x.join();
+    }
+
+    struct chunk_offsets {
+        size_t qb[MAX_BANDS];
+        size_t heavy[MAX_BANDS];
+        size_t light[MAX_BANDS];
+    };
+    std::vector<chunk_offsets> offs(nth);
+
+    size_t qb_total = 0;
+    for (unsigned int b = 0 ; b < nbands ; b++) {
+        for (unsigned int t = 0 ; t < nth ; t++) {
+            offs[t].qb[b] = qb_total;
+            qb_total += stats[t].ent[b];
+        }
+    }
+
+    size_t item_total = 0;
+    int split = 0;
+    for (unsigned int b = 0 ; b < nbands ; b++) {
+        band_items[b] = (unsigned int) item_total;
+        for (unsigned int t = 0 ; t < nth ; t++) {
+            offs[t].heavy[b] = item_total;
+            item_total += stats[t].nheavy[b];
+            if (stats[t].nheavy[b]) split = 1;
+        }
+        for (unsigned int t = 0 ; t < nth ; t++) {
+            offs[t].light[b] = item_total;
+            item_total += stats[t].nlight[b];
+        }
+    }
+    band_items[nbands] = (unsigned int) item_total;
+    has_split = split;
+    qb_size = qb_total;
+    nitems = item_total;
+
+    /* default-initialized (not zeroed) so worker threads fault pages in parallel */
+    qb.reset(qb_total ? new uint32_t[qb_total] : nullptr);
+    items.reset(item_total ? new item[item_total] : nullptr);
+
+    auto run_fill = [&](unsigned int t) {
+        unsigned int const r0 = rsplit[t], r1 = rsplit[t + 1];
+        if (r0 >= r1) return;
+        switch (nbands) {
+        case 2: fill_chunk_banded<2>(q, roff, r0, r1, nminor, cut, 2,
+                    qb.get(), items.get(), offs[t].qb, offs[t].heavy, offs[t].light); break;
+        case 3: fill_chunk_banded<3>(q, roff, r0, r1, nminor, cut, 3,
+                    qb.get(), items.get(), offs[t].qb, offs[t].heavy, offs[t].light); break;
+        case 4: fill_chunk_banded<4>(q, roff, r0, r1, nminor, cut, 4,
+                    qb.get(), items.get(), offs[t].qb, offs[t].heavy, offs[t].light); break;
+        default: fill_chunk_banded<0>(q, roff, r0, r1, nminor, cut, nbands,
+                    qb.get(), items.get(), offs[t].qb, offs[t].heavy, offs[t].light); break;
+        }
+    };
+    if (nth == 1) {
+        run_fill(0);
+    } else {
+        std::vector<std::thread> th;
+        th.reserve(nth - 1);
+        for (unsigned int t = 1 ; t < nth ; t++)
+            th.emplace_back(run_fill, t);
+        run_fill(0);
+        for (auto & x : th) x.join();
+    }
     return 1;
 }
 
@@ -366,50 +644,62 @@ static int build_layout(int dev, const uint32_t * q, size_t qsize,
     }
     unsigned int const nbands = choose_bands(dev, nminor, words);
     double const t0 = wct_seconds();
-    std::vector<item> items;
-    std::vector<uint32_t> qb;
-    if (nbands > 1)
-        qb.reserve(qsize > nmajor ? qsize - nmajor : 0);
-    L.nbands = nbands;
-    for (unsigned int b = 0 ; b < nbands ; b++) {
-        L.band_items[b] = items.size();
-        uint32_t const c0 = (uint32_t) ((uint64_t) nminor * b / nbands);
-        uint32_t const c1 = (uint32_t) ((uint64_t) nminor * (b + 1) / nbands);
-        if (!make_items(q, qsize, nmajor, c0, c1, items,
-                    nbands > 1 ? &qb : nullptr, L.has_split))
+    std::vector<item> items_vec;
+    std::unique_ptr<uint32_t[]> qb;
+    std::unique_ptr<item[]> items_buf;
+    const uint32_t * q_ptr = q;
+    size_t q_len = qsize;
+    const item * items_ptr = nullptr;
+    size_t nitems = 0;
+    unsigned int band_items[MAX_BANDS + 1] = { 0 };
+    int has_split = 0;
+
+    if (nbands == 1) {
+        if (!make_items_unbanded(q, qsize, nmajor, items_vec, has_split))
             return 0;
+        items_ptr = items_vec.data();
+        nitems = items_vec.size();
+        band_items[0] = 0;
+        band_items[1] = (unsigned int) nitems;
+    } else {
+        if (!make_items_banded(q, qsize, nmajor, nminor, nbands,
+                    qb, q_len, items_buf, nitems, band_items, has_split))
+            return 0;
+        q_ptr = qb.get();
+        items_ptr = items_buf.get();
     }
-    L.band_items[nbands] = items.size();
-    if (nbands > 1) {
-        q = qb.data();
-        qsize = qb.size();
-    }
-    size_t const bytes = (qsize ? qsize : 1) * sizeof(uint32_t)
-        + (items.empty() ? 1 : items.size()) * sizeof(item);
+    size_t const bytes = (q_len ? q_len : 1) * sizeof(uint32_t)
+        + (nitems ? nitems : 1) * sizeof(item);
     double const t1 = wct_seconds();
     if (need_room) {
         size_t fr = 0, tot = 0;
         CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
         if (fr < bytes + ((size_t) 256 << 20)) return 0;
     }
-    CUDA_CHECK(cudaMalloc(&L.q, (qsize ? qsize : 1) * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&L.items, (items.empty() ? 1 : items.size()) * sizeof(item)));
-    L.nitems = items.size();
-    L.qsize = qsize;
-    CUDA_CHECK(cudaMemcpy(L.q, q, qsize * sizeof(uint32_t),
-                cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(L.items, items.data(),
-                items.size() * sizeof(item), cudaMemcpyHostToDevice));
+    L.nbands = nbands;
+    L.has_split = has_split;
+    for (unsigned int b = 0 ; b <= nbands ; b++)
+        L.band_items[b] = band_items[b];
+    CUDA_CHECK(cudaMalloc(&L.q, (q_len ? q_len : 1) * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMalloc(&L.items, (nitems ? nitems : 1) * sizeof(item)));
+    L.nitems = (unsigned int) nitems;
+    L.qsize = q_len;
+    if (q_len)
+        CUDA_CHECK(cudaMemcpy(L.q, q_ptr, q_len * sizeof(uint32_t),
+                    cudaMemcpyHostToDevice));
+    if (nitems)
+        CUDA_CHECK(cudaMemcpy(L.items, items_ptr, nitems * sizeof(item),
+                    cudaMemcpyHostToDevice));
     if (getenv("CADO_BWC_CUDA_VERBOSE")) {
         fprintf(stderr, "mm_impl=cuda: layout of %u rows, %u band(s), %zu"
                 " items, %zu indices: items %.2f s, upload %.2f s\n",
-                nmajor, nbands, items.size(), qsize, t1 - t0,
+                nmajor, nbands, nitems, q_len, t1 - t0,
                 wct_seconds() - t1);
         if (getenv("CADO_BWC_CUDA_LAYOUT_SUM"))
             fprintf(stderr, "mm_impl=cuda: layout sums %016llx %016llx\n",
-                    (unsigned long long) layout_sum(q, qsize),
-                    (unsigned long long) layout_sum(items.data(),
-                        items.size() * (sizeof(item) / sizeof(uint32_t))));
+                    (unsigned long long) layout_sum(q_ptr, q_len),
+                    (unsigned long long) layout_sum(items_ptr,
+                        nitems * (sizeof(item) / sizeof(uint32_t))));
     }
     return 1;
 }

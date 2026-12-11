@@ -52,6 +52,11 @@ cmake_minimum_required(VERSION 3.18.0)
 
 project(CADO_NFS)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING
+        "Choose the type of build (Debug, Release, RelWithDebInfo, MinSizeRel)" FORCE)
+endif()
+
 # Enable native C++20. On the other hand, we've given up on c++20
 # modules.
 set(CMAKE_CXX_STANDARD 20)
@@ -90,6 +95,10 @@ if(ENABLE_CUDA)
                     set(CMAKE_CUDA_ARCHITECTURES "100-real;120-real;120-virtual")
                 endif()
             endif()
+        endif()
+        if(NOT DEFINED CMAKE_CUDA_FLAGS_RELWITHDEBINFO)
+            set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O3 -g0 -DNDEBUG" CACHE STRING
+                "Flags used by the CUDA compiler during RELWITHDEBINFO builds.")
         endif()
         enable_language(CUDA)
         set(CMAKE_CUDA_STANDARD 20)
