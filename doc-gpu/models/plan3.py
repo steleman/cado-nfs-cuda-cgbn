@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Server counts for RSA-1024/2048 in 3, 6 and 12 months (sieving + linear algebra + serial stages),
+"""Server counts for RSA-1024/2048 in 3, 6 and 12 months (sieving + linear algebra with lingen + serial stages),
 choosing the over-sieving level measured on the c160. Uses extrap3.py."""
 import math, sys
 import os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

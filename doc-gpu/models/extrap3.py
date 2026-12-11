@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Three-point (c140, c160, c180) extrapolation of GPU NFS to RSA-1024 and RSA-2048
+"""Three-point (c140, c160, c180; the c180 point is the measured c180r6 run) extrapolation of GPU NFS to RSA-1024 and RSA-2048
 on dual-Xeon servers with 8 TB RAM and 8x RTX PRO 6000 / B200 / H200.
 All production figures are model estimates from measurements on one RTX PRO 4500."""
 import math, json, sys
@@ -14,8 +14,22 @@ YEAR = 365.25*86400
 
 # --- measured sieving, dev box, in GPU-seconds (GPU siever alone) ---
 # c140r6: tuned params.c140, no CPU clients; c160r6: tuned, CPU clients made 8.9% -> GPU-only = wall/(1-0.089)
-# c180: GPU-sweep winner (I=14, lim 250M/140M, 2LP, qmin 15-45M), GPU-only model 50.8-58.8 h (validated on base: q_end 131M)
-SIEVE = {'c140': (1974, 1974), 'c160': (16961/(1-0.089),)*2, 'c180': (50.8*3600, 58.8*3600)}
+# c180: measured, c180r6 (round-4 sweep winner: I=14, stock lim, 2LP mfb 62/64, qmin 15M, q up to 428M; 3 CPU clients
+# of 8 threads). Sieving span 277,517 s in two parts (stopped and resumed), 315.27M raw relations, of which the CPU
+# clients found 8.86%. GPU-only seconds = all relations / GPU rate.
+#   upper value: as run, 84.6 h. 88.9% of it ran with one las per workunit (gap of 2.34 s per workunit).
+#   lower value: today's code, 75.8 h: the 12,823 GPU workunits of the first part at the gap measured after the
+#                resume with the persistent las (0.11 s), and without the 314 s the GPU waited for a filtering pass.
+# The sweep estimate this replaces was 50.8-58.8 h: the 2LP run needed 315M raw relations, not 269M.
+C180R6 = dict(span=277517, gpu_rels=287324025, cpu_rels=27948355, gpu_wus_part1=12823, gap_old=2.34, gap_new=0.11,
+              gpu_idle=314, rows=19760737, row_weight=170.2, krylov_s=36625.49, mksol_s=18310.81,
+              products=309248+154624, lingen_s=217.24, filter_s=952, sqrt_s=919.7+74.6)
+_r6 = C180R6
+_rels = _r6['gpu_rels'] + _r6['cpu_rels']
+_gpu_s_today = _r6['span'] - _r6['gpu_wus_part1']*(_r6['gap_old']-_r6['gap_new']) - _r6['gpu_idle']
+SIEVE = {'c140': (1974, 1974), 'c160': (16961/(1-0.089),)*2,
+         'c180': (_rels/(_r6['gpu_rels']/_gpu_s_today), _rels/(_r6['gpu_rels']/_r6['span']))}
+SIEVE_C180_SWEEP = (50.8*3600, 58.8*3600)           # the estimate used before c180r6
 SIEVE_C180_MEAS_UNTUNED = 338298/(1-0.166)          # c180r4, stock params, GPU-only equivalent
 def slope(a, b, va, vb): return math.log(vb/va)/math.log(Lr[b]/Lr[a])
 E_140_160 = slope('c140', 'c160', SIEVE['c140'][0], SIEVE['c160'][0])
@@ -25,15 +39,18 @@ xs = [math.log(Lr[k]) for k in ('c140', 'c160', 'c180')]
 ys = [math.log(SIEVE['c140'][0]), math.log(SIEVE['c160'][0]), math.log(math.sqrt(SIEVE['c180'][0]*SIEVE['c180'][1]))]
 mx, my = sum(xs)/3, sum(ys)/3
 E_FIT = sum((x-mx)*(y-my) for x, y in zip(xs, ys))/sum((x-mx)**2 for x in xs)
-E_RANGE = (1.00, 1.03)     # anchored at c180; theory 1, local c160->c180 slope 0.97-1.03
+# Anchored at c180. Lower exponent: theory 1, which is also the c140->c180 chord (0.98-1.01) and the three-point fit.
+# Upper exponent: the local c160->c180 slope of the run as measured (1.18).
+E_RANGE = (1.00, E_160_180[1])
 
 def dev_gpu_seconds(target):
     r = Lr[target]/Lr['c180']
     return (SIEVE['c180'][0]*r**E_RANGE[0], SIEVE['c180'][1]*r**E_RANGE[1])
 
 # --- servers: sieving rate in dev-GPU units; GPU part and CPU-client part separately ---
-# dev CPU clients (24 threads of the i9) = 0.166/(1-0.166) = 0.199 dev-GPU at c180.
-CPU_UNIT = 0.166/(1-0.166)
+# dev CPU clients (24 threads of the i9) at c180r6, in units of the dev GPU with today's code: 0.087
+# (c180r4, stock parameters: 0.199; the GPU gained more from the tuned parameters than the CPU siever did).
+CPU_UNIT = (_r6['cpu_rels']/_r6['span'])/(_r6['gpu_rels']/_gpu_s_today)
 # Xeon server: ~256 threads, GPU las ~2 threads per GPU -> ~240 threads for CPU clients, at ~0.8 of an i9 thread.
 CPU_SERVER = 240*0.8/24*CPU_UNIT
 GPU_SERVER = {'RTX PRO 6000': 8*188/82, 'B200': 8*148/82, 'H200': 8*132/82,
@@ -41,24 +58,32 @@ GPU_SERVER = {'RTX PRO 6000': 8*188/82, 'B200': 8*148/82, 'H200': 8*132/82,
 SERVERS = {k: v + CPU_SERVER for k, v in GPU_SERVER.items()}
 
 # --- linear algebra ---
-# dev rate from c180r4: 503,808 products of W = 3.694e9 entries in 65,578 s
-DEV_RATE = 503808*3.694e9/65578
+# dev rate from c180r6: 463,872 products (krylov + mksol) of W = 19.76M x 170.2 = 3.363e9 entries in 54,936 s
+# (c180r4: 503,808 products of 3.694e9 entries in 65,578 s, the same rate within 0.1%)
+C180_ROWS, C180_ROW_WEIGHT = _r6['rows'], _r6['row_weight']
+DEV_RATE = _r6['products']*C180_ROWS*C180_ROW_WEIGHT/(_r6['krylov_s']+_r6['mksol_s'])
 LA_RATE = {'RTX PRO 6000': DEV_RATE*1.79/0.896, 'B200': DEV_RATE*8.0/0.896, 'H200': DEV_RATE*4.8/0.896}
 NET_BW = 50e9          # 400 Gb/s per GPU between servers
 RSA260_FACTOR = 6.0    # RSA-260's LA scaled by rows^2 is ~6x our compute model (99-446 vs 15-75 B200-years)
 def matrix(target):
     s = math.sqrt(Lr[target]/Lr['c180'])
-    rows = (6.56e8*math.sqrt(Lr[target]/L(862)), 21.49e6*s)     # from RSA-260 / from c180r4
-    W = (rows[0]*150, rows[1]*172)
+    rows = (6.56e8*math.sqrt(Lr[target]/L(862)), C180_ROWS*s)     # from RSA-260 / from c180r6
+    W = (rows[0]*150, rows[1]*C180_ROW_WEIGHT)
     return rows, W
 
 OS = [(0, 1.000, 1.000), (10, 1.098, 0.716), (22, 1.216, 0.541), (33, 1.332, 0.442), (45, 1.450, 0.379), (52, 1.519, 0.351)]
 OS_ROWS = {0: 1.0, 10: 0.847, 22: 0.738, 33: 0.668, 45: 0.617, 52: 0.595}
 
 S_MAX, G_SEQ_MAX = 16, 1024
+SERIAL_SPEEDUP = 3     # production server vs the dev box, for filtering, lingen and the square root
+def lingen_time(N, s):
+    # c180r6: 217 s for 19.76M rows (GPU lingen, dev box). Quasi-linear in the sequence length, N (ln N)^2;
+    # s times as many sequences make the matrix polynomial s times wider and s times shorter: s^3/s = s^2.
+    return C180R6['lingen_s']*(N/C180_ROWS)*(math.log(N)/math.log(C180_ROWS))**2*s*s/SERIAL_SPEEDUP
+
 def la_time(N, W, rate, G, s, k):
     P = 3*N/128
-    return P*W*k/(G*rate) + P*16*N/(NET_BW*math.sqrt(G*s))   # compute (x k) + vector exchange
+    return P*W*k/(G*rate) + P*16*N/(NET_BW*math.sqrt(G*s)) + lingen_time(N, s)   # compute (x k) + vector exchange + lingen
 
 def la_best(N, W, rate, gpus, k):
     best = None
@@ -70,16 +95,18 @@ def la_best(N, W, rate, gpus, k):
     return best
 
 def serial_days(target, f_rel):
-    # filtering ~ linear in relations: c180 accepted pass 1041 s for 283M raw on 32 threads; production server ~3x
-    raw = 2.83e8*math.sqrt(Lr[target]/Lr['c180'])*f_rel
-    filt = 1041*raw/2.83e8/3
-    sqrt_ = 646*(math.sqrt(Lr[target]/Lr['c180']))**1.1/3
+    # filtering ~ linear in relations: c180r6 accepted pass 952 s for 315M raw on 32 threads; production server ~3x
+    # square root + characters: 994 s in c180r6 (646 s in c180r4; it depends on the number of dependencies tried)
+    raw = _rels*math.sqrt(Lr[target]/Lr['c180'])*f_rel
+    filt = C180R6['filter_s']*raw/_rels/SERIAL_SPEEDUP
+    sqrt_ = C180R6['sqrt_s']*(math.sqrt(Lr[target]/Lr['c180']))**1.1/SERIAL_SPEEDUP
     return (filt+sqrt_)/86400, raw
 
 if __name__ == '__main__':
     R = {}
     print('L ratios vs c180:', {k: f"{Lr[k]/Lr['c180']:.4g}" for k in Lr})
     print(f'sieving exponents: c140->c160 {E_140_160:.3f}, c160->c180 {E_160_180[0]:.3f}-{E_160_180[1]:.3f}, 3-pt fit {E_FIT:.3f}; untuned c180 slope {slope("c160","c180",SIEVE["c160"][0],SIEVE_C180_MEAS_UNTUNED):.3f}')
+    print(f'c180 anchor: {SIEVE["c180"][0]:.0f}-{SIEVE["c180"][1]:.0f} dev GPU-s ({SIEVE["c180"][0]/3600:.1f}-{SIEVE["c180"][1]/3600:.1f} h; sweep estimate was {SIEVE_C180_SWEEP[0]/3600:.1f}-{SIEVE_C180_SWEEP[1]/3600:.1f} h); c140->c180 chord {slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][0]):.3f}-{slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][1]):.3f}; exponent range {E_RANGE[0]:.3f}-{E_RANGE[1]:.3f}')
     print(f'CPU per server {CPU_SERVER:.2f} dev-GPU; servers', {k: round(v, 1) for k, v in SERVERS.items()})
     print(f'dev LA rate {DEV_RATE:.3g}; LA rates', {k: f'{v:.3g}' for k, v in LA_RATE.items()})
     for tgt in ('RSA-1024', 'RSA-2048'):
@@ -97,4 +124,4 @@ if __name__ == '__main__':
                 for rc in (0, 1):
                     f0 = la_best(rows[rc], Ws[rc], LA_RATE[g], S_MAX*G_SEQ_MAX, k)
                     sd = serial_days(tgt, 1.0)[0]
-                    print(f'  LA floor {g:12s} {kn:7s} rows {rows[rc]:.2g}: {f0[0]/86400:.4g} d (G={f0[1]}, s={f0[2]}), +filter/sqrt {sd:.3g} d')
+                    print(f'  LA floor {g:12s} {kn:7s} rows {rows[rc]:.2g}: {f0[0]/86400:.4g} d incl. lingen {lingen_time(rows[rc], f0[2])/86400:.3g} d (G={f0[1]}, s={f0[2]}), +filter/sqrt {sd:.3g} d')
