@@ -46,7 +46,8 @@ Environment switches:
 | --- | --- |
 | `CADO_BWC_CUDA_RESIDENT=0` | vectors on the host (copies around each product) |
 | `CADO_BWC_GPU_COMM=nccl\|mpi` | multi-GPU transport (default NCCL if built in; set by `comm=`); a transport the build lacks stops the job |
-| `CADO_BWC_CUDA_VERBOSE=1` | per-process product count and kernel/copy times |
+| `CADO_BWC_CUDA_VERBOSE=1` | per-process product count and kernel/copy times; per layout, the time to make its items and to upload it |
+| `CADO_BWC_CUDA_LAYOUT_SUM=1` | with `CADO_BWC_CUDA_VERBOSE`: two checksums of each layout (indices, items), to compare two builds |
 | `CADO_BWC_CUDA_BANDS=<n>` | column bands of the gather product (default: from the L2 size, see below) |
 | `CADO_BWC_CUDA_TRANSPOSE=0` | keep the atomic scatter for the other direction (default: a transposed copy, see below) |
 | `CADO_BWC_SIMULATE_GPUS=<n>` | testing: pretend there are n GPUs (they share the real ones; pass it to the ranks with `mpi_extra_args="-x CADO_BWC_SIMULATE_GPUS"`) |

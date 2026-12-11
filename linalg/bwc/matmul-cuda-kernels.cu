@@ -335,6 +335,17 @@ static double wct_seconds()
             std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+/* CADO_BWC_CUDA_LAYOUT_SUM=1 (with CADO_BWC_CUDA_VERBOSE): a checksum of
+ * the indices and of the items of each layout, to compare two builds */
+static uint64_t layout_sum(const void * p, size_t nwords32)
+{
+    const uint32_t * w = (const uint32_t *) p;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t k = 0 ; k < nwords32 ; k++)
+        h = (h ^ w[k]) * 0x100000001b3ull;
+    return h;
+}
+
 static void free_layout(layout & L)
 {
     cudaFree(L.q);
@@ -354,6 +365,7 @@ static int build_layout(int dev, const uint32_t * q, size_t qsize,
         return 0;
     }
     unsigned int const nbands = choose_bands(dev, nminor, words);
+    double const t0 = wct_seconds();
     std::vector<item> items;
     std::vector<uint32_t> qb;
     if (nbands > 1)
@@ -374,6 +386,7 @@ static int build_layout(int dev, const uint32_t * q, size_t qsize,
     }
     size_t const bytes = (qsize ? qsize : 1) * sizeof(uint32_t)
         + (items.empty() ? 1 : items.size()) * sizeof(item);
+    double const t1 = wct_seconds();
     if (need_room) {
         size_t fr = 0, tot = 0;
         CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
@@ -387,6 +400,17 @@ static int build_layout(int dev, const uint32_t * q, size_t qsize,
                 cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(L.items, items.data(),
                 items.size() * sizeof(item), cudaMemcpyHostToDevice));
+    if (getenv("CADO_BWC_CUDA_VERBOSE")) {
+        fprintf(stderr, "mm_impl=cuda: layout of %u rows, %u band(s), %zu"
+                " items, %zu indices: items %.2f s, upload %.2f s\n",
+                nmajor, nbands, items.size(), qsize, t1 - t0,
+                wct_seconds() - t1);
+        if (getenv("CADO_BWC_CUDA_LAYOUT_SUM"))
+            fprintf(stderr, "mm_impl=cuda: layout sums %016llx %016llx\n",
+                    (unsigned long long) layout_sum(q, qsize),
+                    (unsigned long long) layout_sum(items.data(),
+                        items.size() * (sizeof(item) / sizeof(uint32_t))));
+    }
     return 1;
 }
 
