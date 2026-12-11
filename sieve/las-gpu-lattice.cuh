@@ -24,42 +24,45 @@ static __device__ __forceinline__ uint32_t mod_signed(int64_t a, uint32_t p)
     return (uint32_t) (r < 0 ? r + p : r);
 }
 
-/* 1/a mod p, 0 if not invertible */
-static __device__ uint32_t inv_mod(uint32_t a, uint32_t p)
+/* 1/a mod p, 0 if not invertible (32-bit unsigned Euclidean; all r, u <= p) */
+static __device__ __forceinline__ uint32_t inv_mod(uint32_t a, uint32_t p)
 {
     if (a == 0) return 0;
-    int64_t r0 = p, r1 = a, u0 = 0, u1 = 1;
+    uint32_t r0 = p, r1 = a, u0 = 0, u1 = 1;
+    uint32_t odd = 0;
     while (r1) {
-        int64_t const q = r0 / r1;
-        int64_t t = r0 - q * r1; r0 = r1; r1 = t;
-        t = u0 - q * u1; u0 = u1; u1 = t;
+        uint32_t const q = r0 / r1;
+        uint32_t const r2 = r0 - q * r1; r0 = r1; r1 = r2;
+        uint32_t const u2 = u0 + q * u1; u0 = u1; u1 = u2;
+        odd ^= 1u;
     }
     if (r0 != 1) return 0;
-    return (uint32_t) (u0 < 0 ? u0 + p : u0);
+    return odd ? u0 : (u0 ? p - u0 : 0);
 }
 
-/* xgcd_ul of utils/gcd.c */
-static __device__ unsigned long xgcd_ul(unsigned long * xa, unsigned long a, unsigned long b)
+/* xgcd_u32: 32-bit version of utils/gcd.c's xgcd_ul */
+static __device__ __forceinline__ uint32_t xgcd_u32(uint32_t * xa, uint32_t a, uint32_t b)
 {
     if (b == 0) { *xa = 1; return a; }
     if (b == a) { *xa = 0; return a; }
-    unsigned long r0 = b, r1 = a, u0 = 0, u1 = 1;
-    unsigned int i = 0;
-    for (; r1 > 0; i++) {
-        unsigned long const q = r0 / r1;
-        unsigned long const r2 = r0 - q * r1;
-        unsigned long const u2 = u0 + q * u1;
+    uint32_t r0 = b, r1 = a, u0 = 0, u1 = 1;
+    uint32_t odd = 0;
+    while (r1 > 0) {
+        uint32_t const q = r0 / r1;
+        uint32_t const r2 = r0 - q * r1;
+        uint32_t const u2 = u0 + q * u1;
         r0 = r1; r1 = r2;
         u0 = u1; u1 = u2;
+        odd ^= 1u;
     }
-    if ((i & 1U) == 0 && u0) u0 = b / r0 - u0;
+    if (!odd && u0) u0 = b / r0 - u0;
     *xa = u0;
     return r0;
 }
 
 struct pli_t { uint32_t mi0, j0, i1, j1; };
 
-static __device__ void reduce_with_vertical_vector(pli_t & L, uint32_t I)
+static __device__ __forceinline__ void reduce_with_vertical_vector(pli_t & L, uint32_t I)
 {
     uint32_t const a = (I - 1) % L.mi0;
     uint32_t mi2 = (I - 1) - a - L.i1;
@@ -72,7 +75,7 @@ static __device__ void reduce_with_vertical_vector(pli_t & L, uint32_t I)
 }
 
 /* reduce_plattice_simplistic */
-static __device__ void reduce(pli_t & L, uint32_t I)
+static __device__ __forceinline__ void reduce(pli_t & L, uint32_t I)
 {
     if (L.i1 == 0 || (L.j1 > 1 && L.mi0 < I)) {
         reduce_with_vertical_vector(L, I);
@@ -121,8 +124,18 @@ static __device__ void reduce(pli_t & L, uint32_t I)
 static __device__ int setup_lattice(lfg_lat const & lat, lfg_qinfo const & Q,
         lfg_state & st, lfg_special & sp)
 {
-    for (int k = 0; k < Q.nqfac; k++)
-        if (Q.qfac[k] == lat.p) return 0;
+    uint64_t const lp = lat.p;
+    int const nq = Q.nqfac;
+    if (nq > 0 && Q.qfac[0] == lp) return 0;
+    if (nq > 1) {
+        if (Q.qfac[1] == lp) return 0;
+        if (nq > 2 && Q.qfac[2] == lp) return 0;
+        if (nq > 3 && Q.qfac[3] == lp) return 0;
+        if (nq > 4 && Q.qfac[4] == lp) return 0;
+        if (nq > 5 && Q.qfac[5] == lp) return 0;
+        if (nq > 6 && Q.qfac[6] == lp) return 0;
+        if (nq > 7 && Q.qfac[7] == lp) return 0;
+    }
     uint32_t const p = lat.q;   /* the modulus: p^k */
 
     /* fb_root_in_qlattice_31bits */
@@ -155,9 +168,9 @@ static __device__ int setup_lattice(lfg_lat const & lat, lfg_qinfo const & Q,
     if (!proj) {
         L.mi0 = p; L.j0 = 0; L.i1 = r; L.j1 = 1;
     } else {
-        unsigned long t;
-        unsigned long const g = xgcd_ul(&t, r, p);
-        L.mi0 = (uint32_t) (p / g); L.j0 = 0; L.i1 = (uint32_t) t; L.j1 = (uint32_t) g;
+        uint32_t t;
+        uint32_t const g = xgcd_u32(&t, r, p);
+        L.mi0 = p / g; L.j0 = 0; L.i1 = t; L.j1 = g;
     }
     reduce(L, I);
 

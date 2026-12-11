@@ -852,3 +852,44 @@ Product of the primes below 2^30 (once, then read from the batch file):
 the number of candidates, which is why batches had to be large. Still to
 measure, with the GPU free: whether batch mode beats the GPU
 cofactorization in las at c160-c180 (and with three large primes).
+
+## Siever kernel optimizations at c180 (Dec 2026)
+
+Steady-state persistent `las` benchmark at c180r6 (`I = 14`, `lim0 = 167874892`,
+`lim1 = 91296860`, two large primes, `-t Machine,8,4`, two 25,000 special-q
+ranges after warm-up, RTX PRO 4500 Blackwell): `r2 / r3` wall time dropped from
+`15.93 / 16.64 s` (`32.57 s`, `-O3 -g0 -DNDEBUG` baseline; `14.93 / 15.65 s` on
+the earlier Dec 8 build) to **`11.63 / 12.28 s` (`23.91 s`, -26.6% / 1.36x)**,
+with identical sorted relation hashes on all three ranges (`f542857d`,
+`4cfea6f4`, `c414d72c`) and 0 mismatches across 4.24 billion coprime positions
+under `CADO_LAS_GPU_SIEVE_CHECK=1` (`I = 13, 14, 15`):
+
+- **Auto-bucketing for skewed q-lattices (`auto_buckets`)**: `(area >> slab_log) >= 32`
+  silently disabled bucket sieving on the ~24% of `I = 14` special-q where
+  `J < 8192`, forcing all 14.7M primes through `lsg_resieve_sieve` across every
+  slab. Buckets now stay enabled whenever `nslabs >= 32 || (nslabs >= 8 && nbk_primes >= 2000000)`.
+- **Zero local stack spills across all siever kernels (`STACK: 0`)**: unrolling
+  the `Q.qfac[0..7]` check in `setup_walk` / `setup_lattice` eliminated the
+  120-byte local stack frame caused by dynamic indexing of the 112-byte `lfg_qinfo`
+  kernel parameter in `lsg_bucket_fill_direct`, `lsg_bucket_fill`, and `lsg_large`
+  (saving ~1.7 GB of local-memory traffic per special-q and -4.2% wall time alone).
+  `inv_mod` and `xgcd_u32` use 32-bit unsigned arithmetic, and `lsg_bucket_fill_direct`
+  skips dead `cst`/`X` writes on the final superslab.
+- **`lsg_bucket_resieve`**: rewritten to one block per tile reading only its 8-word
+  (32 B) summary slice, skipping empty tiles immediately, and scanning only
+  `bkcnt[tile]` entries with `uint4` loads (no `u / bkcap` divisions; 2.13x faster).
+- **`lsg_small_tiles`**: host strips pattern-summed entries and precomputes 32-bit
+  Barrett reciprocals into 16-byte `lsg_tile_entry` structs, specializes
+  `template<bool ONE_ROW>` for `logI == TILE_LOG`, and reads buckets via `uint4`
+  loads (`bkcap` rounded to a multiple of 4).
+- **`lsg_norms` / `lsg_norms_alg`**: warp-cooperative coalesced `uint4` fills with
+  lane-0 FP64 row evaluation for the rational side (4.5x faster), and a stack-free
+  1-thread-per-segment `direct_writer` for the algebraic side.
+- **`lsg_resieve_small`**: compact 16-byte `lsg_rs_fast` table for odd affine
+  primes using Granlund-Montgomery exact-divisibility `(uint32_t)(ad * inv) <= lim`
+  with `uint4` `__ldg` loads (1.54x faster).
+- **`lsg_resieve_sieve` / `lsg_resieve_large`**: dynamic shared memory sized to
+  `nsummary` words (8 KB at `slab = 2^22` instead of 16 KB static) and `4 * nsm`
+  blocks to reduce L2/SM contention across concurrent subjobs.
+- **`CADO_LAS_GPU_PROF=1`**: lightweight per-phase CUDA-event profiler (disabled
+  by default).

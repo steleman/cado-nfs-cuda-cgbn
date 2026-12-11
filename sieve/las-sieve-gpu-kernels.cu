@@ -68,83 +68,61 @@ __device__ __forceinline__ uint8_t compute_y(double G, double offset, double mod
     return (uint8_t) (int) y;
 }
 
-/* The lognorm algorithm is sequential along a row: one thread per row
- * (it was a warp per row, all 32 lanes computing the same values, which
- * kept the FP64 pipe 72% busy for nothing). Each thread writes its row
- * through a 16-byte buffer, so that the stores are 16 bytes wide. */
-struct row_writer {
+/* Warp-cooperative lognorm writer: lane 0 executes the exact sequential
+ * FP64 row algorithm (avoiding 32x FP64 pipe pressure) and records each
+ * fill of >= 64 bytes into a small per-warp shared-memory command list;
+ * all 32 lanes then write those runs as coalesced 512-byte/warp uint4
+ * stripes. Stores stay strictly within [pos, pos + n) so segments of
+ * lsg_norms_alg never overwrite each other, and there is no local buf[]. */
+#define NORM_WARPS 4
+#define NORM_CMDS 64
+struct warp_writer {
     uint8_t * base;     /* the row, 16-byte aligned */
     uint32_t pos;       /* next position in the row */
-    uint32_t buf[4];
-    __device__ __forceinline__ void flush()
-    {
-        *(uint4 *) (base + (pos & ~15u)) = make_uint4(buf[0], buf[1], buf[2], buf[3]);
-    }
+    uint64_t * cmds;    /* per-warp shared command buffer (NORM_CMDS entries) */
+    uint32_t ncmd;
     __device__ __forceinline__ void put(uint8_t y)
     {
-        uint32_t const k = pos & 15;
-        uint32_t & w = buf[k >> 2];
-        uint32_t const sh = 8 * (k & 3);
-        w = (w & ~(0xffu << sh)) | ((uint32_t) y << sh);
-        if (k == 15) flush();
-        pos++;
+        base[pos++] = y;
     }
     __device__ __forceinline__ void fill(uint8_t y, size_t n)
     {
-        for ( ; n && (pos & 15) ; n--) put(y);
+        if (!n) return;
+        if (n >= 64 && ncmd < NORM_CMDS) {
+            cmds[ncmd++] = ((uint64_t) y << 48) | ((uint64_t) pos << 24) | (uint64_t) n;
+            pos += (uint32_t) n;
+            return;
+        }
+        uint32_t p = pos;
+        uint32_t const end = p + (uint32_t) n;
+        for ( ; p < end && (p & 15u) ; p++) base[p] = y;
         uint32_t const r = 0x01010101u * y;
-        for ( ; n >= 16 ; n -= 16, pos += 16)
-            *(uint4 *) (base + pos) = make_uint4(r, r, r, r);
-        for ( ; n ; n--) put(y);
+        for ( ; p + 16u <= end ; p += 16u)
+            *(uint4 *) (base + p) = make_uint4(r, r, r, r);
+        for ( ; p < end ; p++) base[p] = y;
+        pos = end;
     }
 };
 
-/* A row_writer for a segment of a row that other threads write the rest
- * of: whole 16-byte chunks inside [lo, ...) are stored at once, the
- * partial ones at the segment's ends byte by byte, so that the segments
- * of a row never overwrite each other. */
-struct seg_writer {
-    uint8_t * base;     /* the row, 16-byte aligned */
-    uint32_t pos;       /* next position in the row */
-    uint32_t lo;        /* the segment's first position */
-    uint32_t buf[4];
-    __device__ __forceinline__ void store_bytes(uint32_t from, uint32_t to)
-    {
-        for (uint32_t k = from; k < to; k++)
-            base[k] = (uint8_t) (buf[(k & 15) >> 2] >> (8 * (k & 3)));
-    }
-    __device__ __forceinline__ void flush()
-    {
-        uint32_t const c = pos & ~15u;
-        if (c >= lo)
-            *(uint4 *) (base + c) = make_uint4(buf[0], buf[1], buf[2], buf[3]);
-        else
-            store_bytes(lo, c + 16);
-    }
-    __device__ __forceinline__ void put(uint8_t y)
-    {
-        uint32_t const k = pos & 15;
-        uint32_t & w = buf[k >> 2];
-        uint32_t const sh = 8 * (k & 3);
-        w = (w & ~(0xffu << sh)) | ((uint32_t) y << sh);
-        if (k == 15) flush();
-        pos++;
-    }
-    __device__ __forceinline__ void fill(uint8_t y, size_t n)
-    {
-        for ( ; n && (pos & 15) ; n--) put(y);
+__device__ __forceinline__ void warp_flush_fills(uint8_t * base, const uint64_t * cmds,
+        uint32_t ncmd, uint32_t lane)
+{
+    ncmd = __shfl_sync(0xffffffffu, ncmd, 0);
+    for (uint32_t c = 0; c < ncmd; c++) {
+        uint64_t const cmd = cmds[c];
+        uint8_t const y = (uint8_t) (cmd >> 48);
+        uint32_t const pos = (uint32_t) ((cmd >> 24) & 0xffffffu);
+        uint32_t const end = pos + (uint32_t) (cmd & 0xffffffu);
+        uint32_t const p_lo = (pos + 15u) & ~15u;
+        uint32_t const p_hi = end & ~15u;
+        if (lane < p_lo - pos) base[pos + lane] = y;
         uint32_t const r = 0x01010101u * y;
-        for ( ; n >= 16 ; n -= 16, pos += 16)
-            *(uint4 *) (base + pos) = make_uint4(r, r, r, r);
-        for ( ; n ; n--) put(y);
+        uint4 const v4 = make_uint4(r, r, r, r);
+        for (uint32_t p = p_lo + lane * 16u; p < p_hi; p += 512u)
+            *(uint4 *) (base + p) = v4;
+        if (lane < end - p_hi) base[p_hi + lane] = y;
     }
-    /* the partial chunk at the end */
-    __device__ __forceinline__ void finish()
-    {
-        uint32_t const c = pos & ~15u;
-        if (c != pos) store_bytes(c > lo ? c : lo, pos);
-    }
-};
+}
 
 /* fill_rat_inner for one row j, positions i0 .. i1 (the writer is at i0) */
 template<typename W_t>
@@ -228,55 +206,77 @@ __device__ void fill_rat_row(W_t & W, int i0, int i1, unsigned int j,
 __global__ void lsg_norms(uint8_t * S, lsg_norm N, const double * G_end,
         const double * G_eq, int logI, uint32_t j_lo, uint32_t nrows)
 {
-    /* one thread per row; S starts at row j_lo */
-    uint32_t const drow = blockIdx.x * blockDim.x + threadIdx.x;
+    /* one warp per row; lane 0 runs FP64 fill_rat_row, all 32 lanes coalesce stores */
+    __shared__ uint64_t sh_cmds[NORM_WARPS][NORM_CMDS];
+    uint32_t const lane = threadIdx.x & 31u;
+    uint32_t const lwarp = threadIdx.x >> 5;
+    uint32_t const drow = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (drow >= nrows) return;
-    uint32_t const j = j_lo + drow;
-    int const I = 1 << logI;
-    int const i0 = -I / 2, i1 = I / 2;
-    row_writer W;
-    W.base = S + ((size_t) drow << logI);
-    W.pos = 0;
-    W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
-    if (j == 0) {
-        W.fill(255, 1 - i0);
-        W.put(N.origin);
-        W.fill(255, I - (1 - i0) - 1);
-        return;
-    }
-    if (N.degree <= 1) {
-        double const c = (N.u0 * 0.0 + N.u1 * 0.0) / 1;
-        fill_rat_row(W, i0, i1, j, N.u0, N.u1, c, N);
-        return;
-    }
-    /* fill_alg */
-    double const dj = 0.0, di = 0.0;
-    int Gi0 = i0;
-    double const jr = j + dj;
-    double mj1 = jr;
-    for (int d = N.degree; --d > 1;)
-        mj1 *= jr;
-    for (uint32_t k = 0; k < N.nseg; k++) {
-        double const r1 = G_end[k + 1];
-        double const e0 = G_eq[2 * k], e1 = G_eq[2 * k + 1];
-        double const x1 = jr * r1 - di;
-        int Gi1 = (int) (x1 + (x1 >= 0));
-        if (Gi0 >= i1) {
-            break;
-        } else if (Gi1 > Gi0) {
-            Gi1 = min(Gi1, i1);
-            fill_rat_row(W, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
-                    (e0 * dj + e1 * di) * mj1, N);
-            Gi0 = Gi1;
+    uint8_t * const row = S + ((size_t) drow << logI);
+    uint32_t ncmd = 0;
+    if (lane == 0) {
+        uint32_t const j = j_lo + drow;
+        int const I = 1 << logI;
+        int const i0 = -I / 2, i1 = I / 2;
+        warp_writer W { row, 0, sh_cmds[lwarp], 0 };
+        if (j == 0) {
+            W.fill(255, 1 - i0);
+            W.put(N.origin);
+            W.fill(255, I - (1 - i0) - 1);
+        } else if (N.degree <= 1) {
+            double const c = (N.u0 * 0.0 + N.u1 * 0.0) / 1;
+            fill_rat_row(W, i0, i1, j, N.u0, N.u1, c, N);
+        } else {
+            double const dj = 0.0, di = 0.0;
+            int Gi0 = i0;
+            double const jr = j + dj;
+            double mj1 = jr;
+            for (int d = N.degree; --d > 1;)
+                mj1 *= jr;
+            for (uint32_t k = 0; k < N.nseg; k++) {
+                double const r1 = G_end[k + 1];
+                double const e0 = G_eq[2 * k], e1 = G_eq[2 * k + 1];
+                double const x1 = jr * r1 - di;
+                int Gi1 = (int) (x1 + (x1 >= 0));
+                if (Gi0 >= i1) {
+                    break;
+                } else if (Gi1 > Gi0) {
+                    Gi1 = min(Gi1, i1);
+                    fill_rat_row(W, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
+                            (e0 * dj + e1 * di) * mj1, N);
+                    Gi0 = Gi1;
+                }
+            }
         }
+        ncmd = W.ncmd;
     }
+    warp_flush_fills(row, sh_cmds[lwarp], ncmd, lane);
 }
-/* The algebraic side (degree > 1): its rows are made of segments (the G
- * equations) that fill_rat_row does each from scratch, so a thread per
- * (segment, row) gives the bytes of lsg_norms, with chains several times
- * shorter (lsg_norms was the largest kernel: c140, I=13, 551 us a launch
- * on this side against 276 on the rational one). Thread t is segment
- * t / nrows of row t % nrows: a warp has the same segment of 32 rows. */
+/* Stack-free 1-thread-per-segment writer for lsg_norms_alg (no buf[4] local
+ * array spills, writes strictly within [pos, pos + n) so neighboring segments
+ * never overwrite each other). */
+struct direct_writer {
+    uint8_t * base;
+    uint32_t pos;
+    __device__ __forceinline__ void put(uint8_t y)
+    {
+        base[pos++] = y;
+    }
+    __device__ __forceinline__ void fill(uint8_t y, size_t n)
+    {
+        uint32_t p = pos;
+        uint32_t const end = p + (uint32_t) n;
+        for ( ; p < end && (p & 15u) ; p++) base[p] = y;
+        uint32_t const r = 0x01010101u * y;
+        for ( ; p + 16u <= end ; p += 16u)
+            *(uint4 *) (base + p) = make_uint4(r, r, r, r);
+        for ( ; p < end ; p++) base[p] = y;
+        pos = end;
+    }
+};
+
+/* The algebraic side (degree > 1): one thread per (segment, row), keeping
+ * warp-slot footprint low for concurrent subjobs while avoiding local stack. */
 __global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
         const double * G_eq, int logI, uint32_t j_lo, uint32_t nrows)
 {
@@ -289,9 +289,7 @@ __global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
     uint8_t * const row = S + ((size_t) drow << logI);
     if (j == 0) {
         if (k) return;
-        row_writer W;
-        W.base = row; W.pos = 0;
-        W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
+        direct_writer W { row, 0 };
         W.fill(255, 1 - i0);
         W.put(N.origin);
         W.fill(255, I - (1 - i0) - 1);
@@ -302,7 +300,6 @@ __global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
     double mj1 = jr;
     for (int d = N.degree; --d > 1;)
         mj1 *= jr;
-    /* where segment k starts: the loop of lsg_norms, without the fills */
     int Gi0 = i0;
     for (uint32_t k2 = 0; k2 < k; k2++) {
         double const x1 = jr * G_end[k2 + 1] - di;
@@ -317,25 +314,31 @@ __global__ void lsg_norms_alg(uint8_t * S, lsg_norm N, const double * G_end,
     int Gi1 = (int) (x1 + (x1 >= 0));
     if (Gi1 <= Gi0) return;
     Gi1 = min(Gi1, i1);
-    seg_writer W;
-    W.base = row;
-    W.pos = W.lo = (uint32_t) (Gi0 - i0);
-    W.buf[0] = W.buf[1] = W.buf[2] = W.buf[3] = 0;
+    direct_writer W { row, (uint32_t) (Gi0 - i0) };
     fill_rat_row(W, Gi0, Gi1, j, e0 * mj1, e1 * mj1,
             (e0 * dj + e1 * di) * mj1, N);
-    W.finish();
 }
 /* }}} */
 
 /* {{{ large primes */
 /* setup_lattice of las-gpu-lattice.cuh, but every lattice is walked
  * (the CPU's special cases enumerate the same points) */
-__device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & st,
+__device__ __forceinline__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & st,
         pli_t & Lout)
 {
     lfg_lat const & lat = E.L;
-    for (int k = 0; k < Q.nqfac; k++)
-        if (Q.qfac[k] == lat.p) return false;
+    uint64_t const lp = lat.p;
+    int const nq = Q.nqfac;
+    if (nq > 0 && Q.qfac[0] == lp) return false;
+    if (nq > 1) {
+        if (Q.qfac[1] == lp) return false;
+        if (nq > 2 && Q.qfac[2] == lp) return false;
+        if (nq > 3 && Q.qfac[3] == lp) return false;
+        if (nq > 4 && Q.qfac[4] == lp) return false;
+        if (nq > 5 && Q.qfac[5] == lp) return false;
+        if (nq > 6 && Q.qfac[6] == lp) return false;
+        if (nq > 7 && Q.qfac[7] == lp) return false;
+    }
     uint32_t const p = lat.q;
     uint32_t r;
     bool proj;
@@ -369,9 +372,9 @@ __device__ bool setup_walk(lsg_lat const & E, lfg_qinfo const & Q, lfg_state & s
     if (!proj) {
         L.mi0 = p; L.j0 = 0; L.i1 = r; L.j1 = 1;
     } else {
-        unsigned long t;
-        unsigned long const g = xgcd_ul(&t, r, p);
-        L.mi0 = (uint32_t) (p / g); L.j0 = 0; L.i1 = (uint32_t) t; L.j1 = (uint32_t) g;
+        uint32_t t;
+        uint32_t const g = xgcd_u32(&t, r, p);
+        L.mi0 = p / g; L.j0 = 0; L.i1 = t; L.j1 = g;
     }
     reduce(L, I);
     int const logI = Q.logI;
@@ -484,6 +487,13 @@ __global__ void lsg_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
 
 /* {{{ small primes, and the final values */
 
+/* compact entry for lsg_small_tiles (16 bytes, one uint4 load):
+ * mg = floor(2^32 / q) for division-free 32-bit Barrett modulo;
+ * g_lp packs g (0 for affine kind==0) in bits 0..23 and logp in bits 24..31 */
+struct __align__(16) lsg_tile_entry {
+    uint32_t q, r, mg, g_lp;
+};
+
 /* The logp of the entries P (q a power of 2, <= 256) that hit positions
  * i..i+3 of row j, one byte each: i == r j + I/2 (mod q), with j / g for
  * the projective ones (kind 1) on the rows j == 0 (mod g); bytewise sums,
@@ -497,8 +507,14 @@ __device__ __forceinline__ uint32_t pattern_word(const lsg_small * P, uint32_t n
         uint32_t const q = s.q;
         uint32_t jj = j;
         if (s.kind != 0) {
-            if (j % s.g) continue;
-            jj = j / s.g;
+            uint32_t const g = s.g;
+            if (!(g & (g - 1u))) {
+                if (j & (g - 1u)) continue;
+                jj = j >> (__ffs(g) - 1);
+            } else {
+                if (j % g) continue;
+                jj = j / g;
+            }
         }
         uint64_t const v = (uint64_t) s.r * jj + hI;
         for (uint32_t o = (uint32_t) (v - i) & (q - 1); o < 4; o += q)
@@ -506,111 +522,119 @@ __device__ __forceinline__ uint32_t pattern_word(const lsg_small * P, uint32_t n
     }
     return sum;
 }
+
+__device__ __forceinline__ uint32_t fast_mod_q(uint64_t v, uint32_t q, uint32_t mg)
+{
+    if (!(v >> 32)) {
+        if (q == 1u) return 0u;
+        uint32_t const v32 = (uint32_t) v;
+        uint32_t rem = v32 - __umulhi(v32, mg) * q;
+        if (rem >= q) rem -= q;
+        return rem;
+    }
+    return (uint32_t) (v % q);
+}
+
 /* threads of lsg_small_tiles, and the groups of 4 positions per thread */
 #define SMALL_THREADS 512
 #define SMALL_GROUPS ((1u << TILE_LOG) / (4 * SMALL_THREADS))
-__global__ void __launch_bounds__(SMALL_THREADS, 3) lsg_small_tiles(const lsg_small * E, uint32_t n,
-        uint32_t nwarp_entries, const lsg_small * P, uint32_t npat, uint32_t nodd,
-        uint32_t qodd, int logI, uint64_t lo,
+template<bool ONE_ROW>
+__global__ void __launch_bounds__(SMALL_THREADS, 3) lsg_small_tiles(
+        const lsg_tile_entry * E, uint32_t n, uint32_t nwarp_entries,
+        const lsg_small * P, uint32_t npat, uint32_t nodd,
+        int logI, uint64_t lo,
         const uint32_t * SSl, const uint8_t * norms, uint8_t * S,
         const uint32_t * bk, uint32_t bkcap, const uint32_t * bkcnt)
 {
     extern __shared__ uint32_t sh[];     /* 2^TILE_LOG 16-bit sums */
     uint32_t const npos = 1u << TILE_LOG;
-    /* positions relative to the slab; base is the absolute one */
     uint64_t const rel = (uint64_t) blockIdx.x << TILE_LOG;
     uint64_t const base = lo + rel;
     for (uint32_t k = threadIdx.x; k < npos / 2; k += blockDim.x) sh[k] = 0;
     __syncthreads();
 
     int const I = 1 << logI;
-    /* rows of the tile, and the part of each row that the tile covers */
     uint32_t const j0 = (uint32_t) (base >> logI);
-    uint32_t const nrows = logI >= TILE_LOG ? 1 : 1u << (TILE_LOG - logI);
-    uint32_t const ilo = logI >= TILE_LOG ? (uint32_t) (base & (I - 1)) : 0;
-    uint32_t const rowlen = logI >= TILE_LOG ? npos : (uint32_t) I;
+    uint32_t const nrows = ONE_ROW ? 1u : (logI >= TILE_LOG ? 1u : 1u << (TILE_LOG - logI));
+    uint32_t const ilo = ONE_ROW ? 0u : (logI >= TILE_LOG ? (uint32_t) (base & (I - 1)) : 0u);
+    uint32_t const rowlen = ONE_ROW ? npos : (logI >= TILE_LOG ? npos : (uint32_t) I);
 
-    /* The entries of q a power of 2 (q <= 256 among the warp entries; q = 1:
-     * projective, every position of their rows) are not sieved with atomics:
-     * their hits fall in few shared memory banks (all in one for q >= 64),
-     * and they were half the tiny primes' cost at c160. A thread's positions
-     * in a row (4 (threadIdx.x + 512 m) + b, byte b of a word) have one
-     * residue mod 256 per b
-     * when the rows have 256 positions or more, so each thread sums those
-     * entries once per row, at the end (pattern_word). The odd entries of
-     * q < qodd (P + npat, nodd of them: 3 and 5 by default, I >= 2^14)
-     * are summed per thread too, per group of 4 positions (the atomics of
-     * q < 16 were 13% of this kernel at c160). */
-    bool const pat = P != nullptr;
-    /* the bucket of the tile (lsg_bucket_fill) */
+    bool const pat = npat != 0;
+    /* the bucket of the tile (lsg_bucket_fill), vectorized uint4 loads */
     if (bk) {
         uint32_t const nb = min(bkcnt[blockIdx.x], bkcap);
         uint32_t const * const b = bk + (size_t) blockIdx.x * bkcap;
-        for (uint32_t k = threadIdx.x; k < nb; k += blockDim.x) {
-            uint32_t const v = b[k];
+        uint32_t const nb4 = nb >> 2;
+        const uint4 * const b4 = (const uint4 *) b;
+        for (uint32_t k = threadIdx.x; k < nb4; k += blockDim.x) {
+            uint4 const v4 = __ldg(b4 + k);
+            uint32_t const vs[4] = { v4.x, v4.y, v4.z, v4.w };
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                uint32_t const x = vs[u] >> 8;
+                atomicAdd(&sh[x >> 1], (vs[u] & 0xffu) << (16 * (x & 1)));
+            }
+        }
+        uint32_t const ktail = (nb4 << 2) + threadIdx.x;
+        if (ktail < nb) {
+            uint32_t const v = b[ktail];
             uint32_t const x = v >> 8;
             atomicAdd(&sh[x >> 1], (v & 0xffu) << (16 * (x & 1)));
         }
     }
-    /* a warp per (entry, row), the lanes along the row */
     unsigned const lane = threadIdx.x & 31;
     uint32_t const warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
     uint32_t const hI = (uint32_t) (I / 2);
-    uint32_t const npairs = n * nrows;
-    /* entries are sorted by q (host): the first nwarp_entries have many
-     * hits per row and get a warp per (entry, row); the others a lane */
-    uint32_t const nw = nwarp_entries * nrows;
+    uint32_t const npairs = ONE_ROW ? n : n * nrows;
+    uint32_t const nw = ONE_ROW ? nwarp_entries : nwarp_entries * nrows;
     for (uint32_t pr = warp; pr < nw; pr += nwarps) {
-        uint32_t const e = pr / nrows, dr = pr - e * nrows;
-        lsg_small const s = E[e];
-        uint32_t const q = s.q;
-        if (npat && !(q & (q - 1))) continue;
-        if ((q & 1) && q > 1 && q < qodd) continue;
+        uint32_t const e = ONE_ROW ? pr : pr / nrows;
+        uint32_t const dr = ONE_ROW ? 0u : pr - e * nrows;
+        uint4 const ew = __ldg((const uint4 *) (E + e));
+        uint32_t const q = ew.x, r = ew.y, mg = ew.z, g_lp = ew.w;
         uint32_t const j = j0 + dr;
         uint32_t jj = j;
-        if (s.kind != 0) {
-            if (j % s.g) continue;
-            jj = j / s.g;
+        uint32_t const g = g_lp & 0xffffffu;
+        if (g) {
+            if (j % g) continue;
+            jj = j / g;
         }
-        uint64_t const v = (uint64_t) s.r * jj + hI;
-        uint32_t start = v >> 32 ? (uint32_t) (v % q) : (uint32_t) v % q;
-        if (start < ilo) start += ((ilo - start + q - 1) / q) * q;
-        uint32_t const iend = ilo + rowlen;
-        uint32_t const add = (uint32_t) s.logp;
+        uint32_t start = fast_mod_q((uint64_t) r * jj + hI, q, mg);
+        if constexpr (!ONE_ROW) {
+            if (start < ilo) start += ((ilo - start + q - 1) / q) * q;
+        }
+        uint32_t const iend = ONE_ROW ? npos : ilo + rowlen;
+        uint32_t const add = g_lp >> 24;
         for (uint32_t i = start + lane * q; i < iend; i += 32 * q) {
-            /* not (0,0): every entry hits it, and past 65535 its 16-bit
-             * sum carried into its neighbour (1,0) in the same word (I >=
-             * 14). It is never a survivor; the CPU's value there is not
-             * used either. */
             if (j == 0 && i == hI) continue;
-            uint32_t const x = dr * rowlen + (i - ilo);
+            uint32_t const x = ONE_ROW ? i : dr * rowlen + (i - ilo);
             atomicAdd(&sh[x >> 1], add << (16 * (x & 1)));
         }
     }
     for (uint32_t pr = nw + threadIdx.x; pr < npairs; pr += blockDim.x) {
-        uint32_t const e = pr / nrows, dr = pr - e * nrows;
-        lsg_small const s = E[e];
-        uint32_t const q = s.q;
-        if ((q & 1) && q > 1 && q < qodd) continue;
+        uint32_t const e = ONE_ROW ? pr : pr / nrows;
+        uint32_t const dr = ONE_ROW ? 0u : pr - e * nrows;
+        uint4 const ew = __ldg((const uint4 *) (E + e));
+        uint32_t const q = ew.x, r = ew.y, mg = ew.z, g_lp = ew.w;
         uint32_t const j = j0 + dr;
         uint32_t jj = j;
-        if (s.kind != 0) {
-            if (j % s.g) continue;
-            jj = j / s.g;
+        uint32_t const g = g_lp & 0xffffffu;
+        if (g) {
+            if (j % g) continue;
+            jj = j / g;
         }
-        uint64_t const v = (uint64_t) s.r * jj + hI;
-        uint32_t start = v >> 32 ? (uint32_t) (v % q) : (uint32_t) v % q;
-        if (start < ilo) start += ((ilo - start + q - 1) / q) * q;
-        uint32_t const iend = ilo + rowlen;
-        uint32_t const add = (uint32_t) s.logp;
+        uint32_t start = fast_mod_q((uint64_t) r * jj + hI, q, mg);
+        if constexpr (!ONE_ROW) {
+            if (start < ilo) start += ((ilo - start + q - 1) / q) * q;
+        }
+        uint32_t const iend = ONE_ROW ? npos : ilo + rowlen;
+        uint32_t const add = g_lp >> 24;
         for (uint32_t i = start; i < iend; i += q) {
-            if (j == 0 && i == hI) continue;     /* (0,0): see above */
-            uint32_t const x = dr * rowlen + (i - ilo);
+            if (j == 0 && i == hI) continue;
+            uint32_t const x = ONE_ROW ? i : dr * rowlen + (i - ilo);
             atomicAdd(&sh[x >> 1], add << (16 * (x & 1)));
         }
     }
-    /* the odd pattern entries: w[m], the bytes of group m of the thread
-     * (positions 4 (threadIdx.x + SMALL_THREADS m) .. + 3 of the tile) */
     uint32_t w[SMALL_GROUPS];
 #pragma unroll
     for (uint32_t m = 0; m < SMALL_GROUPS; m++) w[m] = 0;
@@ -618,55 +642,68 @@ __global__ void __launch_bounds__(SMALL_THREADS, 3) lsg_small_tiles(const lsg_sm
     for (uint32_t e = 0; e < nodd; e++) {
         lsg_small const s = P[npat + e];
         uint32_t const q = s.q;
-        /* n mod q for n < 2^24 (q < 256) */
         uint32_t const mg = 0xffffffffu / q + 1;
 #define MODQ(n) ((n) - q * __umulhi((n), mg))
         uint32_t const hq = MODQ(hI), rq = MODQ(s.r);
-        /* o: the first hit at or after the group, minus its first position;
-         * the next group of the row is SMALL_THREADS * 4 further */
         uint32_t const d = MODQ(SMALL_THREADS * 4);
-        uint32_t prow = UINT32_MAX, o = 0;
-        bool skip = false;
+        if constexpr (ONE_ROW) {
+            uint32_t jj = j0;
+            if (s.kind != 0) {
+                if (j0 % s.g) continue;
+                jj = j0 / s.g;
+            }
+            uint32_t o = MODQ(rq * MODQ(jj) + hq) + q - MODQ(4 * threadIdx.x);
+            if (o >= q) o -= q;
 #pragma unroll
-        for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
-            uint32_t const k = 4 * (threadIdx.x + SMALL_THREADS * m);
-            uint32_t const dr = k >> logrow;
-            if (dr != prow) {
-                prow = dr;
-                uint32_t const j = j0 + dr;
-                uint32_t jj = j;
-                skip = false;
-                if (s.kind != 0) {
-                    skip = j % s.g;
-                    jj = j / s.g;
-                }
-                o = MODQ(rq * MODQ(jj) + hq) + q - MODQ(ilo + (k & (rowlen - 1)));
-                if (o >= q) o -= q;
-            } else {
+            for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
+                if (o < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * o));
+                if (o + q < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * (o + q)));
                 o = o >= d ? o - d : o + q - d;
             }
-            if (skip) continue;
-            /* bytewise: no carry into the next position ((0,0) has
-             * all the entries) */
-            if (o < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * o));
-            if (o + q < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * (o + q)));
+        } else {
+            uint32_t prow = UINT32_MAX, o = 0;
+            bool skip = false;
+#pragma unroll
+            for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
+                uint32_t const k = 4 * (threadIdx.x + SMALL_THREADS * m);
+                uint32_t const dr = k >> logrow;
+                if (dr != prow) {
+                    prow = dr;
+                    uint32_t const j = j0 + dr;
+                    uint32_t jj = j;
+                    skip = false;
+                    if (s.kind != 0) {
+                        skip = j % s.g;
+                        jj = j / s.g;
+                    }
+                    o = MODQ(rq * MODQ(jj) + hq) + q - MODQ(ilo + (k & (rowlen - 1)));
+                    if (o >= q) o -= q;
+                } else {
+                    o = o >= d ? o - d : o + q - d;
+                }
+                if (skip) continue;
+                if (o < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * o));
+                if (o + q < 4) w[m] = __vadd4(w[m], (uint32_t) s.logp << (8 * (o + q)));
+            }
         }
 #undef MODQ
     }
     __syncthreads();
-    /* 4 positions per thread at a time: the low bytes of the 16-bit sums
-     * (the final value is modulo 256, as the CPU's), and S = norm - sum
-     * clamped at 0, 4 bytes at a time */
     uint32_t prow = UINT32_MAX, psum = 0;
+    if constexpr (ONE_ROW) {
+        if (pat) psum = pattern_word(P, npat, j0, 4 * threadIdx.x, hI);
+    }
 #pragma unroll
     for (uint32_t m = 0; m < SMALL_GROUPS; m++) {
         uint32_t const k = 4 * (threadIdx.x + SMALL_THREADS * m);
         uint64_t const x = rel + k;
-        if (pat) {
-            uint32_t const dr = k >> logrow;
-            if (dr != prow) {
-                prow = dr;
-                psum = pattern_word(P, npat, j0 + dr, ilo + (k & (rowlen - 1)), hI);
+        if constexpr (!ONE_ROW) {
+            if (pat) {
+                uint32_t const dr = k >> logrow;
+                if (dr != prow) {
+                    prow = dr;
+                    psum = pattern_word(P, npat, j0 + dr, ilo + (k & (rowlen - 1)), hI);
+                }
             }
         }
         uint2 const a = *(const uint2 *) (SSl + (x >> 1));
@@ -765,10 +802,7 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap)
 {
-    /* a few blocks an SM, each over many lattices: copying the 16 KB
-     * summary into every block of 128 lattices was the main cost (most
-     * lattices have only a few points) */
-    __shared__ uint32_t sum_sh[SUMMARY_WORDS];
+    extern __shared__ uint32_t sum_sh[];
     for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
     __syncthreads();
     uint32_t const maskI = (1u << Q.logI) - 1;
@@ -800,11 +834,8 @@ __global__ void lsg_resieve_large(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
 }
 
 /* lsg_resieve_large on the slab [lo, hi), then lsg_large on the next one
- * [hi, hi2) (its sums SS2, cleared): at c140 a lattice has about three
- * points a slab, so both passes were mostly the work per lattice (its
- * position and steps); this pays it once a slab instead of twice. x_next
- * gets the position at hi: the start of the next slab, which the next
- * pass resieves from (written only if it changed, when x_next is x_cur). */
+ * [hi, hi2) (its sums SS2, cleared). Uses dynamic shared memory sized to
+ * nsummary words (8 KB at slab=2^22 instead of 16 KB static). */
 __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         const uint32_t * x_cur, const lsg_cst * cst, uint32_t * x_next,
         uint64_t lo, uint64_t hi, uint64_t hi2,
@@ -812,7 +843,7 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
         uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap, uint32_t * SS2)
 {
-    __shared__ uint32_t sum_sh[SUMMARY_WORDS];
+    extern __shared__ uint32_t sum_sh[];
     for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
     __syncthreads();
     uint32_t const maskI = (1u << Q.logI) - 1;
@@ -821,7 +852,7 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
             t += gridDim.x * blockDim.x) {
         uint64_t const x = x_cur[t];
         if (x >= hi2) {
-            if (x_next != x_cur) x_next[t] = x;
+            if (x_next != x_cur) x_next[t] = (uint32_t) x;
             continue;
         }
         lsg_cst const C = cst[t];
@@ -881,7 +912,7 @@ __global__ void lsg_resieve_sieve(const lsg_lat * lats, uint32_t n, lfg_qinfo Q,
 #define FILL_WT 32
 #define FILL_S 128
 __global__ void __launch_bounds__(256) lsg_bucket_fill(const lsg_lat * lats, uint32_t t0, uint32_t t1,
-        lfg_qinfo Q, bool first, uint32_t * X, lsg_cst * cst,
+        lfg_qinfo Q, bool first, bool last, uint32_t * X, lsg_cst * cst,
         uint64_t ulo, uint64_t uhi, uint32_t * bk, uint32_t * bkl, uint32_t bkcap,
         uint32_t * bkcnt, uint32_t * ovf)
 {
@@ -911,7 +942,7 @@ __global__ void __launch_bounds__(256) lsg_bucket_fill(const lsg_lat * lats, uin
                 lsg_lat const E = lats[t];
                 pli_t L {};
                 if (!setup_walk(E, Q, st, L)) st.x = UINT64_MAX;
-                cst[t] = make_cst(L, Q.logI, E.logp);
+                if (!last) cst[t] = make_cst(L, Q.logI, E.logp);
                 add = E.logp;
             } else {
                 uint64_t const x = X[t];
@@ -963,14 +994,16 @@ __global__ void __launch_bounds__(256) lsg_bucket_fill(const lsg_lat * lats, uin
             for (uint32_t k = threadIdx.x; k < FILL_WT; k += blockDim.x) s_cnt[k] = 0;
             __syncthreads();
         }
-        if (t < t1 && (first || st.x != UINT64_MAX)) X[t] = pos32(st.x);
+        if (!last && t < t1 && (first || st.x != UINT64_MAX)) X[t] = pos32(st.x);
     }
 }
 
 /* the lattices of q >= the fill window (FILL_WT tiles): a few points a
- * window, each sent directly (a global atomic, two writes) */
+ * window, each sent directly (a global atomic, two writes).
+ * When last is true (the final or only superslab), cst and X are never
+ * read again and their writes are skipped. */
 __global__ void lsg_bucket_fill_direct(const lsg_lat * lats, uint32_t t0, uint32_t t1,
-        lfg_qinfo Q, bool first, uint32_t * X, lsg_cst * cst,
+        lfg_qinfo Q, bool first, bool last, uint32_t * X, lsg_cst * cst,
         uint64_t ulo, uint64_t uhi, uint32_t * bk, uint32_t * bkl, uint32_t bkcap,
         uint32_t * bkcnt, uint32_t * ovf)
 {
@@ -982,11 +1015,10 @@ __global__ void lsg_bucket_fill_direct(const lsg_lat * lats, uint32_t t0, uint32
         lsg_lat const E = lats[t];
         pli_t L {};
         if (!setup_walk(E, Q, st, L)) st.x = UINT64_MAX;
-        lsg_cst const C = make_cst(L, Q.logI, E.logp);
-        cst[t] = C;
+        if (!last) cst[t] = make_cst(L, Q.logI, E.logp);
         add = E.logp;
         if (st.x >= uhi) {
-            X[t] = pos32(st.x);
+            if (!last) X[t] = pos32(st.x);
             return;
         }
     } else {
@@ -1010,38 +1042,67 @@ __global__ void lsg_bucket_fill_direct(const lsg_lat * lats, uint32_t t0, uint32
             } else
                 atomicMax(ovf, k + 1);
         }
-    X[t] = pos32(st.x);
+    if (!last) X[t] = pos32(st.x);
 }
 
-/* the survivors among the bucket points of ntiles tiles from position lo
- * (as lsg_resieve_large finds them on its walks) */
+/* One block per tile of the slab: reads only this tile's summary slice
+ * (at most 8 words = 32 bytes), skips empty tiles immediately, and scans
+ * only the actual bkcnt[tile] entries with uint4 loads (zero u/bkcap
+ * divisions and zero empty padding slots scanned). */
 __global__ void lsg_bucket_resieve(const lsg_lat * lats, const uint32_t * bk,
         const uint32_t * bkl, uint32_t bkcap, const uint32_t * bkcnt, uint32_t ntiles, uint64_t lo,
         const uint32_t * bitmap, const uint32_t * summary, int glog,
-        uint32_t nsummary, uint32_t side, lsg_hit_large * hits,
+        uint32_t side, lsg_hit_large * hits,
         uint32_t * nhits, uint32_t cap)
 {
-    __shared__ uint32_t sum_sh[SUMMARY_WORDS];
-    for (uint32_t k = threadIdx.x; k < nsummary; k += blockDim.x) sum_sh[k] = summary[k];
+    uint32_t const tile = blockIdx.x;
+    if (tile >= ntiles) return;
+    uint32_t const nw_tile = 1u << (TILE_LOG - glog - 5);
+    uint32_t const w0 = tile * nw_tile;
+    __shared__ uint32_t tsum[8];
+    __shared__ uint32_t any_surv;
+    if (threadIdx.x == 0) any_surv = 0;
     __syncthreads();
-    uint64_t const n = (uint64_t) ntiles * bkcap;
-    for (uint64_t u = blockIdx.x * blockDim.x + threadIdx.x; u < n;
-            u += (uint64_t) gridDim.x * blockDim.x) {
-        uint32_t const tile = (uint32_t) (u / bkcap), k = (uint32_t) (u - (uint64_t) tile * bkcap);
-        if (k >= min(bkcnt[tile], bkcap)) continue;
-        uint32_t const y = (tile << TILE_LOG) | (bk[u] >> 8);
-        uint32_t const g = y >> glog;
-        if (!((sum_sh[g >> 5] >> (g & 31)) & 1)) continue;
-        if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1)) continue;
+    if (threadIdx.x < nw_tile) {
+        uint32_t const w = summary[w0 + threadIdx.x];
+        tsum[threadIdx.x] = w;
+        if (w) atomicOr(&any_surv, 1u);
+    }
+    __syncthreads();
+    if (!any_surv) return;
+
+    uint32_t const nb = min(bkcnt[tile], bkcap);
+    size_t const base = (size_t) tile * bkcap;
+    const uint32_t * const b = bk + base;
+    const uint32_t * const bl = bkl + base;
+    uint32_t const tile_y = tile << TILE_LOG;
+    auto const check_one = [&](uint32_t v, uint32_t idx) {
+        uint32_t const local_y = v >> 8;
+        uint32_t const lg = local_y >> glog;
+        if (!((tsum[lg >> 5] >> (lg & 31)) & 1u)) return;
+        uint32_t const y = tile_y | local_y;
+        if (!((__ldg(bitmap + (y >> 5)) >> (y & 31)) & 1u)) return;
         uint32_t const kk = atomicAdd(nhits, 1u);
         if (kk < cap) {
-            lfg_lat const L = lats[bkl[u]].L;
+            lfg_lat const L = lats[bl[idx]].L;
             lsg_hit_large h;
             h.x = (uint32_t) (lo + y); h.slice = L.slice; h.hint = L.hint; h.side = side;
             h.p = L.p;
             hits[kk] = h;
         }
+    };
+    uint32_t const nb4 = nb >> 2;
+    const uint4 * const b4 = (const uint4 *) b;
+    for (uint32_t k4 = threadIdx.x; k4 < nb4; k4 += blockDim.x) {
+        uint4 const v4 = __ldg(b4 + k4);
+        uint32_t const k0 = k4 << 2;
+        check_one(v4.x, k0);
+        check_one(v4.y, k0 + 1u);
+        check_one(v4.z, k0 + 2u);
+        check_one(v4.w, k0 + 3u);
     }
+    uint32_t const kt = (nb4 << 2) + threadIdx.x;
+    if (kt < nb) check_one(b[kt], kt);
 }
 /* }}} */
 
@@ -1111,46 +1172,79 @@ __global__ void lsg_keep_hits(const H * in, uint32_t n, const uint64_t * keys,
     out[atomicAdd(nout, 1u)] = h;
 }
 
-/* a warp per survivor, its lanes over the small sieve entries (one
- * thread per survivor left most of the GPU idle: 8% occupancy) */
-/* the survivors are surv[0 .. min(*count, cap_surv) - first): their
- * number is read on the device, so that the host need not wait for it */
+/* compact resieve-only affine odd-q entry (16 bytes, one uint4 load):
+ * divisibility |v - ir| % q == 0 tested as (uint32_t)(ad * inv) <= lim */
+struct __align__(16) lsg_rs_fast {
+    uint32_t q, r, inv, lim;
+};
+
+static inline uint32_t inv_mod_2_32(uint32_t q)
+{
+    uint32_t inv = q;
+    inv *= 2u - q * inv;
+    inv *= 2u - q * inv;
+    inv *= 2u - q * inv;
+    inv *= 2u - q * inv;
+    return inv;
+}
+
+/* a warp per survivor, its lanes over the compact resieve-only entries:
+ * fast path uses Granlund-Montgomery odd-modulus inverse (1 mul + 1 cmp
+ * instead of 2 integer divisions); slow tail handles projective / even q */
 __global__ void lsg_resieve_small(const lsg_survivor * surv,
         const uint32_t * count, uint32_t first, uint32_t cap_surv,
-        const lsg_small * E, uint32_t n, int logI, uint32_t side,
+        const lsg_rs_fast * RS, uint32_t nfast,
+        const lsg_small * RS_slow, uint32_t nslow,
+        int logI, uint32_t side,
         lsg_hit_small * hits, uint32_t * nhits, uint32_t cap)
 {
-    /* a fixed grid whose warps go over the survivors (their number is
-     * only on the device: a grid sized for the capacity launched mostly
-     * warps with nothing to do) */
     uint32_t const lane = threadIdx.x & 31;
     uint32_t const nsurv = min(*count, cap_surv) - first;
     uint32_t const nwarps = (gridDim.x * blockDim.x) >> 5;
-    for (uint32_t t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; t < nsurv; t += nwarps) {
-    uint32_t const x = surv[t].x;
-    uint32_t const ir = x & ((1u << logI) - 1);   /* i + I/2 */
-    uint32_t const j = x >> logI;
+    uint32_t const maskI = (1u << logI) - 1;
     uint32_t const hI = 1u << (logI - 1);
-    for (uint32_t e = lane; e < n; e += 32) {
-        lsg_small const s = E[e];
-        if (!s.resieve) continue;
-        bool hit;
-        uint32_t jj = j;
-        if (s.kind != 0) {
-            if (j % s.g) continue;
-            jj = j / s.g;
+    for (uint32_t t = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; t < nsurv; t += nwarps) {
+        uint32_t const x = surv[t].x;
+        uint32_t const ir = x & maskI;
+        uint32_t const j = x >> logI;
+        for (uint32_t e = lane; e < nfast; e += 32) {
+            uint4 const w = __ldg((const uint4 *) (RS + e));
+            uint32_t const q = w.x, r = w.y, inv = w.z, lim = w.w;
+            uint64_t const v = (uint64_t) r * j + hI;
+            bool hit;
+            if (!(v >> 32)) {
+                uint32_t const v32 = (uint32_t) v;
+                uint32_t const ad = v32 >= ir ? v32 - ir : ir - v32;
+                hit = (uint32_t) (ad * inv) <= lim;
+            } else {
+                uint64_t const ad = v >= ir ? v - ir : ir - v;
+                hit = (ad % q) == 0;
+            }
+            if (!hit) continue;
+            uint32_t const k = atomicAdd(nhits, 1u);
+            if (k < cap) {
+                lsg_hit_small h;
+                h.x = x; h.p = q; h.side = side;
+                hits[k] = h;
+            }
         }
-        uint64_t const v = (uint64_t) s.r * jj + hI;
-        uint32_t const rv = v >> 32 ? (uint32_t) (v % s.q) : (uint32_t) v % s.q;
-        hit = ir % s.q == rv;
-        if (!hit) continue;
-        uint32_t const k = atomicAdd(nhits, 1u);
-        if (k < cap) {
-            lsg_hit_small h;
-            h.x = x; h.p = s.kind == 0 ? s.q : s.g; h.side = side;
-            hits[k] = h;
+        for (uint32_t e = lane; e < nslow; e += 32) {
+            lsg_small const s = RS_slow[e];
+            uint32_t jj = j;
+            if (s.kind != 0) {
+                if (j % s.g) continue;
+                jj = j / s.g;
+            }
+            uint64_t const v = (uint64_t) s.r * jj + hI;
+            uint32_t const rv = v >> 32 ? (uint32_t) (v % s.q) : (uint32_t) v % s.q;
+            if (ir % s.q != rv) continue;
+            uint32_t const k = atomicAdd(nhits, 1u);
+            if (k < cap) {
+                lsg_hit_small h;
+                h.x = x; h.p = s.kind == 0 ? s.q : s.g; h.side = side;
+                hits[k] = h;
+            }
         }
-    }
     }
 }
 /* }}} */
@@ -1173,7 +1267,10 @@ struct lsg_ctx {
     double * d_Gs[2] = { nullptr, nullptr }; size_t cap_Gs[2] = { 0, 0 };
     uint8_t * d_S[2] = { nullptr, nullptr }; size_t cap_S[2] = { 0, 0 };
     lsg_lat * d_lats[2] = { nullptr, nullptr }; size_t cap_lats[2] = { 0, 0 };
+    lsg_tile_entry * d_tile[2] = { nullptr, nullptr }; size_t cap_tile[2] = { 0, 0 };
     lsg_small * d_small[2] = { nullptr, nullptr }; size_t cap_small[2] = { 0, 0 };
+    lsg_rs_fast * d_rs_fast[2] = { nullptr, nullptr }; size_t cap_rs_fast[2] = { 0, 0 };
+    lsg_small * d_rs_slow[2] = { nullptr, nullptr }; size_t cap_rs_slow[2] = { 0, 0 };
     uint32_t * d_bitmap = nullptr; size_t cap_bitmap = 0;
     uint32_t * d_summary = nullptr;
     uint32_t * d_accept = nullptr;      /* 65536 bits, see lsg_sieve */
@@ -1213,6 +1310,19 @@ struct lsg_ctx {
     lsg_hit_small * h_hs = nullptr; size_t cap_h_hs = 0;
     double seconds = 0;
     unsigned long calls = 0;
+    /* CADO_LAS_GPU_PROF=1: per-phase CUDA event profiling */
+    bool prof = false;
+    enum {
+        PF_SETUP = 0, PF_BKFILL, PF_NORMS_RAT, PF_NORMS_ALG, PF_LARGE,
+        PF_SMALL, PF_SURV, PF_RES_SIEVE, PF_RES_LARGE, PF_BKRES,
+        PF_RES_SMALL, PF_COFILT, PF_D2H, PF_N
+    };
+    double pf_ms[PF_N] = { 0 };
+    unsigned long pf_restarts = 0, pf_bk_ovf = 0, pf_list_ovf = 0;
+    unsigned long pf_superslabs = 0, pf_slabs = 0;
+    size_t pf_ndense[2] = { 0, 0 }, pf_ntab[2] = { 0, 0 }, pf_nsmall[2] = { 0, 0 };
+    int pf_slab_log = 0;
+    size_t pf_super = 0;
 };
 
 /* device memory; when the GPU has none left, waits for the other
@@ -1379,6 +1489,44 @@ static void lsg_ctx_memreport(const lsg_ctx * c)
  * contexts live until then) */
 static std::mutex lsg_live_mutex;
 static std::vector<const lsg_ctx *> lsg_live;
+static void lsg_prof_report_all()
+{
+    std::lock_guard<std::mutex> const lock(lsg_live_mutex);
+    double tot[lsg_ctx::PF_N] = { 0 };
+    double tot_s = 0;
+    unsigned long calls = 0, restarts = 0, bk_ovf = 0, list_ovf = 0, s_slabs = 0, slabs = 0;
+    const lsg_ctx * c0 = nullptr;
+    for (auto const * c : lsg_live) {
+        if (!c->prof) continue;
+        c0 = c;
+        for (int i = 0; i < lsg_ctx::PF_N; i++) tot[i] += c->pf_ms[i];
+        tot_s += c->seconds;
+        calls += c->calls;
+        restarts += c->pf_restarts;
+        bk_ovf += c->pf_bk_ovf;
+        list_ovf += c->pf_list_ovf;
+        s_slabs += c->pf_superslabs;
+        slabs += c->pf_slabs;
+    }
+    if (!c0 || !calls) return;
+    static const char * const names[lsg_ctx::PF_N] = {
+        "setup_h2d", "bucket_fill", "norms_rat", "norms_alg", "large_s0",
+        "small_tiles", "survivors", "resieve_sieve", "resieve_large",
+        "bucket_resieve", "resieve_small", "cofilter", "d2h_out"
+    };
+    double sum = 0;
+    for (int i = 0; i < lsg_ctx::PF_N; i++) sum += tot[i];
+    fprintf(stderr, "# === LAS GPU PROF (%lu calls, slab=2^%d, super=2^%.0f, ndense=%zu/%zu of ntab=%zu/%zu, nsmall=%zu/%zu) ===\n",
+            calls, c0->pf_slab_log, c0->pf_super ? log2((double) c0->pf_super) : 0.0,
+            c0->pf_ndense[0], c0->pf_ndense[1], c0->pf_ntab[0], c0->pf_ntab[1],
+            c0->pf_nsmall[0], c0->pf_nsmall[1]);
+    fprintf(stderr, "# restarts=%lu (bk_ovf=%lu, list_ovf=%lu), superslabs/q=%.2f, slabs/q=%.1f, stream_s=%.2f, summed_phase_s=%.2f\n",
+            restarts, bk_ovf, list_ovf, (double) s_slabs / calls, (double) slabs / calls, tot_s, sum * 1e-3);
+    for (int i = 0; i < lsg_ctx::PF_N; i++)
+        fprintf(stderr, "#   %-16s %8.3f s  (%5.1f%%)  %6.3f ms/q\n",
+                names[i], tot[i] * 1e-3, sum ? 100.0 * tot[i] / sum : 0.0, tot[i] / calls);
+}
+
 static void lsg_memreport_all()
 {
     std::lock_guard<std::mutex> const lock(lsg_live_mutex);
@@ -1438,16 +1586,22 @@ struct lsg_ctx * lsg_ctx_create(void)
         c->bucket_budget = (size_t) atol(e) << 20;
         c->bucket_budget_set = true;
     }
-    CK(cudaMalloc(&c->d_counts, 4 * sizeof(uint32_t)));
+    CK(cudaMalloc(&c->d_counts, 5 * sizeof(uint32_t)));
     CK(cudaMalloc(&c->d_summary, SUMMARY_WORDS * sizeof(uint32_t)));
-    CK(cudaMallocHost(&c->h_counts, 4 * sizeof(uint32_t)));
-    if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) {
+    CK(cudaMallocHost(&c->h_counts, 5 * sizeof(uint32_t)));
+    c->prof = getenv_flag("CADO_LAS_GPU_PROF");
+    if (getenv_flag("CADO_LAS_GPU_MEMSTATS") || c->prof) {
         std::lock_guard<std::mutex> const lock(lsg_live_mutex);
-        if (lsg_live.empty()) atexit(lsg_memreport_all);
+        if (lsg_live.empty()) {
+            if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) atexit(lsg_memreport_all);
+            if (c->prof) atexit(lsg_prof_report_all);
+        }
         lsg_live.push_back(c);
     }
     size_t const sh = (size_t(1) << TILE_LOG) * 2;
-    CK(cudaFuncSetAttribute(lsg_small_tiles,
+    CK(cudaFuncSetAttribute(lsg_small_tiles<true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh));
+    CK(cudaFuncSetAttribute(lsg_small_tiles<false>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sh));
     return c;
 }
@@ -1462,11 +1616,11 @@ void lsg_ctx_free(struct lsg_ctx * c)
 {
     if (!c) return;
     cudaSetDevice(c->device);
-    if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) {
+    if (getenv_flag("CADO_LAS_GPU_MEMSTATS") || c->prof) {
         std::lock_guard<std::mutex> const lock(lsg_live_mutex);
         auto const it = std::find(lsg_live.begin(), lsg_live.end(), c);
         if (it != lsg_live.end()) {
-            lsg_ctx_memreport(c);
+            if (getenv_flag("CADO_LAS_GPU_MEMSTATS")) lsg_ctx_memreport(c);
             lsg_live.erase(it);
         }
     }
@@ -1475,7 +1629,10 @@ void lsg_ctx_free(struct lsg_ctx * c)
         cudaFree(c->d_Gs[k]); cudaFree(c->d_x[k][0]); cudaFree(c->d_x[k][1]); cudaFree(c->d_cst[k]);
         cudaFree(c->d_bk[k]); cudaFree(c->d_bkl[k]); cudaFree(c->d_bkcnt[k]);
     }
-    for (int k = 0; k < 2; k++) { cudaFree(c->d_lats[k]); cudaFree(c->d_small[k]); }
+    for (int k = 0; k < 2; k++) {
+        cudaFree(c->d_lats[k]); cudaFree(c->d_tile[k]); cudaFree(c->d_small[k]);
+        cudaFree(c->d_rs_fast[k]); cudaFree(c->d_rs_slow[k]);
+    }
     cudaFree(c->d_bitmap); cudaFree(c->d_counts); cudaFree(c->d_summary);
     cudaFree(c->d_accept);
     cudaFree(c->d_kcounts); cudaFreeHost(c->h_kcounts);
@@ -1503,10 +1660,26 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                     c->stream));
         c->accept_version = accept_version;
     }
-    cudaEvent_t e0, e1;
+    cudaEvent_t e0, e1, pe0 = nullptr, pe1 = nullptr;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
+    if (c->prof) {
+        CK(cudaEventCreate(&pe0));
+        CK(cudaEventCreate(&pe1));
+    }
+    auto const pf_begin = [&]() {
+        if (c->prof) CK(cudaEventRecord(pe0, c->stream));
+    };
+    auto const pf_end = [&](int idx) {
+        if (!c->prof) return;
+        CK(cudaEventRecord(pe1, c->stream));
+        CK(cudaEventSynchronize(pe1));
+        float dt = 0;
+        CK(cudaEventElapsedTime(&dt, pe0, pe1));
+        c->pf_ms[idx] += dt;
+    };
     CK(cudaEventRecord(e0, c->stream));
+    pf_begin();
 
     int const logI = Qi->logI;
     size_t const area = (size_t) Qi->J << logI;
@@ -1540,7 +1713,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
 
     /* per side: inputs of this q, buffers, walk states (table, then the
      * extra lattices) */
-    uint32_t nwe[2] = { 0, 0 }, npat[2] = { 0, 0 }, nodd[2] = { 0, 0 };
+    uint32_t ntile_e[2] = { 0, 0 }, nwe[2] = { 0, 0 }, npat[2] = { 0, 0 }, nodd[2] = { 0, 0 };
+    uint32_t nrs_fast[2] = { 0, 0 }, nrs_slow[2] = { 0, 0 };
     /* odd q below this are summed per thread in lsg_small_tiles (at most
      * 256: its MODQ). By default 3 and 5, when a tile is in one row (I >=
      * 2^TILE_LOG): with several rows per tile, each row's start costs more
@@ -1572,33 +1746,74 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
             CK(cudaMemcpyAsync(c->d_lats[side], sd.lats, sd.nlats * sizeof(lsg_lat),
                         cudaMemcpyHostToDevice, c->stream));
         uint32_t const rowlen = logI >= TILE_LOG ? (1u << TILE_LOG) : (1u << logI);
-        while (nwe[side] < sd.nsmall && sd.small[nwe[side]].q * 64 <= rowlen) nwe[side]++;
-        /* the warp entries of q a power of 2, after the entries, for
-         * lsg_small_tiles' pattern_sum: rows of 256 positions or more (a
-         * thread's positions in a row then have one residue mod 256) */
+        uint32_t nwe_raw = 0;
+        while (nwe_raw < sd.nsmall && sd.small[nwe_raw].q * 64 <= rowlen) nwe_raw++;
+        bool const use_pat = logI >= 8 && !getenv_flag_off("CADO_LAS_GPU_PATTERN");
+        static thread_local std::vector<lsg_tile_entry> tv;
         static thread_local std::vector<lsg_small> pv;
-        pv.assign(sd.small, sd.small + sd.nsmall);
+        tv.clear(); pv.clear();
         npat[side] = nodd[side] = 0;
-        if (logI >= 8 && !getenv_flag_off("CADO_LAS_GPU_PATTERN")) {
-            for (uint32_t e = 0; e < nwe[side]; e++)
+        if (use_pat) {
+            for (uint32_t e = 0; e < nwe_raw; e++)
                 if (!(sd.small[e].q & (sd.small[e].q - 1))) {
                     pv.push_back(sd.small[e]);
                     npat[side]++;
                 }
-            /* then the odd entries of q < qodd (sorted by q) */
             for (uint32_t e = 0; e < sd.nsmall && sd.small[e].q < qodd; e++)
                 if ((sd.small[e].q & 1) && sd.small[e].q > 1) {
                     pv.push_back(sd.small[e]);
                     nodd[side]++;
                 }
         }
+        uint32_t const qodd_eff = nodd[side] ? qodd : 0u;
+        nwe[side] = 0;
+        for (uint32_t e = 0; e < sd.nsmall; e++) {
+            lsg_small const & s = sd.small[e];
+            uint32_t const q = s.q;
+            if (e < nwe_raw && npat[side] && !(q & (q - 1))) continue;
+            if ((q & 1) && q > 1 && q < qodd_eff) continue;
+            uint32_t const mg = q > 1u ? (uint32_t) ((1ULL << 32) / q) : 0u;
+            uint32_t const g_lp = (s.kind != 0 ? (s.g & 0xffffffu) : 0u) | ((uint32_t) s.logp << 24);
+            tv.push_back(lsg_tile_entry { q, s.r, mg, g_lp });
+            if (e < nwe_raw) nwe[side]++;
+        }
+        ntile_e[side] = (uint32_t) tv.size();
+        grow(c->d_tile[side], c->cap_tile[side], tv.size() + 1);
+        if (!tv.empty())
+            CK(cudaMemcpyAsync(c->d_tile[side], tv.data(), tv.size() * sizeof(lsg_tile_entry),
+                        cudaMemcpyHostToDevice, c->stream));
         grow(c->d_small[side], c->cap_small[side], pv.size() + 1);
         if (!pv.empty())
             CK(cudaMemcpyAsync(c->d_small[side], pv.data(), pv.size() * sizeof(lsg_small),
                         cudaMemcpyHostToDevice, c->stream));
+        if (out && nsides == 2) {
+            static thread_local std::vector<lsg_rs_fast> rsf;
+            static thread_local std::vector<lsg_small> rss;
+            rsf.clear(); rss.clear();
+            for (size_t e = 0; e < sd.nsmall; e++) {
+                lsg_small const & s = sd.small[e];
+                if (!s.resieve) continue;
+                if (s.kind == 0 && (s.q & 1u)) {
+                    rsf.push_back(lsg_rs_fast { s.q, s.r, inv_mod_2_32(s.q), 0xffffffffu / s.q });
+                } else {
+                    rss.push_back(s);
+                }
+            }
+            nrs_fast[side] = (uint32_t) rsf.size();
+            nrs_slow[side] = (uint32_t) rss.size();
+            grow(c->d_rs_fast[side], c->cap_rs_fast[side], rsf.size() + 1);
+            if (!rsf.empty())
+                CK(cudaMemcpyAsync(c->d_rs_fast[side], rsf.data(), rsf.size() * sizeof(lsg_rs_fast),
+                            cudaMemcpyHostToDevice, c->stream));
+            grow(c->d_rs_slow[side], c->cap_rs_slow[side], rss.size() + 1);
+            if (!rss.empty())
+                CK(cudaMemcpyAsync(c->d_rs_slow[side], rss.data(), rss.size() * sizeof(lsg_small),
+                            cudaMemcpyHostToDevice, c->stream));
+        }
         grow(c->d_x[side][0], c->cap_x[side][0], ntab[side] + nlat[side] + 1);
         grow(c->d_cst[side], c->cap_cst[side], ntab[side] + nlat[side] + 1);
     }
+    pf_end(lsg_ctx::PF_SETUP);
 
     bool const want_out = out && nsides == 2;
     size_t const nwords = (slab + 31) / 32;
@@ -1607,7 +1822,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     uint32_t const nsummary = (uint32_t) (((slab >> glog) + 31) / 32);
     if (want_out) {
         grow(c->d_bitmap, c->cap_bitmap, nwords);
-        CK(cudaMemsetAsync(c->d_counts, 0, 4 * sizeof(uint32_t), c->stream));
+        CK(cudaMemsetAsync(c->d_counts, 0, 5 * sizeof(uint32_t), c->stream));
         grow(c->d_surv, c->cap_surv, 65536);
         grow(c->d_hl, c->cap_hl, 1 << 20);
         grow(c->d_hs, c->cap_hs, 1 << 20);
@@ -1626,10 +1841,17 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
      * slabs, 9.07 s of 4; c140 (16 slabs) 3.96 -> 4.22 s (off there); I=16
      * (256 slabs, Machine,4,8, superslabs of 16 slabs), per special-q:
      * lim 2^28 0.279 -> 0.251 s, lim 2^30 0.50 -> 0.42 s. */
-    bool const auto_buckets = c->buckets < 0 ? (area >> slab_log) >= 32 : c->buckets > 0;
     size_t ndense[2];
     bool bucket[2];
     int const bshift = std::max(0, std::min(32, slab_log + c->bucket_shift));
+    size_t const nslabs = (area + slab - 1) >> slab_log;
+    size_t nbk_primes = 0;
+    for (int side = 0; side < nsides; side++)
+        if (ntab[side] && sides[side].table->first_ge[bshift] < ntab[side])
+            nbk_primes += ntab[side] - sides[side].table->first_ge[bshift];
+    bool const auto_buckets = c->buckets < 0
+        ? (nslabs >= 32 || (nslabs >= 8 && nbk_primes >= 2000000))
+        : c->buckets > 0;
     size_t super = 0;
     uint32_t ntiles_super = 0;
     if (auto_buckets && !c->bucket_budget_set) {
@@ -1652,7 +1874,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         for (int side = 0; side < nsides; side++) {
             if (!ntab[side] || sides[side].table->first_ge[bshift] == ntab[side]) continue;
             double const e = 0.75 * (double) (1u << TILE_LOG) * sides[side].table->inv_ge[bshift];
-            c->bkcap[side] = std::max(c->bkcap[side], (uint32_t) (1.4 * e + 64));
+            c->bkcap[side] = std::max(c->bkcap[side], ((uint32_t) (1.4 * e + 64) + 3u) & ~3u);
         }
     }
     for (bool restart = true; restart; ) {
@@ -1701,8 +1923,18 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
      * slab in five): a slab cannot be redone from its start, so when a
      * list overflows, the special-q starts again with more room (the
      * room is kept for the next ones; this is rare). */
+    if (c->prof) {
+        c->pf_slab_log = slab_log;
+        c->pf_super = super;
+        for (int s = 0; s < 2; s++) {
+            c->pf_ndense[s] = ndense[s];
+            c->pf_ntab[s] = ntab[s];
+            c->pf_nsmall[s] = s < nsides ? sides[s].nsmall : 0;
+        }
+    }
     for (int k = 0; k < 3; k++) done[k] = 0;
     for (size_t lo = 0; lo < area; lo += slab) {
+        if (c->prof) c->pf_slabs++;
         size_t const hi = std::min(area, lo + slab);
         size_t const hi2 = std::min(area, hi + slab);   /* the next slab's end */
         size_t const npos = hi - lo;
@@ -1713,7 +1945,11 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         size_t const ulo = super ? lo - lo % super : 0;
         uint32_t const tile_off = (uint32_t) ((lo - ulo) >> TILE_LOG);
         if (lo == ulo && (bucket[0] || bucket[1])) {
-            CK(cudaMemsetAsync(c->d_counts + 3, 0, sizeof(uint32_t), c->stream));
+            if (c->prof) c->pf_superslabs++;
+            size_t const uhi = std::min(area, ulo + super);
+            bool const last_super = uhi >= area;
+            pf_begin();
+            CK(cudaMemsetAsync(c->d_counts + 3, 0, 2 * sizeof(uint32_t), c->stream));
             for (int side = 0; side < nsides; side++) {
                 if (!bucket[side]) continue;
                 CK(cudaMemsetAsync(c->d_bkcnt[side], 0, ntiles_super * sizeof(uint32_t), c->stream));
@@ -1723,50 +1959,51 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         sides[side].table->first_ge[std::min(32, TILE_LOG + c->fill_wlog)]);
                 if (tm > t0)
                     lsg_bucket_fill<<<(unsigned) std::min<size_t>((tm - t0 + 255) / 256, 4 * (size_t) c->nsm), 256, 0, c->stream>>>(
-                            sides[side].table->d, t0, tm, Q, first, c->d_x[side][0],
-                            c->d_cst[side], ulo, std::min(area, ulo + super),
+                            sides[side].table->d, t0, tm, Q, first, last_super, c->d_x[side][0],
+                            c->d_cst[side], ulo, uhi,
                             c->d_bk[side], c->d_bkl[side], c->bkcap[side],
-                            c->d_bkcnt[side], c->d_counts + 3);
+                            c->d_bkcnt[side], c->d_counts + 3 + side);
                 if (t1 > tm)
                     lsg_bucket_fill_direct<<<(t1 - tm + 255) / 256, 256, 0, c->stream>>>(
-                            sides[side].table->d, tm, t1, Q, first, c->d_x[side][0],
-                            c->d_cst[side], ulo, std::min(area, ulo + super),
+                            sides[side].table->d, tm, t1, Q, first, last_super, c->d_x[side][0],
+                            c->d_cst[side], ulo, uhi,
                             c->d_bk[side], c->d_bkl[side], c->bkcap[side],
-                            c->d_bkcnt[side], c->d_counts + 3);
+                            c->d_bkcnt[side], c->d_counts + 3 + side);
             }
-            CK(cudaMemcpyAsync(c->h_counts + 3, c->d_counts + 3, sizeof(uint32_t),
+            pf_end(lsg_ctx::PF_BKFILL);
+            CK(cudaMemcpyAsync(c->h_counts + 3, c->d_counts + 3, 2 * sizeof(uint32_t),
                         cudaMemcpyDeviceToHost, c->stream));
             lsg_wait(c);
             for (int side = 0; side < nsides; side++)
-                if (bucket[side] && c->h_counts[3] > c->bkcap[side]) {
-                    /* larger buckets, and the special-q again, planned
-                     * anew: superslabs that keep to the budget with them
-                     * (before, the buckets grew to whatever memory was
-                     * free, for good: over a c180 workunit the subjobs'
-                     * buckets took the GPU's memory, and the sort
-                     * buffers then failed); without the memory, the
-                     * dense walk */
-                    c->bkcap[side] = c->h_counts[3] + c->h_counts[3] / 4 + 64;
+                if (bucket[side] && c->h_counts[3 + side] > c->bkcap[side]) {
+                    c->bkcap[side] = (c->h_counts[3 + side] + c->h_counts[3 + side] / 4 + 67u) & ~3u;
                     restart = true;
                 }
-            if (restart) break;
+            if (restart) {
+                if (c->prof) { c->pf_restarts++; c->pf_bk_ovf++; }
+                break;
+            }
         }
         for (int side = 0; side < nsides; side++) {
             lsg_side const & sd = sides[side];
             uint8_t * const norms = c->d_norms[side];
             uint32_t * const SS = c->d_SS[side];
             double * const G = c->d_Gs[side];
+            pf_begin();
             if (sd.norm.degree > 1 && sd.norm.nseg > 1 && !getenv_flag("CADO_LAS_GPU_NORMS_ROW")) {
                 size_t const nt = (size_t) sd.norm.nseg * nrows;
                 lsg_norms_alg<<<(unsigned) ((nt + 63) / 64), 64, 0, c->stream>>>(norms,
                         sd.norm, G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+                pf_end(lsg_ctx::PF_NORMS_ALG);
             } else {
-                lsg_norms<<<(nrows + 63) / 64, 64, 0, c->stream>>>(norms, sd.norm,
+                lsg_norms<<<(nrows + NORM_WARPS - 1) / NORM_WARPS, NORM_WARPS * 32, 0, c->stream>>>(norms, sd.norm,
                         G, G + sd.norm.nseg + 1, logI, j_lo, nrows);
+                pf_end(lsg_ctx::PF_NORMS_RAT);
             }
             /* with fusing, the previous slab's resieving pass did this
              * slab's sums already */
             if (!(fuse && !first)) {
+            pf_begin();
             CK(cudaMemsetAsync(SS, 0, npos / 2 * sizeof(uint32_t), c->stream));
             /* the table's lattices, then this q's: x and cst in that order;
              * without a resieving pass, lsg_large writes x_next itself */
@@ -1782,15 +2019,24 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         c->d_lats[side], (uint32_t) nlat[side], Q, first,
                         xc + ntab[side], cs + ntab[side], xn ? xn + ntab[side] : nullptr,
                         lo, hi, SS);
+            pf_end(lsg_ctx::PF_LARGE);
             }
-            lsg_small_tiles<<<(unsigned) (npos >> TILE_LOG), SMALL_THREADS, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
-                    c->d_small[side], (uint32_t) sd.nsmall, nwe[side],
-                    npat[side] + nodd[side] ? c->d_small[side] + sd.nsmall : nullptr, npat[side],
-                    nodd[side], nodd[side] ? qodd : 0,
-                    logI, lo, SS, norms,
-                    c->d_S[side],
-                    bucket[side] ? c->d_bk[side] + (size_t) tile_off * c->bkcap[side] : nullptr,
-                    c->bkcap[side], bucket[side] ? c->d_bkcnt[side] + tile_off : nullptr);
+            pf_begin();
+            if (logI == TILE_LOG)
+                lsg_small_tiles<true><<<(unsigned) (npos >> TILE_LOG), SMALL_THREADS, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
+                        c->d_tile[side], ntile_e[side], nwe[side],
+                        npat[side] + nodd[side] ? c->d_small[side] : nullptr, npat[side],
+                        nodd[side], logI, lo, SS, norms, c->d_S[side],
+                        bucket[side] ? c->d_bk[side] + (size_t) tile_off * c->bkcap[side] : nullptr,
+                        c->bkcap[side], bucket[side] ? c->d_bkcnt[side] + tile_off : nullptr);
+            else
+                lsg_small_tiles<false><<<(unsigned) (npos >> TILE_LOG), SMALL_THREADS, (size_t(1) << TILE_LOG) * 2, c->stream>>>(
+                        c->d_tile[side], ntile_e[side], nwe[side],
+                        npat[side] + nodd[side] ? c->d_small[side] : nullptr, npat[side],
+                        nodd[side], logI, lo, SS, norms, c->d_S[side],
+                        bucket[side] ? c->d_bk[side] + (size_t) tile_off * c->bkcap[side] : nullptr,
+                        c->bkcap[side], bucket[side] ? c->d_bkcnt[side] + tile_off : nullptr);
+            pf_end(lsg_ctx::PF_SMALL);
             CK(cudaGetLastError());
             if (S && S[side])
                 CK(cudaMemcpyAsync(S[side] + lo, getenv("CADO_LAS_GPU_SIEVE_NORMS") ?
@@ -1801,6 +2047,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         if (want_out) {
             /* survivors of the slab, and their resieving */
             {
+                pf_begin();
                 CK(cudaMemsetAsync(c->d_bitmap, 0, nwords * sizeof(uint32_t), c->stream));
                 CK(cudaMemsetAsync(c->d_summary, 0, SUMMARY_WORDS * sizeof(uint32_t), c->stream));
                 CK(cudaMemcpyAsync(c->d_counts, done, 3 * sizeof(uint32_t),
@@ -1809,6 +2056,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         c->d_S[0], c->d_S[1], lo, npos, logI, bound[0], bound[1],
                         c->d_surv, c->d_counts, (uint32_t) c->cap_surv, c->d_bitmap,
                         c->d_summary, glog, accept ? c->d_accept : nullptr);
+                pf_end(lsg_ctx::PF_SURV);
                 /* no wait for the survivor count here (it left the
                  * stream idle): the resieving kernels read it on the
                  * device, and every count is checked once, below */
@@ -1818,50 +2066,64 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                     uint32_t * const xn = xc;
                     lsg_cst * const cs = c->d_cst[side];
                     auto const rl_blocks = [&](size_t nn) {
-                        return (unsigned) std::min<size_t>((nn + 255) / 256, 8 * (size_t) c->nsm);
+                        return (unsigned) std::min<size_t>((nn + 255) / 256, 4 * (size_t) c->nsm);
                     };
+                    size_t const sh_sum = (size_t) nsummary * sizeof(uint32_t);
                     if (fuse && hi < area) {
                         /* and the next slab's sieving, into its cleared sums */
+                        pf_begin();
                         uint32_t * const SS2 = c->d_SS[side];
                         CK(cudaMemsetAsync(SS2, 0, (hi2 - hi) / 2 * sizeof(uint32_t), c->stream));
                         if (ndense[side])
-                            lsg_resieve_sieve<<<rl_blocks(ndense[side]), 256, 0, c->stream>>>(
+                            lsg_resieve_sieve<<<rl_blocks(ndense[side]), 256, sh_sum, c->stream>>>(
                                     sd.table->d, (uint32_t) ndense[side], Q, xc, cs, xn,
                                     lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
                                     side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
                         if (nlat[side])
-                            lsg_resieve_sieve<<<rl_blocks(nlat[side]), 256, 0, c->stream>>>(
+                            lsg_resieve_sieve<<<rl_blocks(nlat[side]), 256, sh_sum, c->stream>>>(
                                     c->d_lats[side], (uint32_t) nlat[side], Q,
                                     xc + ntab[side], cs + ntab[side], xn + ntab[side],
                                     lo, hi, hi2, c->d_bitmap, c->d_summary, glog, nsummary,
                                     side, c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl, SS2);
+                        pf_end(lsg_ctx::PF_RES_SIEVE);
                     } else {
+                    pf_begin();
                     if (ndense[side])
-                        lsg_resieve_large<<<rl_blocks(ndense[side]), 256, 0, c->stream>>>(
+                        lsg_resieve_large<<<rl_blocks(ndense[side]), 256, sh_sum, c->stream>>>(
                                 sd.table->d, (uint32_t) ndense[side], Q, xc, cs, xn, lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
                     if (nlat[side])
-                        lsg_resieve_large<<<rl_blocks(nlat[side]), 256, 0, c->stream>>>(
+                        lsg_resieve_large<<<rl_blocks(nlat[side]), 256, sh_sum, c->stream>>>(
                                 c->d_lats[side], (uint32_t) nlat[side], Q,
                                 xc + ntab[side], cs + ntab[side], xn + ntab[side], lo, hi,
                                 c->d_bitmap, c->d_summary, glog, nsummary, side,
                                 c->d_hl, c->d_counts + 1, (uint32_t) c->cap_hl);
+                    pf_end(lsg_ctx::PF_RES_LARGE);
                     }
-                    if (bucket[side])
-                        lsg_bucket_resieve<<<8 * c->nsm, 256, 0, c->stream>>>(sd.table->d,
+                    if (bucket[side]) {
+                        pf_begin();
+                        uint32_t const nt_slab = (uint32_t) (npos >> TILE_LOG);
+                        lsg_bucket_resieve<<<nt_slab, 256, 0, c->stream>>>(sd.table->d,
                                 c->d_bk[side] + (size_t) tile_off * c->bkcap[side],
                                 c->d_bkl[side] + (size_t) tile_off * c->bkcap[side],
                                 c->bkcap[side], c->d_bkcnt[side] + tile_off,
-                                (uint32_t) (npos >> TILE_LOG), lo, c->d_bitmap, c->d_summary,
-                                glog, nsummary, (uint32_t) side, c->d_hl, c->d_counts + 1,
+                                nt_slab, lo, c->d_bitmap, c->d_summary,
+                                glog, (uint32_t) side, c->d_hl, c->d_counts + 1,
                                 (uint32_t) c->cap_hl);
-                    if (sd.nsmall && c->cap_surv > done[0])
+                        pf_end(lsg_ctx::PF_BKRES);
+                    }
+                    if ((nrs_fast[side] || nrs_slow[side]) && c->cap_surv > done[0]) {
+                        pf_begin();
                         lsg_resieve_small<<<(unsigned) std::min<size_t>((c->cap_surv - done[0] + 3) / 4,
                                     8 * (size_t) c->nsm), 128, 0, c->stream>>>(
                                 c->d_surv + done[0], c->d_counts, done[0], (uint32_t) c->cap_surv,
-                                c->d_small[side], (uint32_t) sd.nsmall, logI, side, c->d_hs,
+                                c->d_rs_fast[side], nrs_fast[side],
+                                c->d_rs_slow[side], nrs_slow[side],
+                                logI, side, c->d_hs,
                                 c->d_counts + 2, (uint32_t) c->cap_hs);
+                        pf_end(lsg_ctx::PF_RES_SMALL);
+                    }
                 }
                 CK(cudaGetLastError());
                 CK(cudaMemcpyAsync(c->h_counts, c->d_counts, 3 * sizeof(uint32_t),
@@ -1885,13 +2147,17 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                 }
                 for (int k = 0; k < 3; k++) done[k] = c->h_counts[k];
             }
-            if (restart) break;
+            if (restart) {
+                if (c->prof) { c->pf_restarts++; c->pf_list_ovf++; }
+                break;
+            }
         }
     }
     }
     /* the cofactor filter: marks (pad = 1) the survivors that
      * check_leftover_norm() rejects, so that the CPU skips them */
     if (want_out && cof && cof->bits && done[0]) {
+        pf_begin();
         uint32_t const nkeys = done[1] + done[2];
         cudaStream_t const st = c->stream;
         uint64_t * keys = nullptr, * keys2 = nullptr;
@@ -1977,11 +2243,13 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
                         cudaMemcpyDeviceToDevice, st));
         DSCRATCH_FREE(hl2, st);
         DSCRATCH_FREE(hs2, st);
+        pf_end(lsg_ctx::PF_COFILT);
     }
     /* the copies below are ordered after the kernels on the stream */
     CK(cudaEventRecord(e1, c->stream));
 
     if (want_out) {
+        pf_begin();
         uint32_t const nsurv = done[0], nl = done[1], ns = done[2];
         grow_host(c->h_surv, c->cap_h_surv, nsurv + 1);
         grow_host(c->h_hl, c->cap_h_hl, nl + 1);
@@ -1996,6 +2264,7 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
         out->nrejected = c->last_rejected;
         out->large = c->h_hl; out->nlarge = nl;
         out->small = c->h_hs; out->nsmall = ns;
+        pf_end(lsg_ctx::PF_D2H);
     }
 
     lsg_wait(c);
@@ -2003,6 +2272,8 @@ void lsg_sieve(struct lsg_ctx * c, const struct lsg_qinfo * Qi,
     CK(cudaEventElapsedTime(&ms, e0, e1));
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
+    if (pe0) cudaEventDestroy(pe0);
+    if (pe1) cudaEventDestroy(pe1);
     c->seconds += ms * 1e-3;
     c->calls++;
 }
