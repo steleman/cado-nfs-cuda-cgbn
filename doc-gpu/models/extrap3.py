@@ -79,14 +79,18 @@ OS_ROWS = {0: 1.0, 10: 0.847, 22: 0.738, 33: 0.668, 45: 0.617, 52: 0.595}
 
 S_MAX, G_SEQ_MAX = 16, 1024
 SERIAL_SPEEDUP = 3     # production server vs the dev box, for filtering, lingen and the square root
-def lingen_time(N, s):
+def lingen_time(N, s, G):
     # c180r6: 217 s for 19.76M rows (GPU lingen, dev box). Quasi-linear in the sequence length, N (ln N)^2;
     # s times as many sequences make the matrix polynomial s times wider and s times shorter: s^3/s = s^2.
-    return C180R6['lingen_s']*(N/C180_ROWS)*(math.log(N)/math.log(C180_ROWS))**2*s*s/SERIAL_SPEEDUP
+    # Distributed over an r x r MPI grid of up to s x s eight-GPU servers (P = min(G/8, s^2)); when the
+    # cluster has at least s^2 servers, P cancels the s^2 growth (at 400 Gb/s per GPU, the grid allgather
+    # volume across all recursion levels is minutes at RSA-1024 and is omitted).
+    P = min(max(1.0, G/8), s*s)
+    return C180R6['lingen_s']*(N/C180_ROWS)*(math.log(N)/math.log(C180_ROWS))**2*s*s/(SERIAL_SPEEDUP*P)
 
 def la_time(N, W, rate, G, s, k):
     P = 3*N/128
-    return P*W*k/(G*rate) + P*16*N/(NET_BW*math.sqrt(G*s)) + lingen_time(N, s)   # compute (x k) + vector exchange + lingen
+    return P*W*k/(G*rate) + P*16*N/(NET_BW*math.sqrt(G*s)) + lingen_time(N, s, G)   # compute (x k) + vector exchange + lingen
 
 def la_best(N, W, rate, gpus, k):
     best = None
@@ -127,4 +131,4 @@ if __name__ == '__main__':
                 for rc in (0, 1):
                     f0 = la_best(rows[rc], Ws[rc], LA_RATE[g], S_MAX*G_SEQ_MAX, k)
                     sd = serial_days(tgt, 1.0)[0]
-                    print(f'  LA floor {g:12s} {kn:7s} rows {rows[rc]:.2g}: {f0[0]/86400:.4g} d incl. lingen {lingen_time(rows[rc], f0[2])/86400:.3g} d (G={f0[1]}, s={f0[2]}), +filter/sqrt {sd:.3g} d')
+                    print(f'  LA floor {g:12s} {kn:7s} rows {rows[rc]:.2g}: {f0[0]/86400:.4g} d incl. lingen {lingen_time(rows[rc], f0[2], f0[1])/86400:.3g} d (G={f0[1]}, s={f0[2]}), +filter/sqrt {sd:.3g} d')
