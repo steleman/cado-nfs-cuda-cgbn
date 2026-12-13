@@ -46,7 +46,7 @@ E_FIT = sum((x-mx)*(y-my) for x, y in zip(xs, ys))/sum((x-mx)**2 for x in xs)
 # Anchored at c180. Lower exponent: theory 1. The three measured points agree with it: c140->c180 chord 0.947-0.969,
 # least-squares fit 0.944-0.965 (standard error 0.10-0.11). Upper exponent 1.03: a small allowance above the fit.
 # The two local slopes (c140->c160 0.788, c160->c180 1.123-1.170) scatter around the fit and are not used: the steeper
-# one over the distance to RSA-1024 would be a factor 6.5. Cross-check: the sieving of RSA-260 (3,813 B200-days,
+# one over the distance to RSA-1024 would be a factor 5 - 9. Cross-check: the sieving of RSA-260 (3,813 B200-days,
 # another GPU cado-nfs) against this c180 anchor is an exponent of 0.91-0.92 by SM count, 1.12-1.13 if bandwidth-bound.
 E_RANGE = (1.00, 1.03)
 
