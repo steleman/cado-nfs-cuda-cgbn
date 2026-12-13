@@ -21,14 +21,18 @@ YEAR = 365.25*86400
 #   lower value: today's code, 75.8 h: the 12,823 GPU workunits of the first part at the gap measured after the
 #                resume with the persistent las (0.11 s), and without the 314 s the GPU waited for a filtering pass.
 # The sweep estimate this replaces was 50.8-58.8 h: the 2LP run needed 315M raw relations, not 269M.
+KERNELS_0164 = 0.780
+
 C180R6 = dict(span=277517, gpu_rels=287324025, cpu_rels=27948355, gpu_wus_part1=12823, gap_old=2.34, gap_new=0.11,
               gpu_idle=314, rows=19760737, row_weight=170.2, krylov_s=36625.49, mksol_s=18310.81,
               products=309248+154624, lingen_s=217.24, filter_s=952, sqrt_s=919.7+74.6)
 _r6 = C180R6
 _rels = _r6['gpu_rels'] + _r6['cpu_rels']
 _gpu_s_today = _r6['span'] - _r6['gpu_wus_part1']*(_r6['gap_old']-_r6['gap_new']) - _r6['gpu_idle']
-SIEVE = {'c140': (1974, 1974), 'c160': (16961/(1-0.089),)*2,
-         'c180': (_rels/(_r6['gpu_rels']/_gpu_s_today), _rels/(_r6['gpu_rels']/_r6['span']))}
+SIEVE_R6 = {'c140': (1974, 1974), 'c160': (16961/(1-0.089),)*2,
+            'c180': (_rels/(_r6['gpu_rels']/_gpu_s_today), _rels/(_r6['gpu_rels']/_r6['span']))}
+SIEVE = {'c140': (1858, 1858), 'c160': (14801, 14801),
+         'c180': (KERNELS_0164*_rels/(_r6['gpu_rels']/_gpu_s_today), KERNELS_0164*_rels/(_r6['gpu_rels']/_r6['span']))}
 SIEVE_C180_SWEEP = (50.8*3600, 58.8*3600)           # the estimate used before c180r6
 SIEVE_C180_MEAS_UNTUNED = 338298/(1-0.166)          # c180r4, stock params, GPU-only equivalent
 def slope(a, b, va, vb): return math.log(vb/va)/math.log(Lr[b]/Lr[a])
@@ -53,16 +57,15 @@ E_RANGE = (1.00, 1.03)
 # Integrated over c180r6's special-q range 15M-428M (log-q interpolation): 65.9 h -> 51.4 h, a factor 0.780.
 # (The -26.6% of the commit is the benchmark at q = 100M. The one-shot samples of sweep4.py, which include the
 # las start-up, give 0.807 for this configuration: 48 samples, same unique relations.)
-# The c140 and c160 points were not rerun with these kernels, so the factor multiplies the c180 anchor and the
-# exponents above keep the three runs made with the same code.
-KERNELS_0164 = 0.780
+
 # lingen of patch 0166 on c180r6's own input (A0-128.0-309248, m = n = 128): 156.3 s (two runs: 156.25, 156.47),
 # output identical; it took 217.24 s in the run.
 LINGEN_0166_S = 156.36
 
 def dev_gpu_seconds(target):
     r = Lr[target]/Lr['c180']
-    return (KERNELS_0164*SIEVE['c180'][0]*r**E_RANGE[0], KERNELS_0164*SIEVE['c180'][1]*r**E_RANGE[1])
+    # return (KERNELS_0164*SIEVE['c180'][0]*r**E_RANGE[0], KERNELS_0164*SIEVE['c180'][1]*r**E_RANGE[1])
+    return (SIEVE['c180'][0]*r**E_RANGE[0], SIEVE['c180'][1]*r**E_RANGE[1])
 
 # --- servers: sieving rate in dev-GPU units; GPU part and CPU-client part separately ---
 # dev CPU clients (24 threads of the i9) at c180r6, in units of the dev GPU: 0.087 with the code of the run and the
@@ -127,9 +130,9 @@ def serial_days(target, f_rel):
 if __name__ == '__main__':
     R = {}
     print('L ratios vs c180:', {k: f"{Lr[k]/Lr['c180']:.4g}" for k in Lr})
-    print(f'sieving exponents: c140->c160 {E_140_160:.3f}, c160->c180 {E_160_180[0]:.3f}-{E_160_180[1]:.3f}, 3-pt fit {E_FIT:.3f}; untuned c180 slope {slope("c160","c180",SIEVE["c160"][0],SIEVE_C180_MEAS_UNTUNED):.3f}')
-    print(f'c180 anchor: {SIEVE["c180"][0]:.0f}-{SIEVE["c180"][1]:.0f} dev GPU-s ({SIEVE["c180"][0]/3600:.1f}-{SIEVE["c180"][1]/3600:.1f} h; sweep estimate was {SIEVE_C180_SWEEP[0]/3600:.1f}-{SIEVE_C180_SWEEP[1]/3600:.1f} h); c140->c180 chord {slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][0]):.3f}-{slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][1]):.3f}; exponent range {E_RANGE[0]:.3f}-{E_RANGE[1]:.3f}')
-    print(f'c180 anchor with the kernels of patch 0164 (x{KERNELS_0164}): {KERNELS_0164*SIEVE["c180"][0]:.0f}-{KERNELS_0164*SIEVE["c180"][1]:.0f} dev GPU-s ({KERNELS_0164*SIEVE["c180"][0]/3600:.1f}-{KERNELS_0164*SIEVE["c180"][1]/3600:.1f} h); CPU unit {CPU_UNIT:.3f}; lingen anchor {LINGEN_0166_S} s (run: {C180R6["lingen_s"]} s)')
+    print(f'sieving exponents: c140->c160 {E_140_160:.3f}, c160->c180 {E_160_180[0]:.3f}-{E_160_180[1]:.3f}, 3-pt fit {E_FIT:.3f}; untuned c180 slope {slope("c160","c180",SIEVE_R6["c160"][0],SIEVE_C180_MEAS_UNTUNED):.3f}')
+    print(f'c180 anchor: {SIEVE_R6["c180"][0]:.0f}-{SIEVE_R6["c180"][1]:.0f} dev GPU-s ({SIEVE_R6["c180"][0]/3600:.1f}-{SIEVE_R6["c180"][1]/3600:.1f} h; sweep estimate was {SIEVE_C180_SWEEP[0]/3600:.1f}-{SIEVE_C180_SWEEP[1]/3600:.1f} h); c140->c180 chord {slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][0]):.3f}-{slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][1]):.3f}; exponent range {E_RANGE[0]:.3f}-{E_RANGE[1]:.3f}')
+    print(f'c180 anchor with the kernels of patch 0164 (x{KERNELS_0164}): {SIEVE["c180"][0]:.0f}-{SIEVE["c180"][1]:.0f} dev GPU-s ({SIEVE["c180"][0]/3600:.1f}-{SIEVE["c180"][1]/3600:.1f} h); CPU unit {CPU_UNIT:.3f}; lingen anchor {LINGEN_0166_S} s (run: {C180R6["lingen_s"]} s)')
     print(f'CPU per server {CPU_SERVER:.2f} dev-GPU; servers', {k: round(v, 1) for k, v in SERVERS.items()})
     print(f'dev LA rate {DEV_RATE:.3g}; LA rates', {k: f'{v:.3g}' for k, v in LA_RATE.items()})
     for tgt in ('RSA-1024', 'RSA-2048'):
