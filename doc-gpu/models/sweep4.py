@@ -21,6 +21,14 @@ the 57.0 predicted for 0.66. The ranking of the configurations is not known to c
 The run that chose the winner (4 December 2026) interpolated the samples linearly in q; integrate() now does it in
 log q (see there), which moves the windows, so a new run samples some points again.
 
+Run again on 12 December 2026 with the siever kernels of patch 0164 (CADO_SWEEP_DIR=runs/c180sweep5, 378 samples,
+unique relations identical to the first run in all 204 samples whose window is the same): sample times 0.70-0.74 of
+the first run's for the four I=15 configurations, 0.79-0.81 for the four I=14 ones. To the same targets:
+I14-2lp-lim91 at qmin 15M (c180r6's) 58.3 -> 48.2 GPU-h, the stock parameters at qmin 45M 109.0 -> 80.6, the best line
+I14-2lp-lim140 at qmin 45M, 45.1 GPU-h (it was 58.6). The four I14-2lp lines of each lim are within the uncertainty
+of g_u (c180r5, lim 140M, collapsed at 0.582 S), so params.c180 keeps c180r6's set. The samples are one-shot las
+runs, start-up included; the steady-state ratio of the persistent las is in extrap3.py (0.780 over c180r6's range).
+
 Inputs, not in the repository: the c180 polynomial and one side-1 factor base per (lim1, I), made with makefb.
 Set CADO_SWEEP_ROOT (the directory that holds cado-nfs-src and runs/), or edit the paths below. Samples are kept
 in samples.csv and reused, so the script can be stopped and started again.
@@ -30,7 +38,7 @@ import csv, math, os, subprocess, sys, time
 R = os.environ.get('CADO_SWEEP_ROOT', '/src/steleman/programming/cado-nfs')
 B = f'{R}/cado-nfs-src/build/{os.uname().nodename}'
 LAS = os.environ.get('LAS', f'{B}/sieve/las')
-D = f'{R}/runs/c180sweep2'
+D = os.environ.get('CADO_SWEEP_DIR', f'{R}/runs/c180sweep2')   # samples.csv, logs/, out/
 FB = f'{R}/runs/c180sweep/fb'
 POLY = f'{R}/runs/c180sweep/c180.poly'
 S = 2**31/math.log(2**31) + 2**32/math.log(2**32)

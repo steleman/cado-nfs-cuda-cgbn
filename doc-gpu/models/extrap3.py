@@ -46,14 +46,29 @@ E_FIT = sum((x-mx)*(y-my) for x, y in zip(xs, ys))/sum((x-mx)**2 for x in xs)
 # another GPU cado-nfs) against this c180 anchor is an exponent of 0.91-0.92 by SM count, 1.12-1.13 if bandwidth-bound.
 E_RANGE = (1.00, 1.03)
 
+# --- code after c180r6 (measured on the dev box, not a new c180 run) ---
+# Siever kernels of patch 0164: steady-state persistent las at the c180r6 parameters (Machine,8,4, two timed ranges
+# of 25,000 special-q, identical relations), old/new seconds at q = 15M, 56.9M, 110.75M, 215.7M, 420M:
+# 33.32/28.43, 30.42/24.88, 29.48/22.76, 28.28/22.03, 27.48/20.83 (ratios 0.853, 0.818, 0.772, 0.779, 0.758).
+# Integrated over c180r6's special-q range 15M-428M (log-q interpolation): 65.9 h -> 51.4 h, a factor 0.780.
+# (The -26.6% of the commit is the benchmark at q = 100M. The one-shot samples of sweep4.py, which include the
+# las start-up, give 0.807 for this configuration: 48 samples, same unique relations.)
+# The c140 and c160 points were not rerun with these kernels, so the factor multiplies the c180 anchor and the
+# exponents above keep the three runs made with the same code.
+KERNELS_0164 = 0.780
+# lingen of patch 0166 on c180r6's own input (A0-128.0-309248, m = n = 128): 156.3 s (two runs: 156.25, 156.47),
+# output identical; it took 217.24 s in the run.
+LINGEN_0166_S = 156.36
+
 def dev_gpu_seconds(target):
     r = Lr[target]/Lr['c180']
-    return (SIEVE['c180'][0]*r**E_RANGE[0], SIEVE['c180'][1]*r**E_RANGE[1])
+    return (KERNELS_0164*SIEVE['c180'][0]*r**E_RANGE[0], KERNELS_0164*SIEVE['c180'][1]*r**E_RANGE[1])
 
 # --- servers: sieving rate in dev-GPU units; GPU part and CPU-client part separately ---
-# dev CPU clients (24 threads of the i9) at c180r6, in units of the dev GPU with today's code: 0.087
+# dev CPU clients (24 threads of the i9) at c180r6, in units of the dev GPU: 0.087 with the code of the run and the
+# persistent las, 0.068 with the kernels of patch 0164 (the unit, the dev GPU, became faster; the CPU siever did not)
 # (c180r4, stock parameters: 0.199; the GPU gained more from the tuned parameters than the CPU siever did).
-CPU_UNIT = (_r6['cpu_rels']/_r6['span'])/(_r6['gpu_rels']/_gpu_s_today)
+CPU_UNIT = KERNELS_0164*(_r6['cpu_rels']/_r6['span'])/(_r6['gpu_rels']/_gpu_s_today)
 # Xeon server: ~256 threads, GPU las ~2 threads per GPU -> ~240 threads for CPU clients, at ~0.8 of an i9 thread.
 CPU_SERVER = 240*0.8/24*CPU_UNIT
 GPU_SERVER = {'RTX PRO 6000': 8*188/82, 'B200': 8*148/82, 'H200': 8*132/82,
@@ -80,13 +95,13 @@ OS_ROWS = {0: 1.0, 10: 0.847, 22: 0.738, 33: 0.668, 45: 0.617, 52: 0.595}
 S_MAX, G_SEQ_MAX = 16, 1024
 SERIAL_SPEEDUP = 3     # production server vs the dev box, for filtering, lingen and the square root
 def lingen_time(N, s, G):
-    # c180r6: 217 s for 19.76M rows (GPU lingen, dev box). Quasi-linear in the sequence length, N (ln N)^2;
+    # c180r6's input: 156 s for 19.76M rows (GPU lingen of patch 0166, dev box; 217 s in the run). Quasi-linear in the sequence length, N (ln N)^2;
     # s times as many sequences make the matrix polynomial s times wider and s times shorter: s^3/s = s^2.
     # Distributed over an r x r MPI grid of up to s x s eight-GPU servers (P = min(G/8, s^2)); when the
     # cluster has at least s^2 servers, P cancels the s^2 growth (at 400 Gb/s per GPU, the grid allgather
     # volume across all recursion levels is minutes at RSA-1024 and is omitted).
     P = min(max(1.0, G/8), s*s)
-    return C180R6['lingen_s']*(N/C180_ROWS)*(math.log(N)/math.log(C180_ROWS))**2*s*s/(SERIAL_SPEEDUP*P)
+    return LINGEN_0166_S*(N/C180_ROWS)*(math.log(N)/math.log(C180_ROWS))**2*s*s/(SERIAL_SPEEDUP*P)
 
 def la_time(N, W, rate, G, s, k):
     P = 3*N/128
@@ -114,6 +129,7 @@ if __name__ == '__main__':
     print('L ratios vs c180:', {k: f"{Lr[k]/Lr['c180']:.4g}" for k in Lr})
     print(f'sieving exponents: c140->c160 {E_140_160:.3f}, c160->c180 {E_160_180[0]:.3f}-{E_160_180[1]:.3f}, 3-pt fit {E_FIT:.3f}; untuned c180 slope {slope("c160","c180",SIEVE["c160"][0],SIEVE_C180_MEAS_UNTUNED):.3f}')
     print(f'c180 anchor: {SIEVE["c180"][0]:.0f}-{SIEVE["c180"][1]:.0f} dev GPU-s ({SIEVE["c180"][0]/3600:.1f}-{SIEVE["c180"][1]/3600:.1f} h; sweep estimate was {SIEVE_C180_SWEEP[0]/3600:.1f}-{SIEVE_C180_SWEEP[1]/3600:.1f} h); c140->c180 chord {slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][0]):.3f}-{slope("c140","c180",SIEVE["c140"][0],SIEVE["c180"][1]):.3f}; exponent range {E_RANGE[0]:.3f}-{E_RANGE[1]:.3f}')
+    print(f'c180 anchor with the kernels of patch 0164 (x{KERNELS_0164}): {KERNELS_0164*SIEVE["c180"][0]:.0f}-{KERNELS_0164*SIEVE["c180"][1]:.0f} dev GPU-s ({KERNELS_0164*SIEVE["c180"][0]/3600:.1f}-{KERNELS_0164*SIEVE["c180"][1]/3600:.1f} h); CPU unit {CPU_UNIT:.3f}; lingen anchor {LINGEN_0166_S} s (run: {C180R6["lingen_s"]} s)')
     print(f'CPU per server {CPU_SERVER:.2f} dev-GPU; servers', {k: round(v, 1) for k, v in SERVERS.items()})
     print(f'dev LA rate {DEV_RATE:.3g}; LA rates', {k: f'{v:.3g}' for k, v in LA_RATE.items()})
     for tgt in ('RSA-1024', 'RSA-2048'):
